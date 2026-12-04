@@ -19,13 +19,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Assignment
 import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.MeetingRoom
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,8 +51,10 @@ import com.liquidglass.app.feature.schedule.model.CourseItem
 import com.liquidglass.app.feature.schedule.model.CoursePalette
 import com.liquidglass.app.feature.schedule.model.CourseSource
 import com.liquidglass.app.feature.schedule.model.ScheduleEventType
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
+import com.liquidglass.app.feature.schedule.model.ScheduleUiState
 import com.liquidglass.app.feature.schedule.model.WeekdayShortNames
 import com.liquidglass.app.ui.components.MiuixHalfSheet
 import com.liquidglass.app.ui.miuix.MiuixTagBadge
@@ -60,7 +68,6 @@ import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -107,7 +114,7 @@ fun CourseDetailSheet(
                     "${displayCourse.startDate} 至 ${displayCourse.endDate}"
                 !displayCourse.startDate.isNullOrBlank() ->
                     "${displayCourse.startDate} ($dayLabel)"
-                else -> "第 ${displayCourse.startWeek} - ${displayCourse.endWeek} 周 · $dayLabel"
+                else -> "${displayCourse.formattedWeekSummary()} · $dayLabel"
             }
 
             val timeDisplayText = when {
@@ -120,7 +127,16 @@ fun CourseDetailSheet(
                         ?: ScheduleTimeConfig.formatMinute(displayCourse.endMinute)
                     "${displayCourse.startDate} $sText 至 ${displayCourse.endDate} $eText"
                 }
+                displayCourse.startSection != null && displayCourse.endSection != null ->
+                    "$timeRange · $sectionText ($duration 分钟)"
                 else -> "$timeRange ($duration 分钟)"
+            }
+
+            val hasBuildingOrRoom = displayCourse.buildingName.isNotBlank() || displayCourse.classroomName.isNotBlank()
+            val sourceBadgeText = if (displayCourse.source == CourseSource.SYNCED) {
+                ScheduleSchoolSource.fromId(displayCourse.effectiveProviderId).shortName
+            } else {
+                null
             }
 
             Column(
@@ -151,9 +167,9 @@ fun CourseDetailSheet(
                             accent = MiuixTheme.colorScheme.primary
                         )
                     }
-                    if (displayCourse.source == CourseSource.SYNCED) {
+                    if (sourceBadgeText != null) {
                         MiuixTagBadge(
-                            text = "门户同步",
+                            text = sourceBadgeText,
                             accent = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
                     } else if (displayCourse.usesCustomTime) {
@@ -184,27 +200,62 @@ fun CourseDetailSheet(
                         HorizontalDivider()
                         DetailInfoRow(
                             icon = Icons.Rounded.CalendarMonth,
-                            label = "日期范围",
+                            label = if (displayCourse.startDate.isNullOrBlank()) "上课周次" else "日期范围",
                             value = dateDisplayText
                         )
                         HorizontalDivider()
                         DetailInfoRow(
                             icon = Icons.Rounded.AccessTime,
-                            label = "起止时间",
+                            label = "上课时间",
                             value = timeDisplayText
                         )
-                        HorizontalDivider()
-                        DetailInfoRow(
-                            icon = Icons.Rounded.LocationOn,
-                            label = "活动地点",
-                            value = displayCourse.location.ifBlank { "未填写地点" }
-                        )
+                        if (hasBuildingOrRoom) {
+                            if (displayCourse.buildingName.isNotBlank()) {
+                                HorizontalDivider()
+                                DetailInfoRow(
+                                    icon = Icons.Rounded.Apartment,
+                                    label = "教学楼",
+                                    value = displayCourse.buildingName
+                                )
+                            }
+                            if (displayCourse.classroomName.isNotBlank()) {
+                                HorizontalDivider()
+                                DetailInfoRow(
+                                    icon = Icons.Rounded.MeetingRoom,
+                                    label = "教室",
+                                    value = displayCourse.classroomName
+                                )
+                            }
+                        } else {
+                            HorizontalDivider()
+                            DetailInfoRow(
+                                icon = Icons.Rounded.LocationOn,
+                                label = "活动地点",
+                                value = displayCourse.location.ifBlank { "未填写地点" }
+                            )
+                        }
                         if (displayCourse.teacher.isNotBlank() || displayCourse.source != CourseSource.SYNCED) {
                             HorizontalDivider()
                             DetailInfoRow(
                                 icon = Icons.Rounded.Person,
-                                label = "授课教师",
+                                label = "任课教师",
                                 value = displayCourse.teacher.ifBlank { "未填写教师" }
+                            )
+                        }
+                        if (displayCourse.classGroup.isNotBlank()) {
+                            HorizontalDivider()
+                            DetailMultilineRow(
+                                icon = Icons.Rounded.Groups,
+                                label = "上课班级",
+                                value = displayCourse.classGroup
+                            )
+                        }
+                        if (displayCourse.assessmentMethod.isNotBlank()) {
+                            HorizontalDivider()
+                            DetailInfoRow(
+                                icon = Icons.AutoMirrored.Rounded.Assignment,
+                                label = "考核方式",
+                                value = displayCourse.assessmentMethod
                             )
                         }
                         HorizontalDivider()
@@ -443,12 +494,16 @@ fun CourseEditorSheet(
         it.second.first == startSection && it.second.second == endSection
     }.coerceAtLeast(0)
 
-    OverlayBottomSheet(
+    var retainedDraft by remember { mutableStateOf<CourseEditorDraft?>(null) }
+    if (draft != null) retainedDraft = draft
+
+    MiuixHalfSheet(
         show = draft != null,
-        title = if (existing == null) "添加课程" else "编辑课程",
+        title = if (retainedDraft?.existingCourse == null) "添加课程" else "编辑课程",
+        subtitle = "下滑或点击空白区域可关闭",
         onDismissRequest = onDismiss
     ) {
-        if (draft != null) {
+        if (retainedDraft != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -781,5 +836,179 @@ internal fun SmallStepPill(
             fontWeight = FontWeight.SemiBold,
             color = MiuixTheme.colorScheme.primary
         )
+    }
+}
+
+/**
+ * Unified MIUIX Half-Sheet allowing users to manually specify or pick the current teaching week
+ * (1..30) without relying on calendar week estimation. Changes refresh the schedule immediately
+ * without triggering any network request.
+ */
+@Composable
+fun TeachingWeekPickerSheet(
+    show: Boolean,
+    currentBaseWeek: Int,
+    onDismiss: () -> Unit,
+    onConfirmWeek: (Int) -> Unit
+) {
+    var inputText by remember { mutableStateOf(currentBaseWeek.toString()) }
+    var selectedWeek by remember { mutableIntStateOf(currentBaseWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)) }
+
+    LaunchedEffect(show, currentBaseWeek) {
+        if (show) {
+            val clamped = currentBaseWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
+            selectedWeek = clamped
+            inputText = clamped.toString()
+        }
+    }
+
+    val parsedInput = inputText.trim().toIntOrNull()
+    val inputValid = parsedInput != null && parsedInput in 1..ScheduleUiState.MAX_TEACHING_WEEK
+
+    MiuixHalfSheet(
+        show = show,
+        title = "设置当前教学周",
+        subtitle = "手动指定当前所在教学周，修改后立即刷新课表",
+        onDismissRequest = onDismiss
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.secondaryContainer
+                ),
+                insideMargin = PaddingValues(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "当前教学周",
+                            style = MiuixTheme.textStyles.body1,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SmallStepPill("-") {
+                                val next = (selectedWeek - 1).coerceAtLeast(1)
+                                selectedWeek = next
+                                inputText = next.toString()
+                            }
+                            Text(
+                                text = "第 $selectedWeek 周",
+                                style = MiuixTheme.textStyles.headline2,
+                                fontWeight = FontWeight.Bold,
+                                color = MiuixTheme.colorScheme.primary
+                            )
+                            SmallStepPill("+") {
+                                val next = (selectedWeek + 1).coerceAtMost(ScheduleUiState.MAX_TEACHING_WEEK)
+                                selectedWeek = next
+                                inputText = next.toString()
+                            }
+                        }
+                    }
+
+                    TextField(
+                        value = inputText,
+                        onValueChange = { raw ->
+                            val filtered = raw.filter { it.isDigit() }.take(2)
+                            inputText = filtered
+                            filtered.toIntOrNull()?.takeIf { it in 1..ScheduleUiState.MAX_TEACHING_WEEK }?.let {
+                                selectedWeek = it
+                            }
+                        },
+                        label = "直接输入周次数字（1 - ${ScheduleUiState.MAX_TEACHING_WEEK}）",
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                }
+            }
+
+            SmallTitle(
+                text = "快捷选择教学周",
+                insideMargin = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+            )
+
+            val quickWeeks = (1..20).toList().chunked(5)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                quickWeeks.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        row.forEach { week ->
+                            val isSelected = selectedWeek == week
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (isSelected) MiuixTheme.colorScheme.primary
+                                        else MiuixTheme.colorScheme.secondaryContainer
+                                    )
+                                    .clickable {
+                                        selectedWeek = week
+                                        inputText = week.toString()
+                                    }
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "第${week}周",
+                                    style = MiuixTheme.textStyles.body2,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) {
+                                        MiuixTheme.colorScheme.onPrimary
+                                    } else {
+                                        MiuixTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "教学周独立于自然日历周保存，重启应用不丢失，并与课程周次明细精准匹配。",
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TextButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    text = "保存并应用",
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    enabled = inputValid,
+                    onClick = {
+                        val target = parsedInput ?: selectedWeek
+                        onConfirmWeek(target.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK))
+                        onDismiss()
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
     }
 }

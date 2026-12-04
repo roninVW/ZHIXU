@@ -3,11 +3,13 @@ package com.liquidglass.app.navigation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
+import com.liquidglass.app.feature.hitokoto.LocalIsActivePage
 
 /**
  * Unified continuous horizontal motion track hosting the four main pages in fixed order:
@@ -32,12 +34,14 @@ fun MainPageTrack(
             destinations.forEachIndexed { index, destination ->
                 key(destination) {
                     val isTarget = controller.targetIndex == index
-                    Box(
-                        modifier = Modifier
-                            .layoutId(index)
-                            .fillMaxSize()
-                    ) {
-                        pageContent(destination, isTarget)
+                    CompositionLocalProvider(LocalIsActivePage provides isTarget) {
+                        Box(
+                            modifier = Modifier
+                                .layoutId(index)
+                                .fillMaxSize()
+                        ) {
+                            pageContent(destination, isTarget)
+                        }
                     }
                 }
             }

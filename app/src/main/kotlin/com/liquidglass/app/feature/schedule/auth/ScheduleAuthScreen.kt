@@ -55,6 +55,9 @@ import androidx.compose.ui.unit.sp
 import com.liquidglass.app.data.vpn.VpnCaptureStatus
 import com.liquidglass.app.domain.auth.AuthErrorCategory
 import com.liquidglass.app.domain.auth.AuthStatus
+import com.liquidglass.app.feature.schedule.components.SmallStepPill
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
+import com.liquidglass.app.feature.schedule.model.ScheduleUiState
 import com.liquidglass.app.feature.schedule.sync.ScheduleSyncViewModel
 import com.liquidglass.app.ui.components.MiuixHalfSheet
 import com.liquidglass.app.ui.miuix.MiuixTagBadge
@@ -70,9 +73,9 @@ import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.overlay.OverlayListPopup
+import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -124,6 +127,9 @@ fun ScheduleAuthHalfSheet(
     val context = LocalContext.current
     val syncState by viewModel.syncState.collectAsState()
     val vpnState by viewModel.vpnState.collectAsState()
+    val activeSchoolSource by viewModel.activeSchoolSource.collectAsState()
+    val baseTeachingWeek by viewModel.baseTeachingWeek.collectAsState()
+    val schoolSources = ScheduleSchoolSource.entries
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showManualSheet by remember { mutableStateOf(false) }
@@ -167,7 +173,7 @@ fun ScheduleAuthHalfSheet(
     MiuixHalfSheet(
         show = show,
         title = "课表授权与同步",
-        subtitle = "智行门户凭据管理",
+        subtitle = "${activeSchoolSource.displayName} · 共享企业微信凭据",
         onDismissRequest = onDismiss,
         headerActions = {
             Box {
@@ -235,6 +241,66 @@ fun ScheduleAuthHalfSheet(
                 .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Card 0: School Schedule Source Selection & Quick Teaching Week Switcher
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.defaultColors(
+                    color = MiuixTheme.colorScheme.secondaryContainer
+                )
+            ) {
+                OverlayDropdownPreference(
+                    title = "学校 / 课表获取方式",
+                    summary = activeSchoolSource.subtitle,
+                    items = schoolSources.map { it.displayName },
+                    selectedIndex = schoolSources.indexOf(activeSchoolSource).coerceAtLeast(0),
+                    onSelectedIndexChange = { idx ->
+                        val chosen = schoolSources.getOrElse(idx) { ScheduleSchoolSource.PZHU_ZHIXING }
+                        viewModel.updateSchoolSource(chosen)
+                    }
+                )
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "当前教学周",
+                            style = MiuixTheme.textStyles.body2,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "切换周次立即筛选课程，不重新请求接口",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SmallStepPill("-") {
+                            viewModel.updateBaseTeachingWeek((baseTeachingWeek - 1).coerceAtLeast(1))
+                        }
+                        Text(
+                            text = "第${baseTeachingWeek}周",
+                            style = MiuixTheme.textStyles.body2,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.primary
+                        )
+                        SmallStepPill("+") {
+                            viewModel.updateBaseTeachingWeek(
+                                (baseTeachingWeek + 1).coerceAtMost(ScheduleUiState.MAX_TEACHING_WEEK)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Card 1: Portal Authorization Status & Safe Metadata
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -291,6 +357,7 @@ fun ScheduleAuthHalfSheet(
                     if (meta != null) {
                         HorizontalDivider()
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            MetaInfoRow("获取方式", activeSchoolSource.displayName)
                             MetaInfoRow("门户站点", meta.host)
                             MetaInfoRow(
                                 "会话凭据",
@@ -496,10 +563,11 @@ fun ScheduleAuthHalfSheet(
         }
     }
 
-    // Fallback Manual / Paste JSON Sheet
-    OverlayBottomSheet(
+    // Fallback Manual / Paste JSON Sheet (migrated to unified swipe-to-dismiss MiuixHalfSheet)
+    MiuixHalfSheet(
         show = showManualSheet,
         title = "手动导入凭据",
+        subtitle = "粘贴 cookies.json 完整内容",
         onDismissRequest = { showManualSheet = false }
     ) {
         Column(

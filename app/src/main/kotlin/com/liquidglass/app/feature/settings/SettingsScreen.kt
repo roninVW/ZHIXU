@@ -12,29 +12,45 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Water
+import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.liquidglass.app.core.LocalAppState
 import com.liquidglass.app.core.ScheduleViewMode
 import com.liquidglass.app.core.ThemeMode
+import com.liquidglass.app.data.hitokoto.HitokotoSettings
 import com.liquidglass.app.data.schedule.ZxPortalApiClient
-import com.liquidglass.app.feature.schedule.components.ScheduleTimeConfigSheet
+import com.liquidglass.app.data.update.GitHubReleaseService
+import com.liquidglass.app.data.update.UpdateUiState
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
+import com.liquidglass.app.feature.update.UpdateScreenState
+import com.liquidglass.app.feature.update.formatUpdateCheckTime
+import com.liquidglass.app.feature.update.openUrlInBrowser
+import com.liquidglass.app.feature.update.summarizeUpdateStatus
 import com.liquidglass.app.ui.components.CollapsingTitleDefaults
 import com.liquidglass.app.ui.components.ProgressivePageScaffold
 import com.liquidglass.app.ui.components.rememberLazyListCollapseProgress
@@ -61,21 +77,34 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     timeConfig: ScheduleTimeConfigState,
-    onPersistTimeConfig: () -> Unit = {},
+    onOpenTimeConfig: () -> Unit = {},
+    hitokotoSettings: HitokotoSettings = HitokotoSettings(),
+    onHitokotoMasterChange: (Boolean) -> Unit = {},
+    onHitokotoFloatingChange: (Boolean) -> Unit = {},
+    onHitokotoWaterTransitionChange: (Boolean) -> Unit = {},
+    onHitokotoIdleTakeoverChange: (Boolean) -> Unit = {},
+    updateState: UpdateScreenState = UpdateScreenState(),
+    onManualCheckUpdate: () -> Unit = {},
+    onOpenUpdateDetails: () -> Unit = {},
+    activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.PZHU_ZHIXING,
+    onSchoolSourceChange: (ScheduleSchoolSource) -> Unit = {},
+    baseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK,
+    onOpenTeachingWeekPicker: () -> Unit = {},
     syncMonthCount: Int = ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT,
     syncRangeSummary: String = "",
     onSyncMonthCountChange: (Int) -> Unit = {},
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val appState = LocalAppState.current
     val listState = rememberLazyListState()
     val collapseProgress = rememberLazyListCollapseProgress(listState)
     var showAboutDialog by remember { mutableStateOf(false) }
-    var showTimeConfigSheet by remember { mutableStateOf(false) }
 
     val themeModeEntries = ThemeMode.entries
     val viewModeEntries = ScheduleViewMode.entries
+    val schoolSourceEntries = ScheduleSchoolSource.entries
     val syncMonthOptions = listOf(1, 3, 5, 7, 9, 12)
     val syncMonthLabels = listOf(
         "仅当前月（1 个月）",
@@ -170,10 +199,42 @@ fun SettingsScreen(
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    OverlayDropdownPreference(
+                        title = "课表获取方式（学校）",
+                        summary = "${activeSchoolSource.subtitle}（切换不会覆盖他校或手动课程）",
+                        items = schoolSourceEntries.map { it.displayName },
+                        selectedIndex = schoolSourceEntries.indexOf(activeSchoolSource).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            val chosen = schoolSourceEntries.getOrElse(idx) { ScheduleSchoolSource.PZHU_ZHIXING }
+                            onSchoolSourceChange(chosen)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.School,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "当前教学周",
+                        summary = "当前设定：第 $baseTeachingWeek 周（点击手动输入或选择，立即刷新课表）",
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.EventNote,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        onClick = onOpenTeachingWeekPicker
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "课程时间配置",
                         summary = "每日 ${timeConfig.sectionCount} 节 · 下午 ${ScheduleTimeConfig.formatMinute(timeConfig.afternoonBoundaryMinute)} / 晚上 ${ScheduleTimeConfig.formatMinute(timeConfig.eveningBoundaryMinute)}",
-                        holdDownState = showTimeConfigSheet,
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.Schedule,
@@ -182,12 +243,14 @@ fun SettingsScreen(
                                 modifier = Modifier.padding(end = 14.dp)
                             )
                         },
-                        onClick = { showTimeConfigSheet = true }
+                        onClick = onOpenTimeConfig
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     OverlayDropdownPreference(
                         title = "课表同步抓取范围",
-                        summary = if (syncRangeSummary.isNotBlank()) {
+                        summary = if (activeSchoolSource == ScheduleSchoolSource.CQJTU) {
+                            "仅适用于智行门户按月拉取模式；当前重交大模式按学期课表接口同步"
+                        } else if (syncRangeSummary.isNotBlank()) {
                             "当前范围：$syncRangeSummary（修改后下次同步生效）"
                         } else {
                             "默认抓取本月前后各 2 个月，共 5 个自然月（修改后下次同步生效）"
@@ -203,6 +266,80 @@ fun SettingsScreen(
                                 imageVector = Icons.Rounded.DateRange,
                                 contentDescription = null,
                                 tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                }
+            }
+
+            item(key = "hitokoto_section_title") {
+                SmallTitle(
+                    text = "动态一言（Hitokoto）",
+                    insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            item(key = "hitokoto_settings_card") {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "启用动态一言",
+                        summary = "在主页面顶栏上方显示一言语句，点击可切换下一条",
+                        checked = hitokotoSettings.enabled,
+                        onCheckedChange = onHitokotoMasterChange,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.FormatQuote,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "文字失重漂浮",
+                        summary = if (hitokotoSettings.enabled) "每个字符产生轻盈、错相位的微幅垂直漂浮" else "需先开启「启用动态一言」",
+                        checked = hitokotoSettings.floatingEnabled,
+                        enabled = hitokotoSettings.enabled,
+                        onCheckedChange = onHitokotoFloatingChange,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Waves,
+                                contentDescription = null,
+                                tint = if (hitokotoSettings.enabled) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "水面切换动画",
+                        summary = if (hitokotoSettings.enabled) "切换或分段时呈现沉入水面并模糊浮出效果，关闭则使用简洁淡入淡出" else "需先开启「启用动态一言」",
+                        checked = hitokotoSettings.waterTransitionEnabled,
+                        enabled = hitokotoSettings.enabled,
+                        onCheckedChange = onHitokotoWaterTransitionChange,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Water,
+                                contentDescription = null,
+                                tint = if (hitokotoSettings.enabled) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "空闲标题替换",
+                        summary = if (hitokotoSettings.enabled) "页面静置约 10 秒后，一言自动放大接替页面标题位置" else "需先开启「启用动态一言」",
+                        checked = hitokotoSettings.idleTitleTakeoverEnabled,
+                        enabled = hitokotoSettings.enabled,
+                        onCheckedChange = onHitokotoIdleTakeoverChange,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.HourglassTop,
+                                contentDescription = null,
+                                tint = if (hitokotoSettings.enabled) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f),
                                 modifier = Modifier.padding(end = 14.dp)
                             )
                         }
@@ -256,13 +393,88 @@ fun SettingsScreen(
 
             item(key = "about_section_title") {
                 SmallTitle(
-                    text = "系统与重置",
+                    text = "关于知序 · 版本与更新",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
 
             item(key = "about_card") {
+                val isChecking = updateState.status is UpdateUiState.Checking
+                val statusLabel = summarizeUpdateStatus(updateState.status)
+                val lastCheckLabel = formatUpdateCheckTime(updateState.lastCheckedAt)
+                val hasUpdate = updateState.cachedAvailableUpdate != null || updateState.status is UpdateUiState.UpdateAvailable
+                val errorState = updateState.status as? UpdateUiState.Error
+
                 Card(modifier = Modifier.fillMaxWidth()) {
+                    ArrowPreference(
+                        title = "知序 ZHIXU · v${updateState.currentVersionName} (${updateState.currentVersionCode})",
+                        summary = "$statusLabel · 上次检查：$lastCheckLabel",
+                        enabled = !isChecking,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = if (hasUpdate) MiuixTheme.colorScheme.error else MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        endActions = {
+                            Text(
+                                text = when {
+                                    isChecking -> "检查中…"
+                                    hasUpdate -> "查看更新"
+                                    else -> "检查更新"
+                                },
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 4.dp)
+                            )
+                        },
+                        onClick = {
+                            if (hasUpdate) onOpenUpdateDetails() else onManualCheckUpdate()
+                        }
+                    )
+
+                    if (hasUpdate || errorState != null) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        ArrowPreference(
+                            title = if (errorState != null) "前往 GitHub Release 页面" else "重新检查版本",
+                            summary = errorState?.message ?: "手动从 GitHub Releases 重新拉取最新正式版",
+                            enabled = !isChecking,
+                            startAction = {
+                                Icon(
+                                    imageVector = if (errorState != null) Icons.AutoMirrored.Rounded.OpenInNew else Icons.Rounded.RestartAlt,
+                                    contentDescription = null,
+                                    tint = MiuixTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(end = 14.dp)
+                                )
+                            },
+                            onClick = {
+                                if (errorState != null) {
+                                    openUrlInBrowser(context, errorState.releasePageUrl)
+                                } else {
+                                    onManualCheckUpdate()
+                                }
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "GitHub 仓库（roninVW/ZHIXU）",
+                        summary = GitHubReleaseService.REPO_PAGE_URL,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        onClick = { openUrlInBrowser(context, GitHubReleaseService.REPO_PAGE_URL) }
+                    )
+
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "恢复默认光学参数",
                         summary = "将底部 Dock 折射与模糊恢复为 100%",
@@ -283,7 +495,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "关于混合 UI 架构",
-                        summary = "Liquid Glass Dock + MIUIX 0.9.4",
+                        summary = "知序 ZHIXU · Liquid Glass Dock + MIUIX 0.9.4",
                         holdDownState = showAboutDialog,
                         startAction = {
                             Icon(
@@ -326,13 +538,4 @@ fun SettingsScreen(
             )
         }
     }
-
-    ScheduleTimeConfigSheet(
-        show = showTimeConfigSheet,
-        timeConfig = timeConfig,
-        onDismiss = {
-            showTimeConfigSheet = false
-            onPersistTimeConfig()
-        }
-    )
 }

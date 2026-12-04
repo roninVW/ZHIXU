@@ -4,7 +4,10 @@ import android.content.Context
 import com.liquidglass.app.feature.schedule.model.CourseItem
 import com.liquidglass.app.feature.schedule.model.CourseSource
 import com.liquidglass.app.feature.schedule.model.ScheduleEventType
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
+import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
+import com.liquidglass.app.feature.schedule.model.ScheduleUiState
 import com.liquidglass.app.feature.schedule.model.SectionSlot
 import org.json.JSONArray
 import org.json.JSONObject
@@ -21,7 +24,9 @@ data class PersistedScheduleBundle(
     val syncMonthCount: Int = ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT,
     val syncMonthCountCustomized: Boolean = false,
     val userTitleColors: Map<String, String> = emptyMap(),
-    val autoTitleColors: Map<String, String> = emptyMap()
+    val autoTitleColors: Map<String, String> = emptyMap(),
+    val activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.PZHU_ZHIXING,
+    val baseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK
 )
 
 /**
@@ -82,7 +87,16 @@ class ScheduleLocalStore(context: Context) {
                         userId = optNullableString(c, "userId"),
                         isBusinessEvent = if (c.has("isBusinessEvent") && !c.isNull("isBusinessEvent")) c.optBoolean("isBusinessEvent") else null,
                         extraRawJson = optNullableString(c, "extraRawJson"),
-                        sourceMonthKey = optNullableString(c, "sourceMonthKey")
+                        sourceMonthKey = optNullableString(c, "sourceMonthKey"),
+                        providerId = optNullableString(c, "providerId"),
+                        activeWeeks = readIntList(c.optJSONArray("activeWeeks")),
+                        classWeek = optNullableString(c, "classWeek"),
+                        classWeekDetails = optNullableString(c, "classWeekDetails"),
+                        classTimeRaw = optNullableString(c, "classTimeRaw"),
+                        buildingName = c.optString("buildingName"),
+                        classroomName = c.optString("classroomName"),
+                        classGroup = c.optString("classGroup"),
+                        assessmentMethod = c.optString("assessmentMethod")
                     )
                 )
             }
@@ -117,6 +131,10 @@ class ScheduleLocalStore(context: Context) {
                 ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT
             }
 
+            val resolvedSchoolSource = ScheduleSchoolSource.fromId(optNullableString(root, "activeSchoolSource"))
+            val resolvedTeachingWeek = root.optInt("baseTeachingWeek", ScheduleTimeConfig.BASE_CURRENT_WEEK)
+                .coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
+
             PersistedScheduleBundle(
                 courses = effectiveCourses,
                 sections = sections,
@@ -128,7 +146,9 @@ class ScheduleLocalStore(context: Context) {
                 syncMonthCount = resolvedSyncMonthCount,
                 syncMonthCountCustomized = customizedRange,
                 userTitleColors = userTitleColors,
-                autoTitleColors = autoTitleColors
+                autoTitleColors = autoTitleColors,
+                activeSchoolSource = resolvedSchoolSource,
+                baseTeachingWeek = resolvedTeachingWeek
             )
         }.getOrNull()
     }
@@ -142,7 +162,9 @@ class ScheduleLocalStore(context: Context) {
         syncMonthCount: Int = ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT,
         syncMonthCountCustomized: Boolean = false,
         userTitleColors: Map<String, String> = emptyMap(),
-        autoTitleColors: Map<String, String> = emptyMap()
+        autoTitleColors: Map<String, String> = emptyMap(),
+        activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.PZHU_ZHIXING,
+        baseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK
     ) {
         runCatching {
             val effectiveDemoCleared = demoCoursesCleared || courses.any { it.source == CourseSource.SYNCED }
@@ -156,6 +178,8 @@ class ScheduleLocalStore(context: Context) {
                 put("demoCoursesCleared", effectiveDemoCleared)
                 put("syncMonthCount", syncMonthCount.coerceIn(1, 12))
                 put("syncMonthCountCustomized", syncMonthCountCustomized)
+                put("activeSchoolSource", activeSchoolSource.id)
+                put("baseTeachingWeek", baseTeachingWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK))
                 put("defaultBreakMinutes", timeConfig.defaultBreakMinutes)
                 put("afternoonBoundaryMinute", timeConfig.afternoonBoundaryMinute)
                 put("eveningBoundaryMinute", timeConfig.eveningBoundaryMinute)
@@ -196,6 +220,19 @@ class ScheduleLocalStore(context: Context) {
                             if (item.isBusinessEvent != null) put("isBusinessEvent", item.isBusinessEvent)
                             if (item.extraRawJson != null) put("extraRawJson", item.extraRawJson)
                             if (item.sourceMonthKey != null) put("sourceMonthKey", item.sourceMonthKey)
+                            if (item.providerId != null) put("providerId", item.providerId)
+                            if (item.activeWeeks.isNotEmpty()) {
+                                val weeksArr = JSONArray()
+                                item.activeWeeks.forEach { weeksArr.put(it) }
+                                put("activeWeeks", weeksArr)
+                            }
+                            if (item.classWeek != null) put("classWeek", item.classWeek)
+                            if (item.classWeekDetails != null) put("classWeekDetails", item.classWeekDetails)
+                            if (item.classTimeRaw != null) put("classTimeRaw", item.classTimeRaw)
+                            if (item.buildingName.isNotBlank()) put("buildingName", item.buildingName)
+                            if (item.classroomName.isNotBlank()) put("classroomName", item.classroomName)
+                            if (item.classGroup.isNotBlank()) put("classGroup", item.classGroup)
+                            if (item.assessmentMethod.isNotBlank()) put("assessmentMethod", item.assessmentMethod)
                         }
                     )
                 }
@@ -246,5 +283,15 @@ class ScheduleLocalStore(context: Context) {
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, v) }
         return obj
+    }
+
+    private fun readIntList(arr: JSONArray?): List<Int> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = mutableListOf<Int>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optInt(i, -1)
+            if (v > 0) out.add(v)
+        }
+        return out.distinct().sorted()
     }
 }

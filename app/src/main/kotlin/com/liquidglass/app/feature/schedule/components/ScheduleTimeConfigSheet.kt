@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
+import com.liquidglass.app.ui.components.MiuixHalfSheet
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -30,7 +31,6 @@ import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -49,13 +49,13 @@ fun ScheduleTimeConfigSheet(
     timeConfig: ScheduleTimeConfigState,
     onDismiss: () -> Unit
 ) {
-    OverlayBottomSheet(
+    MiuixHalfSheet(
         show = show,
         title = "课程时间配置",
+        subtitle = "修改后立即同步至课表与周视图",
         onDismissRequest = onDismiss
     ) {
-        if (show) {
-            Column(
+        Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
@@ -278,7 +278,6 @@ fun ScheduleTimeConfigSheet(
             }
         }
     }
-}
 
 @Composable
 private fun ConfigControlRow(

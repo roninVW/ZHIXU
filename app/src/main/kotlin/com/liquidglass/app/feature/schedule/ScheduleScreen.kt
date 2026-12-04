@@ -43,10 +43,7 @@ import com.liquidglass.app.core.ScheduleViewMode
 import com.liquidglass.app.domain.auth.AuthStatus
 import com.liquidglass.app.feature.schedule.auth.authStatusAccentColor
 import com.liquidglass.app.feature.schedule.components.CourseEditorDraft
-import com.liquidglass.app.feature.schedule.components.CourseEditorSheet
-import com.liquidglass.app.feature.schedule.components.ScheduleTimeConfigSheet
 import com.liquidglass.app.feature.schedule.model.CourseItem
-import com.liquidglass.app.feature.schedule.model.CoursePalette
 import com.liquidglass.app.feature.schedule.model.ScheduleDateUtils
 import com.liquidglass.app.feature.schedule.model.ScheduleUiState
 import com.liquidglass.app.feature.schedule.view.TraditionalScheduleView
@@ -75,8 +72,9 @@ fun ScheduleScreen(
     authStatus: AuthStatus,
     onOpenAuthSheet: () -> Unit,
     onInspectCourse: (CourseItem) -> Unit,
-    pendingEditCourse: CourseItem? = null,
-    onPendingEditConsumed: () -> Unit = {},
+    onOpenCourseEditor: (CourseEditorDraft) -> Unit = {},
+    onOpenTimeConfig: () -> Unit = {},
+    onOpenTeachingWeekPicker: () -> Unit = {},
     onPersistTimeConfig: () -> Unit,
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
@@ -97,15 +95,6 @@ fun ScheduleScreen(
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showTeacherOnCards by rememberSaveable { mutableStateOf(false) }
-    var showTimeConfigSheet by remember { mutableStateOf(false) }
-    var editorDraft by remember { mutableStateOf<CourseEditorDraft?>(null) }
-
-    LaunchedEffect(pendingEditCourse) {
-        if (pendingEditCourse != null) {
-            editorDraft = CourseEditorDraft(existingCourse = pendingEditCourse)
-            onPendingEditConsumed()
-        }
-    }
 
     val titleText = ScheduleDateUtils.formatMonthYear(weekDays)
     val subtitleText = ScheduleDateUtils.formatWeekRange(weekDays)
@@ -119,7 +108,8 @@ fun ScheduleScreen(
         subtitleLeading = {
             WeekBadge(
                 weekNumber = scheduleState.currentWeekNumber,
-                direction = scheduleState.lastWeekChangeDirection
+                direction = scheduleState.lastWeekChangeDirection,
+                onClick = onOpenTeachingWeekPicker
             )
         },
         subtitleTrailing = {
@@ -196,6 +186,7 @@ fun ScheduleScreen(
                     "日历周视图",
                     "传统课表视图",
                     "添加课程",
+                    "设置当前教学周",
                     "课程时间配置",
                     "授权与课表同步",
                     if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名"
@@ -210,7 +201,7 @@ fun ScheduleScreen(
                             val isSelected = when (idx) {
                                 0 -> appState.scheduleViewMode == ScheduleViewMode.WeeklyCalendar
                                 1 -> appState.scheduleViewMode == ScheduleViewMode.Traditional
-                                5 -> showTeacherOnCards
+                                6 -> showTeacherOnCards
                                 else -> false
                             }
                             DropdownImpl(
@@ -228,17 +219,20 @@ fun ScheduleScreen(
                                             val startSec = defaultSlot?.section ?: 1
                                             val endSec = (startSec + 1).coerceAtMost(timeConfig.sectionCount)
                                             val mapped = timeConfig.timeForSectionRange(startSec, endSec)
-                                            editorDraft = CourseEditorDraft(
-                                                initialDayOfWeek = scheduleState.selectedDayOfWeek,
-                                                initialStartSection = startSec,
-                                                initialEndSection = endSec,
-                                                initialStartMinute = mapped?.first ?: (10 * 60 + 10),
-                                                initialEndMinute = mapped?.second ?: (11 * 60 + 50)
+                                            onOpenCourseEditor(
+                                                CourseEditorDraft(
+                                                    initialDayOfWeek = scheduleState.selectedDayOfWeek,
+                                                    initialStartSection = startSec,
+                                                    initialEndSection = endSec,
+                                                    initialStartMinute = mapped?.first ?: (10 * 60 + 10),
+                                                    initialEndMinute = mapped?.second ?: (11 * 60 + 50)
+                                                )
                                             )
                                         }
-                                        3 -> showTimeConfigSheet = true
-                                        4 -> onOpenAuthSheet()
-                                        5 -> showTeacherOnCards = !showTeacherOnCards
+                                        3 -> onOpenTeachingWeekPicker()
+                                        4 -> onOpenTimeConfig()
+                                        5 -> onOpenAuthSheet()
+                                        6 -> showTeacherOnCards = !showTeacherOnCards
                                     }
                                 }
                             )
@@ -269,12 +263,14 @@ fun ScheduleScreen(
                         val startSec = 3.coerceAtMost(timeConfig.sectionCount)
                         val endSec = (startSec + 1).coerceAtMost(timeConfig.sectionCount)
                         val mapped = timeConfig.timeForSectionRange(startSec, endSec)
-                        editorDraft = CourseEditorDraft(
-                            initialDayOfWeek = dayOfWeek,
-                            initialStartSection = startSec,
-                            initialEndSection = endSec,
-                            initialStartMinute = mapped?.first ?: (10 * 60 + 10),
-                            initialEndMinute = mapped?.second ?: (11 * 60 + 50)
+                        onOpenCourseEditor(
+                            CourseEditorDraft(
+                                initialDayOfWeek = dayOfWeek,
+                                initialStartSection = startSec,
+                                initialEndSection = endSec,
+                                initialStartMinute = mapped?.first ?: (10 * 60 + 10),
+                                initialEndMinute = mapped?.second ?: (11 * 60 + 50)
+                            )
                         )
                     }
                 )
@@ -288,55 +284,33 @@ fun ScheduleScreen(
                     showTeacherOnCards = showTeacherOnCards,
                     onCourseClick = onInspectCourse,
                     onEmptySlotClick = { dayOfWeek, startSec, endSec, startMin, endMin ->
-                        editorDraft = CourseEditorDraft(
-                            initialDayOfWeek = dayOfWeek,
-                            initialStartSection = startSec,
-                            initialEndSection = endSec,
-                            initialStartMinute = startMin,
-                            initialEndMinute = endMin
+                        onOpenCourseEditor(
+                            CourseEditorDraft(
+                                initialDayOfWeek = dayOfWeek,
+                                initialStartSection = startSec,
+                                initialEndSection = endSec,
+                                initialStartMinute = startMin,
+                                initialEndMinute = endMin
+                            )
                         )
                     }
                 )
             }
         }
     }
-
-    CourseEditorSheet(
-        draft = editorDraft,
-        timeConfig = timeConfig,
-        onDismiss = { editorDraft = null },
-        onSave = { saved ->
-            if (editorDraft?.existingCourse != null) {
-                scheduleState.updateCourse(saved)
-            } else {
-                scheduleState.addCourse(saved)
-            }
-            CoursePalette.swatchHexes.getOrNull(saved.colorIndex)?.let { hex ->
-                scheduleState.setUserColorForTitle(saved.title, hex)
-            }
-            editorDraft = null
-        }
-    )
-
-    ScheduleTimeConfigSheet(
-        show = showTimeConfigSheet,
-        timeConfig = timeConfig,
-        onDismiss = {
-            showTimeConfigSheet = false
-            onPersistTimeConfig()
-        }
-    )
 }
 
 @Composable
 private fun WeekBadge(
     weekNumber: Int,
-    direction: Int = 0
+    direction: Int = 0,
+    onClick: () -> Unit = {}
 ) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(5.dp))
             .background(MiuixTheme.colorScheme.tertiaryContainer)
+            .clickable(onClick = onClick)
             .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
         ContinuousRelayText(

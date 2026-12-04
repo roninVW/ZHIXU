@@ -1,20 +1,29 @@
 package com.liquidglass.app.navigation
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -23,6 +32,10 @@ import com.liquidglass.app.core.LocalAppState
 import com.liquidglass.app.data.homework.TaskBuckets
 import com.liquidglass.app.data.homework.TaskType
 import com.liquidglass.app.feature.files.FilesScreen
+import com.liquidglass.app.feature.hitokoto.HitokotoAmbientState
+import com.liquidglass.app.feature.hitokoto.HitokotoMotionMath
+import com.liquidglass.app.feature.hitokoto.HitokotoViewModel
+import com.liquidglass.app.feature.hitokoto.LocalHitokotoAmbient
 import com.liquidglass.app.feature.homework.ChaoxingLoginSheet
 import com.liquidglass.app.feature.homework.HomeworkFilterHalfSheet
 import com.liquidglass.app.feature.homework.HomeworkScreen
@@ -31,11 +44,20 @@ import com.liquidglass.app.feature.homework.rememberHomeworkBoardTokens
 import com.liquidglass.app.feature.schedule.ScheduleScreen
 import com.liquidglass.app.feature.schedule.auth.ScheduleAuthHalfSheet
 import com.liquidglass.app.feature.schedule.components.CourseDetailSheet
+import com.liquidglass.app.feature.schedule.components.CourseEditorDraft
+import com.liquidglass.app.feature.schedule.components.CourseEditorSheet
+import com.liquidglass.app.feature.schedule.components.ScheduleTimeConfigSheet
+import com.liquidglass.app.feature.schedule.components.TeachingWeekPickerSheet
 import com.liquidglass.app.feature.schedule.model.CourseItem
+import com.liquidglass.app.feature.schedule.model.CoursePalette
 import com.liquidglass.app.feature.schedule.sync.ScheduleSyncViewModel
 import com.liquidglass.app.feature.settings.SettingsScreen
+import com.liquidglass.app.feature.update.SubtleUpdateAvailableBanner
+import com.liquidglass.app.feature.update.UpdateDialog
+import com.liquidglass.app.feature.update.UpdateViewModel
 import com.liquidglass.app.ui.miuix.HybridAppTheme
 import com.liquidglass.app.ui.theme.LiquidGlassTheme
+import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -53,21 +75,88 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun LiquidGlassScaffold(
     appState: AppState,
     syncViewModel: ScheduleSyncViewModel,
-    homeworkViewModel: HomeworkViewModel
+    homeworkViewModel: HomeworkViewModel,
+    hitokotoViewModel: HitokotoViewModel,
+    updateViewModel: UpdateViewModel
 ) {
+    val context = LocalContext.current
     val syncState by syncViewModel.syncState.collectAsState()
     val syncMonthCount by syncViewModel.syncMonthCount.collectAsState()
+    val activeSchoolSource by syncViewModel.activeSchoolSource.collectAsState()
+    val baseTeachingWeek by syncViewModel.baseTeachingWeek.collectAsState()
     val homeworkUiState by homeworkViewModel.uiState.collectAsState()
     val homeworkTasks by homeworkViewModel.tasks.collectAsState()
+    val hitokotoUiState by hitokotoViewModel.uiState.collectAsState()
+    val updateScreenState by updateViewModel.state.collectAsState()
+
     val syncRangeSummary = remember(syncMonthCount) {
         syncViewModel.formatSyncRangeSummary(syncMonthCount)
     }
     val motionController = rememberPageMotionController(initialDestination = appState.currentDestination)
 
-    // Strictly separate states for CourseDetailSheet and ScheduleAuthHalfSheet
+    // Unified TIER 3 Half-Sheet states (all floating above Liquid Glass Dock with swipe-to-dismiss)
     var inspectingCourse by remember { mutableStateOf<CourseItem?>(null) }
-    var pendingEditCourse by remember { mutableStateOf<CourseItem?>(null) }
+    var editingCourseDraft by remember { mutableStateOf<CourseEditorDraft?>(null) }
+    var showTimeConfigSheet by rememberSaveable { mutableStateOf(false) }
+    var showTeachingWeekSheet by rememberSaveable { mutableStateOf(false) }
     var showAuthHalfSheet by rememberSaveable { mutableStateOf(false) }
+
+    // Coordinated 10-second idle Hitokoto title-takeover state
+    var interactionToken by remember { mutableIntStateOf(0) }
+    var activePageCollapse by remember { mutableFloatStateOf(0f) }
+    val idleTakeoverAnim = remember { Animatable(0f) }
+
+    val anySheetOpen = inspectingCourse != null ||
+        editingCourseDraft != null ||
+        showTimeConfigSheet ||
+        showTeachingWeekSheet ||
+        showAuthHalfSheet ||
+        homeworkUiState.showFilterSheet ||
+        homeworkUiState.showLoginSheet ||
+        updateScreenState.showUpdateSheet
+    val titleIsScrolled = activePageCollapse > 0.08f
+    val canEnterIdleTakeover = hitokotoUiState.settings.effectiveIdleTakeover &&
+        hitokotoUiState.currentQuote != null &&
+        !motionController.isMoving &&
+        !anySheetOpen &&
+        !titleIsScrolled
+
+    // Single authoritative timer + animation: never reset by Compose recomposition; never triggers mid-transition
+    LaunchedEffect(
+        motionController.targetIndex,
+        interactionToken,
+        canEnterIdleTakeover
+    ) {
+        if (idleTakeoverAnim.value > 0.001f) {
+            idleTakeoverAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(
+                    durationMillis = 320,
+                    easing = HitokotoMotionMath.EmergeEasing
+                )
+            )
+        }
+        if (canEnterIdleTakeover) {
+            delay(HitokotoMotionMath.IDLE_TAKEOVER_DELAY_MS)
+            idleTakeoverAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 680,
+                    easing = HitokotoMotionMath.EmergeEasing
+                )
+            )
+        }
+    }
+
+    val hitokotoAmbient = HitokotoAmbientState(
+        uiState = hitokotoUiState,
+        idleTakeoverProgress = idleTakeoverAnim.value,
+        onRequestNextQuote = { hitokotoViewModel.requestNextQuote() },
+        onPageScrollCollapseChanged = { collapse ->
+            activePageCollapse = collapse
+        },
+        onUserInteraction = { interactionToken++ }
+    )
 
     HybridAppTheme(appState = appState) {
         val miuixSurface = MiuixTheme.colorScheme.surface
@@ -80,12 +169,30 @@ fun LiquidGlassScaffold(
             drawContent()
         })
 
-        CompositionLocalProvider(LocalAppState provides appState) {
+        CompositionLocalProvider(
+            LocalAppState provides appState,
+            LocalHitokotoAmbient provides hitokotoAmbient
+        ) {
             Scaffold(
                 containerColor = miuixSurface,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0)
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // Passive touch observer resets 10s idle timer & exits idle takeover on any new user interaction
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val anyDown = event.changes.any { it.pressed && !it.previousPressed }
+                                    if (anyDown) {
+                                        interactionToken++
+                                    }
+                                }
+                            }
+                        }
+                ) {
                     // TIER 1: Unified 4-page Continuous Horizontal Motion Track
                     MainPageTrack(
                         controller = motionController,
@@ -99,8 +206,9 @@ fun LiquidGlassScaffold(
                                 authStatus = syncState.authStatus,
                                 onOpenAuthSheet = { showAuthHalfSheet = true },
                                 onInspectCourse = { inspectingCourse = it },
-                                pendingEditCourse = pendingEditCourse,
-                                onPendingEditConsumed = { pendingEditCourse = null },
+                                onOpenCourseEditor = { editingCourseDraft = it },
+                                onOpenTimeConfig = { showTimeConfigSheet = true },
+                                onOpenTeachingWeekPicker = { showTeachingWeekSheet = true },
                                 onPersistTimeConfig = { syncViewModel.persistScheduleAndTimeConfig() },
                                 dockBottomPadding = dockBottomPadding
                             )
@@ -123,7 +231,19 @@ fun LiquidGlassScaffold(
 
                             AppDestination.Settings -> SettingsScreen(
                                 timeConfig = syncViewModel.timeConfigState,
-                                onPersistTimeConfig = { syncViewModel.persistScheduleAndTimeConfig() },
+                                onOpenTimeConfig = { showTimeConfigSheet = true },
+                                hitokotoSettings = hitokotoUiState.settings,
+                                onHitokotoMasterChange = { hitokotoViewModel.setMasterEnabled(it) },
+                                onHitokotoFloatingChange = { hitokotoViewModel.setFloatingEnabled(it) },
+                                onHitokotoWaterTransitionChange = { hitokotoViewModel.setWaterTransitionEnabled(it) },
+                                onHitokotoIdleTakeoverChange = { hitokotoViewModel.setIdleTitleTakeoverEnabled(it) },
+                                updateState = updateScreenState,
+                                onManualCheckUpdate = { updateViewModel.manualCheckForUpdates() },
+                                onOpenUpdateDetails = { updateViewModel.openUpdateSheet() },
+                                activeSchoolSource = activeSchoolSource,
+                                onSchoolSourceChange = { syncViewModel.updateSchoolSource(it) },
+                                baseTeachingWeek = baseTeachingWeek,
+                                onOpenTeachingWeekPicker = { showTeachingWeekSheet = true },
                                 syncMonthCount = syncMonthCount,
                                 syncRangeSummary = syncRangeSummary,
                                 onSyncMonthCountChange = { syncViewModel.updateSyncMonthCount(it) },
@@ -132,11 +252,25 @@ fun LiquidGlassScaffold(
                         }
                     }
 
+                    // TIER 2B: Subtle non-intrusive update-available banner above Dock (only when auto-check finds a newer release)
+                    val bannerUpdate = updateScreenState.cachedAvailableUpdate
+                    if (updateScreenState.showSubtleUpdateBanner && bannerUpdate != null && !anySheetOpen) {
+                        SubtleUpdateAvailableBanner(
+                            update = bannerUpdate,
+                            onOpenDetails = { updateViewModel.openUpdateSheet() },
+                            onDismiss = { updateViewModel.dismissSubtleBanner() },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = dockBottomPadding)
+                        )
+                    }
+
                     // TIER 2: Preserved Floating 3-Layer Liquid Glass Dock
                     LiquidGlassDock(
                         backdrop = rootBackdrop,
                         selectedDestination = appState.currentDestination,
                         onSelectDestination = { dest ->
+                            interactionToken++
                             motionController.navigateTo(dest) { synced ->
                                 appState.currentDestination = synced
                             }
@@ -144,7 +278,7 @@ fun LiquidGlassScaffold(
                         modifier = Modifier.align(Alignment.BottomCenter)
                     )
 
-                    // TIER 3A: Course Detail Half-Sheet (complete enter/exit flight above Dock)
+                    // TIER 3A: Course Detail Half-Sheet (unified swipe-to-dismiss above Dock)
                     CourseDetailSheet(
                         course = inspectingCourse,
                         timeConfig = syncViewModel.timeConfigState,
@@ -159,11 +293,50 @@ fun LiquidGlassScaffold(
                         onDismiss = { inspectingCourse = null },
                         onEdit = { course ->
                             inspectingCourse = null
-                            pendingEditCourse = course
+                            editingCourseDraft = CourseEditorDraft(existingCourse = course)
                         },
                         onDelete = { course ->
                             syncViewModel.scheduleState.deleteCourse(course.id)
                             inspectingCourse = null
+                        }
+                    )
+
+                    // TIER 3A2: Course Editor Half-Sheet (unified swipe-to-dismiss above Dock)
+                    CourseEditorSheet(
+                        draft = editingCourseDraft,
+                        timeConfig = syncViewModel.timeConfigState,
+                        onDismiss = { editingCourseDraft = null },
+                        onSave = { saved ->
+                            if (editingCourseDraft?.existingCourse != null) {
+                                syncViewModel.scheduleState.updateCourse(saved)
+                            } else {
+                                syncViewModel.scheduleState.addCourse(saved)
+                            }
+                            CoursePalette.swatchHexes.getOrNull(saved.colorIndex)?.let { hex ->
+                                syncViewModel.scheduleState.setUserColorForTitle(saved.title, hex)
+                            }
+                            syncViewModel.persistScheduleAndTimeConfig()
+                            editingCourseDraft = null
+                        }
+                    )
+
+                    // TIER 3A3: Schedule Time Config Half-Sheet (unified swipe-to-dismiss above Dock)
+                    ScheduleTimeConfigSheet(
+                        show = showTimeConfigSheet,
+                        timeConfig = syncViewModel.timeConfigState,
+                        onDismiss = {
+                            showTimeConfigSheet = false
+                            syncViewModel.persistScheduleAndTimeConfig()
+                        }
+                    )
+
+                    // TIER 3A4: User-Customizable Teaching Week Picker Half-Sheet (above Dock)
+                    TeachingWeekPickerSheet(
+                        show = showTeachingWeekSheet,
+                        currentBaseWeek = baseTeachingWeek,
+                        onDismiss = { showTeachingWeekSheet = false },
+                        onConfirmWeek = { newWeek ->
+                            syncViewModel.updateBaseTeachingWeek(newWeek)
                         }
                     )
 
@@ -207,6 +380,15 @@ fun LiquidGlassScaffold(
                             homeworkViewModel.setShowLoginSheet(false)
                         },
                         onLogout = { homeworkViewModel.logoutChaoxing() }
+                    )
+
+                    // TIER 3E: GitHub Update Details, Changelog & Download Half-Sheet (strictly above Liquid Glass Dock)
+                    UpdateDialog(
+                        screenState = updateScreenState,
+                        onDismiss = { updateViewModel.dismissUpdateSheet() },
+                        onStartDownload = { updateViewModel.startDownloadAndVerify() },
+                        onCancelDownload = { updateViewModel.cancelDownload() },
+                        onInstallVerified = { updateViewModel.installVerifiedApk(context) }
                     )
                 }
             }

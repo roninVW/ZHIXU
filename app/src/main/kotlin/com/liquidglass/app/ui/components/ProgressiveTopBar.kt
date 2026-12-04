@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +33,10 @@ import androidx.compose.ui.zIndex
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.liquidglass.app.feature.hitokoto.DynamicHitokotoOverlay
+import com.liquidglass.app.feature.hitokoto.HitokotoMotionMath
+import com.liquidglass.app.feature.hitokoto.LocalHitokotoAmbient
+import com.liquidglass.app.feature.hitokoto.LocalIsActivePage
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 enum class TopBarBlurStyle {
@@ -99,6 +104,7 @@ fun ProgressiveTopBar(
     backdrop: Backdrop,
     blurStyle: TopBarBlurStyle = TopBarBlurStyle.ProgressiveLinear12dp,
     modifier: Modifier = Modifier,
+    hitokotoTopReserve: Dp = 0.dp,
     leadingContent: (@Composable () -> Unit)? = null,
     actions: (@Composable RowScope.() -> Unit)? = null,
     onLeadingWidthMeasuredPx: (Int) -> Unit = {},
@@ -107,7 +113,7 @@ fun ProgressiveTopBar(
 ) {
     val density = LocalDensity.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val barBottomDp = statusBarTop + ProgressiveTopBarDefaults.BarHeight
+    val barBottomDp = statusBarTop + hitokotoTopReserve + ProgressiveTopBarDefaults.BarHeight
     val featherDistanceDp = with(density) {
         ProgressiveTopBarDefaults.ProgressiveFeatherDistancePx.toDp()
     }
@@ -159,12 +165,12 @@ fun ProgressiveTopBar(
             }
         }
 
-        // Layer 2: Crisp Foreground Bar Controls (compactly anchored near top of bar so expanded title starts right below)
+        // Layer 2: Crisp Foreground Bar Controls (positioned cleanly beneath the compact Hitokoto strip)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(top = 2.dp, start = 6.dp, end = 6.dp)
+                .padding(top = hitokotoTopReserve + 2.dp, start = 6.dp, end = 6.dp)
                 .height(38.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -217,7 +223,29 @@ fun ProgressivePageScaffold(
     val density = LocalDensity.current
     val surfaceColor = MiuixTheme.colorScheme.surface
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val barBottomDp = statusBarTop + ProgressiveTopBarDefaults.BarHeight
+    val hitokotoAmbient = LocalHitokotoAmbient.current
+    val isActivePage = LocalIsActivePage.current
+    val hitokotoSettings = hitokotoAmbient.uiState.settings
+    val hitokotoStripHeight = if (hitokotoSettings.enabled) {
+        HitokotoMotionMath.COMPACT_STRIP_HEIGHT_DP.dp
+    } else {
+        0.dp
+    }
+    val topBarTopAnchor = statusBarTop + hitokotoStripHeight
+    val barBottomDp = topBarTopAnchor + ProgressiveTopBarDefaults.BarHeight
+
+    // Inform global idle coordinator of active page scroll collapse state
+    LaunchedEffect(isActivePage, collapseProgress) {
+        if (isActivePage) {
+            hitokotoAmbient.onPageScrollCollapseChanged(collapseProgress)
+        }
+    }
+
+    val effectiveIdleProgress = if (isActivePage && hitokotoSettings.effectiveIdleTakeover) {
+        hitokotoAmbient.idleTakeoverProgress
+    } else {
+        0f
+    }
 
     var leadingWidthPx by remember { mutableIntStateOf(0) }
     var actionsWidthPx by remember { mutableIntStateOf(0) }
@@ -246,6 +274,7 @@ fun ProgressivePageScaffold(
         ProgressiveTopBar(
             backdrop = pageBackdrop,
             blurStyle = blurStyle,
+            hitokotoTopReserve = hitokotoStripHeight,
             leadingContent = leadingContent,
             actions = actions,
             onLeadingWidthMeasuredPx = { leadingWidthPx = it },
@@ -256,21 +285,40 @@ fun ProgressivePageScaffold(
                 .zIndex(1f)
         )
 
-        // Z-Layer 2: THE SINGLE UNIFIED TITLE INSTANCE (40.5sp -> 27sp, gliding OVER the top bar!)
+        // Z-Layer 2: THE SINGLE UNIFIED TITLE INSTANCE (40.5sp -> 27sp, smoothly yielding on 10s idle takeover)
         UnifiedCollapsingTitle(
             title = title,
             subtitle = subtitle,
             collapseProgress = collapseProgress,
-            statusBarTop = statusBarTop,
+            statusBarTop = topBarTopAnchor,
             barHeight = ProgressiveTopBarDefaults.BarHeight,
             leadingReservedWidth = with(density) { leadingWidthPx.toDp() },
             actionsReservedWidth = with(density) { actionsWidthPx.toDp() } + 8.dp,
             titleChangeDirection = titleChangeDirection,
+            idleTakeoverProgress = effectiveIdleProgress,
             subtitleLeading = subtitleLeading,
             subtitleTrailing = subtitleTrailing,
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .zIndex(2f)
         )
+
+        // Z-Layer 3: Dynamic Hitokoto Strip + Water-Surface & 10s Idle Title Takeover Overlay
+        if (hitokotoSettings.enabled) {
+            val expandedTitleYDp = topBarTopAnchor.value + (ProgressiveTopBarDefaults.BarHeight.value - 14f).coerceAtLeast(35f) + 2f
+            DynamicHitokotoOverlay(
+                quote = hitokotoAmbient.uiState.currentQuote,
+                quoteVersion = hitokotoAmbient.uiState.quoteVersion,
+                settings = hitokotoSettings,
+                isActivePage = isActivePage,
+                idleTakeoverProgress = effectiveIdleProgress,
+                statusBarTop = statusBarTop,
+                expandedTitleYDp = expandedTitleYDp,
+                onRequestNextQuote = hitokotoAmbient.onRequestNextQuote,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(3f)
+            )
+        }
     }
 }

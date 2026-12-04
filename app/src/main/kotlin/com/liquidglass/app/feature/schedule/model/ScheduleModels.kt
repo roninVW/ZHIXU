@@ -20,6 +20,31 @@ enum class CourseSource {
     SYNCED
 }
 
+enum class ScheduleSchoolSource(
+    val id: String,
+    val displayName: String,
+    val shortName: String,
+    val subtitle: String
+) {
+    PZHU_ZHIXING(
+        id = "pzhu_zhixing",
+        displayName = "攀枝花学院（智行门户）",
+        shortName = "智行门户",
+        subtitle = "zx.pzhu.cn · 按自然月拉取日程"
+    ),
+    CQJTU(
+        id = "cqjtu",
+        displayName = "重庆交通大学（教务课表）",
+        shortName = "重庆交通大学",
+        subtitle = "jwgln.cqjtu.edu.cn · 按教学周次匹配课程"
+    );
+
+    companion object {
+        fun fromId(id: String?): ScheduleSchoolSource =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: PZHU_ZHIXING
+    }
+}
+
 enum class ScheduleEventType(val defaultLabel: String, val shortBadge: String) {
     COURSE("课务类", "课"),
     EXAM("考务类", "考"),
@@ -223,7 +248,17 @@ data class CourseItem(
     val userId: String? = null,
     val isBusinessEvent: Boolean? = null,
     val extraRawJson: String? = null,
-    val sourceMonthKey: String? = null // "yyyy-MM" for partial-month sync preservation
+    val sourceMonthKey: String? = null, // "yyyy-MM" for partial-month sync preservation
+    // Multi-school isolation & CQJTU curriculum metadata
+    val providerId: String? = null,
+    val activeWeeks: List<Int> = emptyList(),
+    val classWeek: String? = null,
+    val classWeekDetails: String? = null,
+    val classTimeRaw: String? = null,
+    val buildingName: String = "",
+    val classroomName: String = "",
+    val classGroup: String = "",
+    val assessmentMethod: String = ""
 ) {
     val displayTypeName: String
         get() = typeName.ifBlank {
@@ -254,12 +289,32 @@ data class CourseItem(
 
         fun buildCourseIdentityKey(title: String, location: String, teacher: String): String =
             "${normalizeIdentityPart(title)}|${normalizeIdentityPart(location)}|${normalizeIdentityPart(teacher)}"
+
+        fun formatWeeksCompact(weeks: List<Int>): String {
+            val sorted = weeks.filter { it > 0 }.distinct().sorted()
+            if (sorted.isEmpty()) return ""
+            val ranges = mutableListOf<String>()
+            var start = sorted.first()
+            var prev = start
+            for (i in 1 until sorted.size) {
+                val cur = sorted[i]
+                if (cur == prev + 1) {
+                    prev = cur
+                } else {
+                    ranges.add(if (start == prev) "$start" else "$start-$prev")
+                    start = cur
+                    prev = cur
+                }
+            }
+            ranges.add(if (start == prev) "$start" else "$start-$prev")
+            return ranges.joinToString(", ")
+        }
     }
 
     fun resolvedTimeRange(config: ScheduleTimeConfigState): Pair<Int, Int> {
         if (isAllDay) return 0 to (23 * 60 + 59)
-        // Remote synced events always prioritize their actual parsed start/end times
-        if (source == CourseSource.SYNCED || usesCustomTime) {
+        // Remote synced events with explicit times always prioritize their actual parsed start/end times
+        if (usesCustomTime) {
             return startMinute to endMinute.coerceAtLeast(startMinute + 15)
         }
         if (startSection != null && endSection != null) {
@@ -303,14 +358,38 @@ data class CourseItem(
 
     fun sectionLabel(config: ScheduleTimeConfigState): String {
         if (isAllDay) return "全天"
-        if (source != CourseSource.SYNCED && !usesCustomTime && startSection != null && endSection != null) {
+        if (startSection != null && endSection != null) {
             return if (startSection == endSection) "第 $startSection 节" else "$startSection-$endSection 节"
         }
         val (s, e) = resolvedTimeRange(config)
         return ScheduleTimeConfig.inferSectionSummary(s, e, config.sections)
     }
 
-    fun isActiveInWeek(week: Int): Boolean = week in startWeek..endWeek
+    fun isActiveInWeek(week: Int): Boolean {
+        if (activeWeeks.isNotEmpty()) return week in activeWeeks
+        return week in startWeek..endWeek
+    }
+
+    fun formattedWeekSummary(): String {
+        if (activeWeeks.isNotEmpty()) {
+            val compact = formatWeeksCompact(activeWeeks)
+            val rangeHint = classWeek?.trim()?.takeIf { it.isNotEmpty() }
+            return if (rangeHint != null && rangeHint != compact && !compact.contains(rangeHint)) {
+                "第 $compact 周（原始范围：$rangeHint）"
+            } else {
+                "第 $compact 周"
+            }
+        }
+        val rawRange = classWeek?.trim()?.takeIf { it.isNotEmpty() }
+        if (rawRange != null) return "第 $rawRange 周"
+        return if (startWeek == endWeek) "第 $startWeek 周" else "第 $startWeek - $endWeek 周"
+    }
+
+    val effectiveProviderId: String?
+        get() = when (source) {
+            CourseSource.SYNCED -> providerId?.takeIf { it.isNotBlank() } ?: ScheduleSchoolSource.PZHU_ZHIXING.id
+            else -> null
+        }
 
     /**
      * Projects this course onto a specific [CalendarDayInfo].
@@ -659,6 +738,14 @@ class ScheduleUiState(
     var demoCoursesCleared by mutableStateOf(false)
         private set
 
+    /** User-selected school schedule source (defaults to existing PZHU Zhixing portal). */
+    var activeSchoolSource by mutableStateOf(ScheduleSchoolSource.PZHU_ZHIXING)
+        private set
+
+    /** User-configured current teaching week (for `weekOffset == 0`), never derived from calendar week. */
+    var baseTeachingWeek by mutableIntStateOf(ScheduleTimeConfig.BASE_CURRENT_WEEK)
+        private set
+
     var weekOffset by mutableIntStateOf(0)
         private set
 
@@ -674,7 +761,7 @@ class ScheduleUiState(
     }
 
     val currentWeekNumber: Int
-        get() = (ScheduleTimeConfig.BASE_CURRENT_WEEK + weekOffset).coerceAtLeast(1)
+        get() = (baseTeachingWeek + weekOffset).coerceIn(1, MAX_TEACHING_WEEK)
 
     val weekDays: List<CalendarDayInfo>
         get() = ScheduleDateUtils.weekDaysForOffset(weekOffset)
@@ -683,11 +770,46 @@ class ScheduleUiState(
         get() = weekOffset == 0
 
     /**
+     * Courses visible under the currently selected [activeSchoolSource]:
+     * - Always includes all user [CourseSource.MANUAL] courses (and [CourseSource.DEMO] before first sync).
+     * - Includes ONLY [CourseSource.SYNCED] courses belonging to [activeSchoolSource], strictly
+     *   isolating data across different schools without deleting any other school's cached data.
+     */
+    val visibleCourses: List<CourseItem>
+        get() = courses.filter { item ->
+            when (item.source) {
+                CourseSource.SYNCED -> item.effectiveProviderId == activeSchoolSource.id
+                CourseSource.MANUAL, CourseSource.DEMO -> true
+            }
+        }
+
+    fun selectSchoolSource(source: ScheduleSchoolSource) {
+        if (activeSchoolSource == source) return
+        activeSchoolSource = source
+        onCoursesMutated?.invoke(courses.toList())
+    }
+
+    fun applyBaseTeachingWeek(week: Int) {
+        val clamped = week.coerceIn(1, MAX_TEACHING_WEEK)
+        if (baseTeachingWeek == clamped && weekOffset == 0) return
+        val prevDisplayed = currentWeekNumber
+        baseTeachingWeek = clamped
+        weekOffset = 0
+        lastWeekChangeDirection = when {
+            clamped > prevDisplayed -> 1
+            clamped < prevDisplayed -> -1
+            else -> 0
+        }
+        onCoursesMutated?.invoke(courses.toList())
+    }
+
+    /**
      * Projects all matching courses onto [day] (supporting exact calendar dates, multi-day spans,
-     * all-day events, and recurring manual/demo courses) for consistent display across both views.
+     * all-day events, teaching-week matched courses, and recurring manual/demo courses) for
+     * consistent display across both views.
      */
     fun occurrencesForDay(day: CalendarDayInfo, weekNumber: Int = currentWeekNumber): List<DayCourseOccurrence> {
-        return courses
+        return visibleCourses
             .mapNotNull { it.projectOntoDay(day, weekNumber, timeConfig) }
             .sortedWith(
                 compareBy<DayCourseOccurrence> { !it.renderAsAllDay }
@@ -709,7 +831,7 @@ class ScheduleUiState(
     }
 
     fun goToNextWeek() {
-        if (currentWeekNumber < 24) {
+        if (currentWeekNumber < MAX_TEACHING_WEEK) {
             lastWeekChangeDirection = 1
             weekOffset += 1
         }
@@ -833,8 +955,12 @@ class ScheduleUiState(
         saved: List<CourseItem>,
         demoCleared: Boolean = false,
         savedUserColors: Map<String, String> = emptyMap(),
-        savedAutoColors: Map<String, String> = emptyMap()
+        savedAutoColors: Map<String, String> = emptyMap(),
+        savedSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.PZHU_ZHIXING,
+        savedBaseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK
     ) {
+        activeSchoolSource = savedSchoolSource
+        baseTeachingWeek = savedBaseTeachingWeek.coerceIn(1, MAX_TEACHING_WEEK)
         if (savedUserColors.isNotEmpty()) {
             userTitleColors.clear()
             savedUserColors.forEach { (k, v) ->
@@ -860,40 +986,54 @@ class ScheduleUiState(
     }
 
     /**
-     * Atomic, idempotent merge of verified remote synced courses:
-     * - When [fullRangeSucceeded] is true and [succeededMonthKeys] is non-empty, replaces old
-     *   synced events belonging to those succeeded months cleanly while preserving synced events
-     *   outside that window AND preserving 100% of user [CourseSource.MANUAL] courses.
-     * - When [fullRangeSucceeded] is false (partial month failures), strictly preserves all old
-     *   synced courses from failed months and only upserts courses from [succeededMonthKeys].
+     * Atomic, idempotent, school-isolated merge of verified remote synced courses:
+     * - Strictly isolates data by [providerId]: synced courses from OTHER schools are NEVER touched.
+     * - Strictly preserves 100% of user [CourseSource.MANUAL] courses.
+     * - When [succeededMonthKeys] is non-empty and [fullRangeSucceeded] is true (month-window sync),
+     *   replaces old synced events for [providerId] inside those months while keeping outside months.
+     * - When [replaceAllForProvider] is true and [fullRangeSucceeded] is true (full-term curriculum sync),
+     *   replaces old synced events belonging ONLY to [providerId].
      * - Rejects empty or invalid batches without modifying existing courses or [demoCoursesCleared].
      * - On first valid batch, permanently clears ALL [CourseSource.DEMO] courses across all weeks.
      */
     fun mergeSyncedCourses(
         incoming: List<CourseItem>,
         succeededMonthKeys: Set<String> = emptySet(),
-        fullRangeSucceeded: Boolean = true
+        fullRangeSucceeded: Boolean = true,
+        providerId: String = ScheduleSchoolSource.PZHU_ZHIXING.id,
+        replaceAllForProvider: Boolean = false
     ): Int {
         val validIncoming = incoming.filter(::isValidSyncedCourse)
         if (validIncoming.isEmpty()) return 0
 
         val manualCourses = courses.filter { it.source == CourseSource.MANUAL }
-        val existingSynced = courses.filter { it.source == CourseSource.SYNCED }
+        val otherProviderSynced = courses.filter {
+            it.source == CourseSource.SYNCED && it.effectiveProviderId != providerId
+        }
+        val targetProviderSynced = courses.filter {
+            it.source == CourseSource.SYNCED && it.effectiveProviderId == providerId
+        }
 
         val mergedSyncedByKey = LinkedHashMap<String, CourseItem>()
 
-        existingSynced.forEach { item ->
-            val inReplacedWindow = fullRangeSucceeded &&
+        targetProviderSynced.forEach { item ->
+            val inReplacedMonthWindow = fullRangeSucceeded &&
                 succeededMonthKeys.isNotEmpty() &&
                 item.sourceMonthKey != null &&
                 item.sourceMonthKey in succeededMonthKeys
-            if (!inReplacedWindow) {
+            val replacedByFullProviderSync = fullRangeSucceeded && replaceAllForProvider
+            if (!inReplacedMonthWindow && !replacedByFullProviderSync) {
                 mergedSyncedByKey[syncKeyOf(item)] = item
             }
         }
 
         validIncoming.forEach { raw ->
-            val syncedItem = raw.copy(source = CourseSource.SYNCED, usesCustomTime = true)
+            val keepCustomTime = raw.usesCustomTime || raw.startSection == null
+            val syncedItem = raw.copy(
+                source = CourseSource.SYNCED,
+                providerId = providerId,
+                usesCustomTime = keepCustomTime
+            )
             val key = syncKeyOf(syncedItem)
             val prev = mergedSyncedByKey[key]
             mergedSyncedByKey[key] = if (prev != null) {
@@ -906,6 +1046,7 @@ class ScheduleUiState(
         demoCoursesCleared = true
         courses.clear()
         courses.addAll(manualCourses)
+        courses.addAll(otherProviderSynced)
         courses.addAll(mergedSyncedByKey.values)
         // Assign stable colors for newly imported titles while strictly preserving all user custom colors
         ensureTitleColorsAssigned(courses)
@@ -914,6 +1055,8 @@ class ScheduleUiState(
     }
 
     companion object {
+        const val MAX_TEACHING_WEEK = 30
+
         fun normalizeTitleKey(title: String): String = title.trim().lowercase(Locale.US)
         fun isValidSyncedCourse(course: CourseItem): Boolean {
             if (course.title.isBlank() || course.dayOfWeek !in 1..7) return false
@@ -925,14 +1068,17 @@ class ScheduleUiState(
         }
 
         /**
-         * Stable deduplication key:
-         * - Primary: remote `eventId` (when non-null & non-blank).
-         * - Fallback: composite `(userId, title, location, startDate, startTime, endDate, endTime, allDay)`.
+         * Stable school-scoped deduplication key:
+         * - Always prefixed with `providerId` so different schools never collide on ID or title.
+         * - Primary: remote `eventId` / composite remote key (when non-null & non-blank).
+         * - Fallback: composite `(userId, title, location, startDate, startTime, endDate, endTime, allDay, dayOfWeek, activeWeeks)`.
          */
         fun syncKeyOf(course: CourseItem): String {
+            val prov = course.providerId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ScheduleSchoolSource.PZHU_ZHIXING.id
             val rid = course.remoteId?.trim().orEmpty()
             if (rid.isNotEmpty() && !rid.equals("null", ignoreCase = true)) {
-                return "eid:$rid"
+                return "$prov|eid:$rid"
             }
             val uid = course.userId?.trim().orEmpty()
             val t = course.title.trim().lowercase()
@@ -941,7 +1087,8 @@ class ScheduleUiState(
             val ed = course.endDate.orEmpty()
             val st = course.startTimeRaw ?: course.startMinute.toString()
             val et = course.endTimeRaw ?: course.endMinute.toString()
-            return "fb:$uid|$t|$loc|$sd|$st|$ed|$et|${course.isAllDay}|${course.dayOfWeek}"
+            val weeks = if (course.activeWeeks.isNotEmpty()) course.activeWeeks.joinToString(",") else ""
+            return "$prov|fb:$uid|$t|$loc|$sd|$st|$ed|$et|${course.isAllDay}|${course.dayOfWeek}|$weeks"
         }
     }
 }

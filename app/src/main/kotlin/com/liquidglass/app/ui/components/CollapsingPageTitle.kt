@@ -1,5 +1,6 @@
 package com.liquidglass.app.ui.components
 
+import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -22,9 +23,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import com.liquidglass.app.feature.hitokoto.HitokotoMotionMath
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -328,6 +332,7 @@ fun UnifiedCollapsingTitle(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     titleChangeDirection: Int = 0,
+    idleTakeoverProgress: Float = 0f,
     subtitleLeading: (@Composable RowScope.() -> Unit)? = null,
     subtitleTrailing: (@Composable RowScope.() -> Unit)? = null
 ) {
@@ -349,11 +354,31 @@ fun UnifiedCollapsingTitle(
         compactYDp = compactYDp
     )
 
+    // Coordinated 10-second idle Hitokoto takeover: blurs & dissolves original title smoothly
+    val takeover = if (idleTakeoverProgress > 0.001f) {
+        HitokotoMotionMath.computeIdleTakeoverMotion(
+            progress = idleTakeoverProgress,
+            compactYDp = statusBarTop.value,
+            expandedTitleYDp = expandedYDp
+        )
+    } else null
+    val titleAlpha = takeover?.originalTitleAlpha ?: 1f
+    val titleBlurPx = with(density) { (takeover?.originalTitleBlurDp ?: 0f).dp.toPx() }
+
     val titleColor = MiuixTheme.colorScheme.onSurface
     val subtitleColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
 
     Layout(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                alpha = titleAlpha
+                renderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && titleBlurPx > 0.4f) {
+                    BlurEffect(titleBlurPx, titleBlurPx, TileMode.Decal)
+                } else {
+                    null
+                }
+            },
         content = {
             // Child 0: THE SINGLE TITLE INSTANCE (high-res 40.5sp smoothly GPU-scaled down to 27sp)
             ContinuousRelayText(

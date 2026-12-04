@@ -4,6 +4,7 @@ import com.liquidglass.app.feature.schedule.model.CourseItem
 import com.liquidglass.app.feature.schedule.model.CoursePalette
 import com.liquidglass.app.feature.schedule.model.CourseSource
 import com.liquidglass.app.feature.schedule.model.ScheduleEventType
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
 import com.liquidglass.app.feature.schedule.model.ScheduleUiState
@@ -294,7 +295,8 @@ object ZxEventParser {
             userId = userId,
             isBusinessEvent = isBusinessEvent,
             extraRawJson = extraJson,
-            sourceMonthKey = sourceMonthKey ?: startDateIso?.take(7)
+            sourceMonthKey = sourceMonthKey ?: startDateIso?.take(7),
+            providerId = ScheduleSchoolSource.PZHU_ZHIXING.id
         )
 
         val stableDedupKey = ScheduleUiState.syncKeyOf(candidate)

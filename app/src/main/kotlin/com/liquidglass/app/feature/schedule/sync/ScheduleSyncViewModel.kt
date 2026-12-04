@@ -10,15 +10,21 @@ import com.liquidglass.app.data.auth.PacketCaptureManager
 import com.liquidglass.app.data.auth.PortalCredentials
 import com.liquidglass.app.data.network.TemporaryProxyManager
 import com.liquidglass.app.data.network.TemporaryProxyState
-import com.liquidglass.app.data.schedule.PortalBatchFetchOutcome
+import com.liquidglass.app.data.schedule.CqjtuApiClient
+import com.liquidglass.app.data.schedule.CqjtuScheduleProvider
+import com.liquidglass.app.data.schedule.PzhZhixingScheduleProvider
 import com.liquidglass.app.data.schedule.ScheduleLocalStore
-import com.liquidglass.app.data.schedule.ZxEventParser
+import com.liquidglass.app.data.schedule.ScheduleProvider
+import com.liquidglass.app.data.schedule.ScheduleProviderOutcome
+import com.liquidglass.app.data.schedule.ScheduleSyncRequest
 import com.liquidglass.app.data.schedule.ZxPortalApiClient
 import com.liquidglass.app.data.vpn.PortalCaptureVpnService
 import com.liquidglass.app.data.vpn.VpnCaptureBridge
 import com.liquidglass.app.data.vpn.VpnCaptureState
 import com.liquidglass.app.domain.auth.AuthErrorCategory
 import com.liquidglass.app.domain.auth.AuthStatus
+import com.liquidglass.app.feature.schedule.model.ScheduleSchoolSource
+import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfig
 import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
 import com.liquidglass.app.feature.schedule.model.ScheduleUiState
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +61,11 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     private val credentialStore = CredentialStore(application)
     private val localStore = ScheduleLocalStore(application)
     private val apiClient = ZxPortalApiClient()
+    private val cqjtuApiClient = CqjtuApiClient()
+    private val providers: Map<ScheduleSchoolSource, ScheduleProvider> = mapOf(
+        ScheduleSchoolSource.PZHU_ZHIXING to PzhZhixingScheduleProvider(apiClient),
+        ScheduleSchoolSource.CQJTU to CqjtuScheduleProvider(cqjtuApiClient)
+    )
     private val packetCaptureManager = PacketCaptureManager()
     private val temporaryProxyManager = TemporaryProxyManager(application, packetCaptureManager)
 
@@ -70,6 +81,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     private val _syncMonthCount = MutableStateFlow(ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT)
     val syncMonthCount: StateFlow<Int> = _syncMonthCount.asStateFlow()
     private var syncMonthCountCustomized: Boolean = false
+
+    private val _activeSchoolSource = MutableStateFlow(ScheduleSchoolSource.PZHU_ZHIXING)
+    val activeSchoolSource: StateFlow<ScheduleSchoolSource> = _activeSchoolSource.asStateFlow()
+
+    private val _baseTeachingWeek = MutableStateFlow(ScheduleTimeConfig.BASE_CURRENT_WEEK)
+    val baseTeachingWeek: StateFlow<Int> = _baseTeachingWeek.asStateFlow()
 
     val proxyState: StateFlow<TemporaryProxyState> = temporaryProxyManager.state
     val vpnState: StateFlow<VpnCaptureState> = VpnCaptureBridge.state
@@ -109,14 +126,16 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
             }
             timeConfigState.defaultBreakMinutes = saved.defaultBreakMinutes
             timeConfigState.updateBoundaries(saved.afternoonBoundaryMinute, saved.eveningBoundaryMinute)
-            if (saved.courses.isNotEmpty() || saved.demoCoursesCleared || saved.userTitleColors.isNotEmpty() || saved.autoTitleColors.isNotEmpty()) {
-                scheduleState.replaceFromPersistence(
-                    saved = saved.courses,
-                    demoCleared = saved.demoCoursesCleared,
-                    savedUserColors = saved.userTitleColors,
-                    savedAutoColors = saved.autoTitleColors
-                )
-            }
+            _activeSchoolSource.value = saved.activeSchoolSource
+            _baseTeachingWeek.value = saved.baseTeachingWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
+            scheduleState.replaceFromPersistence(
+                saved = saved.courses,
+                demoCleared = saved.demoCoursesCleared,
+                savedUserColors = saved.userTitleColors,
+                savedAutoColors = saved.autoTitleColors,
+                savedSchoolSource = saved.activeSchoolSource,
+                savedBaseTeachingWeek = saved.baseTeachingWeek
+            )
             _syncMonthCount.value = saved.syncMonthCount.coerceIn(1, 12)
             syncMonthCountCustomized = saved.syncMonthCountCustomized
             _syncState.value = _syncState.value.copy(lastSyncTimeMillis = saved.lastSyncTimeMillis)
@@ -125,6 +144,33 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
 
     fun formatSyncRangeSummary(monthCount: Int = _syncMonthCount.value): String =
         apiClient.formatRangeSummary(monthCount)
+
+    /**
+     * Switches the active school schedule source without overwriting or clearing any other
+     * school's synced courses or user-added manual courses.
+     */
+    fun updateSchoolSource(source: ScheduleSchoolSource) {
+        if (_activeSchoolSource.value == source && scheduleState.activeSchoolSource == source) return
+        _activeSchoolSource.value = source
+        scheduleState.selectSchoolSource(source)
+        _syncState.value = _syncState.value.copy(
+            statusMessage = "已切换课表获取方式：${source.displayName}（已有本地与手动课程均已保留）",
+            errorCategory = AuthErrorCategory.None,
+            errorDetail = null
+        )
+        persistAllAsync()
+    }
+
+    /**
+     * Updates the user-specified current teaching week (1..30) and refreshes the schedule display
+     * immediately without triggering any network request.
+     */
+    fun updateBaseTeachingWeek(week: Int) {
+        val safe = week.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
+        _baseTeachingWeek.value = safe
+        scheduleState.applyBaseTeachingWeek(safe)
+        persistAllAsync()
+    }
 
     /**
      * Updates user-configured sync month range without clearing any existing courses.
@@ -142,25 +188,33 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         persistAllAsync()
     }
 
-    private fun persistAllAsync() {
+    private fun saveAllSnapshot(lastSyncMillis: Long) {
         val coursesCopy = scheduleState.courses.toList()
         val demoCleared = scheduleState.demoCoursesCleared
-        val lastSync = _syncState.value.lastSyncTimeMillis
         val monthCount = _syncMonthCount.value
         val customized = syncMonthCountCustomized
         val userColorsCopy = scheduleState.userTitleColors.toMap()
         val autoColorsCopy = scheduleState.autoTitleColors.toMap()
+        val schoolSource = _activeSchoolSource.value
+        val teachingWeek = _baseTeachingWeek.value
+        localStore.save(
+            courses = coursesCopy,
+            timeConfig = timeConfigState,
+            lastSyncTimeMillis = lastSyncMillis,
+            demoCoursesCleared = demoCleared,
+            syncMonthCount = monthCount,
+            syncMonthCountCustomized = customized,
+            userTitleColors = userColorsCopy,
+            autoTitleColors = autoColorsCopy,
+            activeSchoolSource = schoolSource,
+            baseTeachingWeek = teachingWeek
+        )
+    }
+
+    private fun persistAllAsync() {
+        val lastSync = _syncState.value.lastSyncTimeMillis
         viewModelScope.launch(Dispatchers.IO) {
-            localStore.save(
-                courses = coursesCopy,
-                timeConfig = timeConfigState,
-                lastSyncTimeMillis = lastSync,
-                demoCoursesCleared = demoCleared,
-                syncMonthCount = monthCount,
-                syncMonthCountCustomized = customized,
-                userTitleColors = userColorsCopy,
-                autoTitleColors = autoColorsCopy
-            )
+            saveAllSnapshot(lastSync)
         }
     }
 
@@ -201,122 +255,103 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                 return@launch
             }
 
+            val selectedSource = _activeSchoolSource.value
+            val provider = providers[selectedSource] ?: providers.getValue(ScheduleSchoolSource.PZHU_ZHIXING)
+
             val meta = cred.toSafeMetadata()
-            if (!cred.hasBearer) {
+            val validationIssue = provider.validateCredentials(cred)
+            if (validationIssue != null) {
                 _syncState.value = _syncState.value.copy(
-                    authStatus = AuthStatus.Expired,
+                    authStatus = if (validationIssue.errorCategory == AuthErrorCategory.MissingCredentials) {
+                        AuthStatus.Unauthorized
+                    } else {
+                        AuthStatus.Expired
+                    },
                     metadata = meta,
-                    statusMessage = "缺少 Bearer Token，请重新捕获完整凭据",
-                    errorCategory = AuthErrorCategory.MissingBearer,
-                    errorDetail = "智行门户 /api/Sch/GetMyEvents 接口要求携带 Authorization: Bearer 令牌。",
+                    statusMessage = validationIssue.statusMessage,
+                    errorCategory = validationIssue.errorCategory,
+                    errorDetail = validationIssue.errorDetail,
                     isBusy = false
                 )
                 return@launch
             }
 
-            if (meta.isLocallyExpired) {
-                _syncState.value = _syncState.value.copy(
-                    authStatus = AuthStatus.Expired,
-                    metadata = meta,
-                    statusMessage = "JWT 授权令牌已过期，请重新在企业微信授权",
-                    errorCategory = AuthErrorCategory.CredentialsExpired,
-                    errorDetail = "本地解析令牌过期时间已过，保留现有本地课表。",
-                    isBusy = false
-                )
-                return@launch
-            }
-
-            // Credentials present & locally valid -> enter Syncing state on Dispatchers.IO with resilient per-month fetch
+            // Credentials present & locally valid -> enter Syncing state on Dispatchers.IO via active provider
             val targetMonths = _syncMonthCount.value.coerceIn(1, 12)
-            val rangeSummary = apiClient.formatRangeSummary(targetMonths)
+            val request = ScheduleSyncRequest(
+                credentials = cred,
+                timeConfig = timeConfigState,
+                monthCount = targetMonths,
+                maxRetries = maxRetries.coerceAtMost(2)
+            )
             _syncState.value = _syncState.value.copy(
                 authStatus = AuthStatus.Syncing,
                 metadata = meta,
-                statusMessage = "正在后台同步 $rangeSummary（最近 $targetMonths 个月）课表…",
+                statusMessage = provider.syncingStatusMessage(request),
                 isBusy = true
             )
 
-            val batchOutcome = withContext(Dispatchers.IO) {
-                apiClient.fetchRecentMonthsResilient(
-                    credentials = cred,
-                    monthCount = targetMonths,
-                    perMonthRetries = maxRetries.coerceAtMost(2)
-                )
-            }
-
-            when (batchOutcome) {
-                is PortalBatchFetchOutcome.SessionExpired -> {
+            when (val outcome = provider.fetchAndParse(request)) {
+                is ScheduleProviderOutcome.SessionExpired -> {
                     _syncState.value = _syncState.value.copy(
                         authStatus = AuthStatus.Expired,
                         metadata = meta,
                         statusMessage = "授权凭据已过期，请重新授权",
                         errorCategory = AuthErrorCategory.CredentialsExpired,
-                        errorDetail = "${batchOutcome.reason}（已保留本地课表数据）",
+                        errorDetail = "${outcome.reason}（已保留本地课表数据）",
                         isBusy = false
                     )
                 }
 
-                is PortalBatchFetchOutcome.BatchResult -> {
-                    if (batchOutcome.allFailed) {
-                        val firstReason = batchOutcome.failedMonths.firstOrNull()?.second ?: "网络请求失败"
-                        _syncState.value = _syncState.value.copy(
-                            authStatus = AuthStatus.SyncFailed,
-                            metadata = meta,
-                            statusMessage = "课表同步失败，已保留本地课表",
-                            errorCategory = AuthErrorCategory.NetworkUnavailable,
-                            errorDetail = "$firstReason（未修改已有课表，网络恢复后可重试）",
-                            isBusy = false
-                        )
-                        return@launch
-                    }
+                is ScheduleProviderOutcome.NetworkError -> {
+                    _syncState.value = _syncState.value.copy(
+                        authStatus = AuthStatus.SyncFailed,
+                        metadata = meta,
+                        statusMessage = "课表同步失败，已保留本地课表",
+                        errorCategory = AuthErrorCategory.NetworkUnavailable,
+                        errorDetail = "${outcome.reason}（未修改已有课表，网络恢复后可重试）",
+                        isBusy = false
+                    )
+                }
 
-                    val parseResult = withContext(Dispatchers.Default) {
-                        ZxEventParser.parseMonthPayloadsWithSource(batchOutcome.succeededMonths, timeConfigState)
-                    }
-                    val parsedCourses = parseResult.getOrElse { parseErr ->
-                        _syncState.value = _syncState.value.copy(
-                            authStatus = AuthStatus.SyncFailed,
-                            metadata = meta,
-                            statusMessage = "课表数据解析异常，已保留原有课表",
-                            errorCategory = AuthErrorCategory.ParseError,
-                            errorDetail = "${parseErr.message ?: "响应结构异常"}（未清空任何本地课程）",
-                            isBusy = false
-                        )
-                        return@launch
-                    }
+                is ScheduleProviderOutcome.ParseError -> {
+                    _syncState.value = _syncState.value.copy(
+                        authStatus = AuthStatus.SyncFailed,
+                        metadata = meta,
+                        statusMessage = outcome.reason,
+                        errorCategory = AuthErrorCategory.ParseError,
+                        errorDetail = outcome.detail,
+                        isBusy = false
+                    )
+                }
 
-                    if (parsedCourses.isEmpty()) {
+                is ScheduleProviderOutcome.Success -> {
+                    val hadDemoBeforeSync = !scheduleState.demoCoursesCleared
+                    val mergedCount = scheduleState.mergeSyncedCourses(
+                        incoming = outcome.courses,
+                        succeededMonthKeys = outcome.succeededMonthKeys,
+                        fullRangeSucceeded = outcome.fullRangeSucceeded,
+                        providerId = provider.source.id,
+                        replaceAllForProvider = outcome.replaceAllForProvider
+                    )
+                    if (mergedCount <= 0) {
                         _syncState.value = _syncState.value.copy(
                             authStatus = AuthStatus.SyncFailed,
                             metadata = meta,
                             statusMessage = "未获取到有效课表数据，已保留原有课表",
                             errorCategory = AuthErrorCategory.ParseError,
-                            errorDetail = "所选范围（$rangeSummary）返回课表为空或字段不完整，未清理示例或已有课程。",
+                            errorDetail = "同步返回的数据均不完整，未修改本地课表。",
                             isBusy = false
                         )
                         return@launch
                     }
 
-                    val hadDemoBeforeSync = !scheduleState.demoCoursesCleared
-                    val succeededKeys = batchOutcome.succeededMonths.map { it.first.key }.toSet()
-                    val mergedCount = scheduleState.mergeSyncedCourses(
-                        incoming = parsedCourses,
-                        succeededMonthKeys = succeededKeys,
-                        fullRangeSucceeded = batchOutcome.allSucceeded
-                    )
                     val now = System.currentTimeMillis()
                     withContext(Dispatchers.IO) {
-                        localStore.save(
-                            courses = scheduleState.courses.toList(),
-                            timeConfig = timeConfigState,
-                            lastSyncTimeMillis = now,
-                            demoCoursesCleared = scheduleState.demoCoursesCleared,
-                            syncMonthCount = targetMonths
-                        )
+                        saveAllSnapshot(now)
                     }
 
-                    if (batchOutcome.isPartialFailure) {
-                        val failedLabels = batchOutcome.failedMonths.joinToString("、") { it.first.displayLabel }
+                    if (!outcome.partialFailureDetail.isNullOrBlank()) {
                         _syncState.value = _syncState.value.copy(
                             authStatus = AuthStatus.SyncFailed,
                             metadata = cred.toSafeMetadata(now),
@@ -324,7 +359,7 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             lastSyncedEventCount = mergedCount,
                             statusMessage = "部分月份同步失败，已更新成功月份并保留旧数据",
                             errorCategory = AuthErrorCategory.NetworkUnavailable,
-                            errorDetail = "失败月份：$failedLabels；成功月份已更新 $mergedCount 条事件，原有数据未丢失。",
+                            errorDetail = outcome.partialFailureDetail,
                             isBusy = false
                         )
                     } else {
@@ -334,9 +369,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             lastSyncTimeMillis = now,
                             lastSyncedEventCount = mergedCount,
                             statusMessage = if (hadDemoBeforeSync) {
-                                "首次同步成功（$rangeSummary），已写入 $mergedCount 条课程并清理全部示例课程"
+                                "首次同步成功（${outcome.rangeLabel}），已写入 $mergedCount 条课程并清理全部示例课程"
                             } else {
-                                "同步成功（$rangeSummary），已更新 $mergedCount 条课程事件"
+                                "同步成功（${outcome.rangeLabel}），已更新 $mergedCount 条课程"
                             },
                             errorCategory = AuthErrorCategory.None,
                             errorDetail = null,
