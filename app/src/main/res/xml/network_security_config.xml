@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- zx.pzhu.cn OAuth callback and calendar API use plaintext HTTP (verified in zx-portal-auth HANDOFF.md) -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">zx.pzhu.cn</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

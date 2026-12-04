@@ -1,0 +1,333 @@
+package com.liquidglass.app.feature.schedule.view
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.liquidglass.app.core.LocalAppState
+import com.liquidglass.app.feature.schedule.model.CourseColorStyle
+import com.liquidglass.app.feature.schedule.model.CourseItem
+import com.liquidglass.app.feature.schedule.model.DayCourseOccurrence
+import com.liquidglass.app.feature.schedule.model.ScheduleTimeConfigState
+import com.liquidglass.app.feature.schedule.model.ScheduleUiState
+import com.liquidglass.app.ui.components.CollapsingTitleDefaults
+import com.liquidglass.app.ui.miuix.MiuixTagBadge
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.SmallTitle
+import top.yukonga.miuix.kmp.basic.TabRowWithContour
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
+
+/**
+ * Traditional day-focused schedule view sharing the exact same ScheduleUiState and
+ * live ScheduleTimeConfigState as WeeklyCalendarView.
+ */
+@Composable
+fun TraditionalScheduleView(
+    state: ScheduleUiState,
+    listState: LazyListState,
+    topBarInset: Dp,
+    dockBottomPadding: Dp,
+    onCourseClick: (CourseItem) -> Unit,
+    onAddCourseForDay: (dayOfWeek: Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isDark = LocalAppState.current.isDarkTheme
+    val timeConfig = state.timeConfig
+    val weekDays = state.weekDays
+    val selectedDay = state.selectedDayOfWeek
+    val selectedDayInfo = weekDays[(selectedDay - 1).coerceIn(0, 6)]
+    val dayOccurrences = state.occurrencesForDay(selectedDayInfo, state.currentWeekNumber)
+    val allDayOccurrences = dayOccurrences.filter { it.renderAsAllDay }
+    val timedOccurrences = dayOccurrences.filterNot { it.renderAsAllDay }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 12.dp,
+            end = 12.dp,
+            top = topBarInset,
+            bottom = dockBottomPadding
+        ),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "traditional_large_title_spacer") {
+            Spacer(modifier = Modifier.height(CollapsingTitleDefaults.LargeTitleSlotHeight))
+        }
+        // Day selector synchronized with WeeklyCalendarView
+        item(key = "traditional_day_tabs") {
+            TabRowWithContour(
+                tabs = weekDays.map { "${it.weekdayShort} ${it.dayOfMonth}" },
+                selectedTabIndex = (selectedDay - 1).coerceIn(0, 6),
+                onTabSelected = { state.selectDay(it + 1) },
+                minWidth = 68.dp
+            )
+        }
+
+        item(key = "traditional_day_header") {
+            SmallTitle(
+                text = "${selectedDayInfo.month}月${selectedDayInfo.dayOfMonth}日 ${selectedDayInfo.weekdayShort} · 共 ${dayOccurrences.size} 项安排",
+                insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+
+        if (dayOccurrences.isEmpty()) {
+            item(key = "traditional_empty") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    insideMargin = PaddingValues(24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "${selectedDayInfo.weekdayShort}暂无安排",
+                            style = MiuixTheme.textStyles.headline2,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        TextButton(
+                            text = "添加${selectedDayInfo.weekdayShort}课程",
+                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            onClick = { onAddCourseForDay(selectedDay) }
+                        )
+                    }
+                }
+            }
+        } else {
+            if (allDayOccurrences.isNotEmpty()) {
+                item(key = "traditional_allday_title") {
+                    SmallTitle(
+                        text = "全天事件 (${allDayOccurrences.size})",
+                        insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+                items(
+                    items = allDayOccurrences,
+                    key = { "allday_${it.course.id}_${it.day.isoDate}" }
+                ) { occurrence ->
+                    TraditionalScheduleItemCard(
+                        occurrence = occurrence,
+                        palette = state.resolveColorStyleFor(occurrence.course, isDark),
+                        timeConfig = timeConfig,
+                        onClick = { onCourseClick(occurrence.course) }
+                    )
+                }
+            }
+
+            if (timedOccurrences.isNotEmpty()) {
+                if (allDayOccurrences.isNotEmpty()) {
+                    item(key = "traditional_timed_title") {
+                        SmallTitle(
+                            text = "时段课程与安排 (${timedOccurrences.size})",
+                            insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                items(
+                    items = timedOccurrences,
+                    key = { "timed_${it.course.id}_${it.day.isoDate}" }
+                ) { occurrence ->
+                    TraditionalScheduleItemCard(
+                        occurrence = occurrence,
+                        palette = state.resolveColorStyleFor(occurrence.course, isDark),
+                        timeConfig = timeConfig,
+                        onClick = { onCourseClick(occurrence.course) }
+                    )
+                }
+            }
+
+            item(key = "traditional_quick_add") {
+                TextButton(
+                    text = "+ 添加${selectedDayInfo.weekdayShort}课程",
+                    onClick = { onAddCourseForDay(selectedDay) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TraditionalScheduleItemCard(
+    occurrence: DayCourseOccurrence,
+    palette: CourseColorStyle,
+    timeConfig: ScheduleTimeConfigState,
+    onClick: () -> Unit
+) {
+    val course = occurrence.course
+    val timeSummary = if (occurrence.renderAsAllDay) {
+        buildString {
+            append(course.formattedDateTimeSummary(timeConfig))
+            if (!occurrence.spanPositionLabel.isNullOrBlank()) {
+                append(" · ")
+                append(occurrence.spanPositionLabel)
+            }
+        }
+    } else {
+        val secLabel = course.sectionLabel(timeConfig)
+        val base = course.formattedDateTimeSummary(timeConfig)
+        if (secLabel.isNotBlank() && secLabel != "全天") "$base ($secLabel)" else base
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        insideMargin = PaddingValues(16.dp),
+        pressFeedbackType = PressFeedbackType.Sink,
+        showIndication = true,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(58.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(palette.solidFill)
+            )
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = course.title,
+                        style = MiuixTheme.textStyles.headline1,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MiuixTagBadge(text = course.displayTypeName, accent = palette.accent)
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AccessTime,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = timeSummary,
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f, fill = false),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LocationOn,
+                            contentDescription = null,
+                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(14.dp)
+                        )
+                        Text(
+                            text = course.location.ifBlank { "未填写地点" },
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                    }
+                    if (course.teacher.isNotBlank()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = course.teacher,
+                                style = MiuixTheme.textStyles.footnote1,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (course.notes.isNotBlank()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.EventNote,
+                            contentDescription = null,
+                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = course.notes.replace('\n', ' '),
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
