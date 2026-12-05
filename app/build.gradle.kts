@@ -1,11 +1,26 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
 }
 
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val configuredPortalHost: String = (
+    localProps.getProperty("zhixu.portal.host")
+        ?: System.getenv("ZHIXU_PORTAL_HOST")
+        ?: ""
+    ).trim()
+
+val appVersionName = "1.1.0"
+val appVersionCode = 2
+
 android {
-    namespace = "com.liquidglass.app"
+    namespace = "com.zhixu.app"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2
@@ -14,11 +29,12 @@ android {
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.liquidglass.app"
+        applicationId = "com.zhixu.app"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "DEFAULT_PORTAL_HOST", "\"${configuredPortalHost.replace("\"", "\\\"")}\"")
     }
 
     buildTypes {
@@ -46,6 +62,10 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+base {
+    archivesName.set("ZHIXU-$appVersionName")
 }
 
 dependencies {

@@ -55,7 +55,7 @@
             </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Temporary local VPN capture tunnel forwarding all traffic transparently and observing plaintext zx.pzhu.cn portal headers only" />
+                android:value="Temporary local VPN capture tunnel forwarding traffic transparently and observing configured campus portal headers only" />
         </service>
     </application>
 </manifest>
