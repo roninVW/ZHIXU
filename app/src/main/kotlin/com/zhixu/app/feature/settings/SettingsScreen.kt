@@ -14,14 +14,17 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
@@ -44,6 +47,7 @@ import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.core.ScheduleViewMode
 import com.zhixu.app.core.ThemeMode
 import com.zhixu.app.data.hitokoto.HitokotoSettings
+import com.zhixu.app.data.homework.CourseReminderConfigEntity
 import com.zhixu.app.data.schedule.ZxPortalApiClient
 import com.zhixu.app.data.update.GitHubReleaseService
 import com.zhixu.app.data.update.UpdateUiState
@@ -104,6 +108,12 @@ fun SettingsScreen(
     syncMonthCount: Int = ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT,
     syncRangeSummary: String = "",
     onSyncMonthCountChange: (Int) -> Unit = {},
+    reminderConfig: CourseReminderConfigEntity = CourseReminderConfigEntity(),
+    onReminderToggleChange: (Boolean) -> Unit = {},
+    onOpenReminderSheet: () -> Unit = {},
+    exportedCalendarCount: Int = 0,
+    lastCalendarExportMillis: Long = 0L,
+    onOpenSystemCalendarSheet: () -> Unit = {},
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
@@ -308,6 +318,79 @@ fun SettingsScreen(
                                 modifier = Modifier.padding(end = 14.dp)
                             )
                         }
+                    )
+                }
+            }
+
+            item(key = "schedule_extensions_section_title") {
+                SmallTitle(
+                    text = "课程提醒与系统日历",
+                    insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            item(key = "schedule_extensions_card") {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "课前上课提醒",
+                        summary = if (reminderConfig.enabled) {
+                            "已开启 · 课前 ${reminderConfig.leadMinutes} 分钟按实际节次时间推送通知"
+                        } else {
+                            "开启后将按当前课表时间配置在上课前准时发送提醒"
+                        },
+                        checked = reminderConfig.enabled,
+                        onCheckedChange = onReminderToggleChange,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsActive,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "提醒提前时间与权限",
+                        summary = "当前提前 ${reminderConfig.leadMinutes} 分钟 · 可自定义分钟数并检查通知与精确定时权限",
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Alarm,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        onClick = onOpenReminderSheet
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val calendarSummary = if (exportedCalendarCount > 0) {
+                        val lastStr = if (lastCalendarExportMillis > 0L) {
+                            java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                .format(java.util.Date(lastCalendarExportMillis))
+                        } else {
+                            ""
+                        }
+                        if (lastStr.isNotEmpty()) {
+                            "已写入 $exportedCalendarCount 条日程 · 最近同步 $lastStr · 支持重复去重与一键精准删除"
+                        } else {
+                            "已写入 $exportedCalendarCount 条日程 · 支持重复去重与一键精准删除"
+                        }
+                    } else {
+                        "将当前课表按真实教学周批量写入系统日历，并支持一键精准清除"
+                    }
+                    ArrowPreference(
+                        title = "写入系统日历",
+                        summary = calendarSummary,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.CalendarMonth,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        onClick = onOpenSystemCalendarSheet
                     )
                 }
             }

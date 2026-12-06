@@ -29,6 +29,7 @@ data class PersistedScheduleBundle(
     val autoTitleColors: Map<String, String> = emptyMap(),
     val activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.CAMPUS_PORTAL,
     val baseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK,
+    val baseTeachingWeekAnchoredMondayIso: String = "",
     val semesterFirstWeekDateMillis: Long = 0L,
     val semesterMaxWeek: Int = 20,
     val schoolTimeConfigs: Map<ScheduleSchoolSource, SchoolTimeConfigSnapshot> = emptyMap()
@@ -204,6 +205,7 @@ class ScheduleLocalStore(context: Context) {
                 autoTitleColors = autoTitleColors,
                 activeSchoolSource = resolvedSchoolSource,
                 baseTeachingWeek = resolvedTeachingWeek,
+                baseTeachingWeekAnchoredMondayIso = optNullableString(root, "baseTeachingWeekAnchoredMondayIso").orEmpty(),
                 semesterFirstWeekDateMillis = root.optLong("semesterFirstWeekDateMillis", 0L),
                 semesterMaxWeek = root.optInt("semesterMaxWeek", 20).coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK),
                 schoolTimeConfigs = schoolTimeConfigs
@@ -223,6 +225,7 @@ class ScheduleLocalStore(context: Context) {
         autoTitleColors: Map<String, String> = emptyMap(),
         activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.CAMPUS_PORTAL,
         baseTeachingWeek: Int = ScheduleTimeConfig.BASE_CURRENT_WEEK,
+        baseTeachingWeekAnchoredMondayIso: String = "",
         semesterFirstWeekDateMillis: Long = 0L,
         semesterMaxWeek: Int = 20,
         schoolTimeConfigs: Map<ScheduleSchoolSource, SchoolTimeConfigSnapshot> = emptyMap()
@@ -241,6 +244,9 @@ class ScheduleLocalStore(context: Context) {
                 put("syncMonthCountCustomized", syncMonthCountCustomized)
                 put("activeSchoolSource", activeSchoolSource.id)
                 put("baseTeachingWeek", baseTeachingWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK))
+                if (baseTeachingWeekAnchoredMondayIso.isNotBlank()) {
+                    put("baseTeachingWeekAnchoredMondayIso", baseTeachingWeekAnchoredMondayIso)
+                }
                 put("semesterFirstWeekDateMillis", semesterFirstWeekDateMillis)
                 put("semesterMaxWeek", semesterMaxWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK))
                 put("defaultBreakMinutes", timeConfig.defaultBreakMinutes)

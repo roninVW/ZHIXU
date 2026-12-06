@@ -12,6 +12,7 @@ import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
 import java.net.URI
+import java.net.URLEncoder
 import java.security.MessageDigest
 
 /**
@@ -63,7 +64,13 @@ object ChaoxingDetailParser {
         RegexOption.IGNORE_CASE
     )
 
-    private val OBJECT_ID_PREVIEW_URL_PREFIX = "https://mooc1.chaoxing.com/ananas/modules/pub/preview.html?objectid="
+    private const val OBJECT_ID_PREVIEW_URL_PREFIX = "https://mooc1.chaoxing.com/ananas/modules/pub/preview.html?objectid="
+
+    fun buildPreviewUrl(objectId: String): String {
+        val clean = objectId.trim()
+        require(clean.isNotEmpty()) { "objectid 不能为空" }
+        return OBJECT_ID_PREVIEW_URL_PREFIX + URLEncoder.encode(clean, "UTF-8")
+    }
 
     private val OPTION_CONTAINER_SELECTORS = listOf(
         ".stem_answer .answerBg",
@@ -81,26 +88,67 @@ object ChaoxingDetailParser {
     private val CHROME_ANCESTOR_SELECTOR =
         "header, footer, nav, .header, .footer, .nav, .navbar, .topbar, .sidebar, .toolbar, " +
             ".menu, .breadcrumb, .logo, .brand, .avatar, .user-info, .headimg, .action-bar, " +
-            ".btn-group, .share, .qrcode, .watermark, .mark_score, .score, .attach, .attachNew, .file-item, .attachment"
+            ".btn-group, .share, .qrcode, .watermark, .mark_score, .score, .attach, .attachNew, " +
+            ".attach-iframe, .file-item, .attachment, .edui-toolbar, .work-head, .workHead, button, .btn"
+
+    private val QUESTION_ROOT_SELECTORS = listOf(
+        "form#form1",
+        ".mark_table",
+        "#ZyBottom",
+        ".ZyBottom",
+        ".questionList"
+    )
+
+    private val QUESTION_ITEM_SELECTORS = listOf(
+        ".singleQuesId",
+        ".TiMu.newTiMu",
+        ".TiMu",
+        ".questionLi",
+        ".mark_item",
+        "[data-questionid]",
+        ".padBom50.questionItem"
+    )
+
+    private val NON_STEM_NOISE_SELECTOR =
+        "header, footer, nav, .header, .footer, .nav, .navbar, .topbar, .sidebar, .toolbar, " +
+            ".menu, .breadcrumb, .logo, .brand, .avatar, .user-info, .headimg, .action-bar, " +
+            ".btn-group, .share, .qrcode, .watermark, .work-head, .workHead, .work-info, " +
+            ".workRequire, .work-require, .work-time, .teacher-info, .class-info, .notice, " +
+            ".tips, .ad, .advertisement, .page-stats, button, input[type=button], " +
+            "input[type=submit], input[type=reset], input[type=hidden], .btn, .jb_btn, " +
+            ".saveBtn, .submitBtn, .tempSave, .backBtn, .edui-editor, .edui-toolbar, " +
+            ".upload, .addAttach, .mark_answer, .mark_key, .Py_answer, .Py_tk, .stuAnswer, " +
+            ".myAnswer, .analysisDiv, .correctAnswer, .answerState, .mark_fill, " +
+            ".score, .mark_score, .q_score, .colorShallow, .quesType, .qt_type, .topicNumber, " +
+            ".attach, .attachNew, .attach-iframe, iframe.attach-iframe, .file-item, .attachment, " +
+            "[hidden], [aria-hidden=true], .hide, .hidden"
+
+    private val ISOLATED_UI_NOISE_LINES = setOf(
+        "保存", "暂存", "提交", "提交作业", "返回", "上一题", "下一题",
+        "未作答", "已作答", "待批阅", "已批阅", "查看解析", "收起解析",
+        "点击上传", "上传附件", "添加附件", "我的答案", "正确答案"
+    )
 
     private val IRRELEVANT_CLASS_OR_ID_TOKENS = listOf(
         "logo", "brand", "favicon", "avatar", "headimg", "portrait", "user-photo", "userphoto",
         "nav-icon", "navicon", "menu-icon", "btn-icon", "icon-btn", "toolbar", "topbar",
         "breadcrumb", "share", "qrcode", "watermark", "loading", "spinner", "placeholder",
-        "decor", "decoration", "ornament", "sprite", "arrow-icon", "back-icon", "close-icon"
+        "decor", "decoration", "ornament", "sprite", "arrow-icon", "back-icon", "close-icon",
+        "banner", "bg-img", "bgimg", "background-img"
     )
 
     private val IRRELEVANT_ALT_OR_TITLE_TOKENS = listOf(
         "logo", "favicon", "学习通", "超星", "头像", "图标", "返回", "关闭", "菜单",
-        "导航", "加载中", "loading", "二维码", "qrcode", "分享", "收藏", "点赞", "展开", "收起"
+        "导航", "加载中", "loading", "二维码", "qrcode", "分享", "收藏", "点赞", "展开", "收起",
+        "背景", "装饰"
     )
 
     private val IRRELEVANT_URL_PATH_TOKENS = listOf(
         "/logo", "chaoxing_logo", "cx_logo", "mooc_logo", "site_logo", "favicon",
         "/images/common/", "/images/icon", "/images/nav", "/images/btn", "/img/icon",
-        "/static/images/icon", "/static/img/logo", "/icons/", "/avatar", "/headimg",
-        "/photo/head", "/loading.", "loading.gif", "spinner.", "spacer.gif", "blank.gif",
-        "blank.png", "transparent.gif", "pixel.gif", "1x1.", "dot.gif",
+        "/static/images/", "/static/img/", "/mooc-ans/images/", "/mooc2/images/", "/phone/images/",
+        "/icons/", "/avatar", "/headimg", "/photo/head", "/loading.", "loading.gif", "spinner.",
+        "spacer.gif", "blank.gif", "blank.png", "transparent.gif", "pixel.gif", "1x1.", "dot.gif",
         "hm.baidu.com", "cnzz.com", "analytics", "/track", "/beacon"
     )
 
@@ -178,10 +226,14 @@ object ChaoxingDetailParser {
             return false
         }
 
-        // Reject 1x1 / 2x2 tracking pixels only (do NOT drop legitimate small formula images!)
+        // Reject 1x1 / 2x2 tracking pixels, and tiny UI chrome icons (<= 24x24) unless it's a math formula image!
+        val formulaImg = isFormulaImage(img, lowerUrl)
         val wAttr = parsePxDimension(img.attr("width"))
         val hAttr = parsePxDimension(img.attr("height"))
         if ((wAttr != null && wAttr <= 2) || (hAttr != null && hAttr <= 2)) {
+            return false
+        }
+        if (!formulaImg && wAttr != null && hAttr != null && wAttr <= 24 && hAttr <= 24) {
             return false
         }
 
@@ -197,31 +249,45 @@ object ChaoxingDetailParser {
         // Reject if img itself carries chrome role/class/id
         val role = img.attr("role").lowercase()
         if (role == "presentation" || role == "none") return false
-        if (hasIrrelevantClassOrId(img)) return false
+        if (!formulaImg && hasIrrelevantClassOrId(img)) return false
 
         // Reject based on alt/title semantics
         val altTitle = "${img.attr("alt")} ${img.attr("title")}".lowercase()
-        if (altTitle.isNotBlank() && IRRELEVANT_ALT_OR_TITLE_TOKENS.any { altTitle.contains(it) }) {
+        if (!formulaImg && altTitle.isNotBlank() && IRRELEVANT_ALT_OR_TITLE_TOKENS.any { altTitle.contains(it) }) {
             return false
         }
 
-        // Reject based on known Chaoxing / site chrome URL paths
-        if (IRRELEVANT_URL_PATH_TOKENS.any { lowerUrl.contains(it) }) {
+        // Reject based on known Chaoxing / site chrome URL paths (NEVER blanket-rejects `.png`!)
+        if (!formulaImg && IRRELEVANT_URL_PATH_TOKENS.any { lowerUrl.contains(it) }) {
             return false
         }
 
-        // Reject generic icon-only file names like `icon_back.png`, `btn_close.svg`, `logo.png`
+        // Reject generic icon/decorative file names like `icon_back.png`, `bg_banner.png`, `checkbox.png`
         val fileName = runCatching { URI(url).path?.substringAfterLast('/')?.lowercase() }.getOrNull().orEmpty()
-        if (fileName.startsWith("icon_") || fileName.startsWith("ic_") ||
-            fileName.startsWith("btn_") || fileName.startsWith("nav_") ||
-            fileName.startsWith("logo") || fileName.contains("_logo.") ||
-            fileName.contains("avatar") || fileName.contains("favicon") ||
-            fileName.contains("loading") || fileName.contains("placeholder")
+        if (!formulaImg && (
+                fileName.startsWith("icon_") || fileName.startsWith("ic_") ||
+                    fileName.startsWith("btn_") || fileName.startsWith("nav_") ||
+                    fileName.startsWith("bg_") || fileName.contains("_bg.") ||
+                    fileName.startsWith("logo") || fileName.contains("_logo.") ||
+                    fileName.contains("avatar") || fileName.contains("favicon") ||
+                    fileName.contains("loading") || fileName.contains("placeholder") ||
+                    fileName.contains("checkbox") || fileName.contains("radio") ||
+                    fileName.contains("sprite") || fileName.contains("banner") ||
+                    fileName.contains("nodata") || fileName.contains("empty")
+                )
         ) {
             return false
         }
 
         return true
+    }
+
+    private fun isFormulaImage(img: Element, lowerUrl: String): Boolean {
+        val cls = "${img.className()} ${img.id()}".lowercase()
+        return img.hasAttr("data-latex") ||
+            cls.contains("formula") || cls.contains("latex") || cls.contains("math") || cls.contains("katex") ||
+            lowerUrl.contains("latex") || lowerUrl.contains("formula") || lowerUrl.contains("codecogs") ||
+            lowerUrl.contains("mathtype") || lowerUrl.contains("wiris")
     }
 
     private fun hasIrrelevantClassOrId(el: Element): Boolean {
@@ -299,22 +365,29 @@ object ChaoxingDetailParser {
         doc: Document,
         baseUrl: String
     ): List<HomeworkQuestion> {
-        val candidateSelectors = listOf(
-            ".questionLi",
-            ".TiMu",
-            ".mark_item",
-            ".singleQuesId",
-            "[data-questionid]",
-            ".padBom50.questionItem"
-        )
+        // Scope strictly inside real Chaoxing question root container first (excludes page header/nav/footer)
+        val searchRoot: Element = QUESTION_ROOT_SELECTORS
+            .firstNotNullOfOrNull { sel -> doc.selectFirst(sel) }
+            ?: doc
 
         var nodes: List<Element> = emptyList()
-        for (sel in candidateSelectors) {
-            val matched = doc.select(sel)
-                .filter { el -> el.parents().none { p -> p.`is`(sel) } }
+        for (sel in QUESTION_ITEM_SELECTORS) {
+            val matched = searchRoot.select(sel)
+                .filter { el -> el.parents().none { p -> p != searchRoot && p.`is`(sel) } }
             if (matched.isNotEmpty()) {
                 nodes = matched
                 break
+            }
+        }
+        if (nodes.isEmpty() && searchRoot != doc) {
+            // Fallback search on full doc ONLY for exact Chaoxing question item classes (never body.text())
+            for (sel in QUESTION_ITEM_SELECTORS) {
+                val matched = doc.select(sel)
+                    .filter { el -> el.parents().none { p -> p.`is`(sel) } }
+                if (matched.isNotEmpty()) {
+                    nodes = matched
+                    break
+                }
             }
         }
         if (nodes.isEmpty()) return emptyList()
@@ -340,32 +413,53 @@ object ChaoxingDetailParser {
                     ?.text()?.trim().orEmpty()
             }
 
-        val headerEl = el.selectFirst(".mark_name, .Zy_TItle, .stem, .question-title, .tit, h3, h4")
+        val headerEl = el.selectFirst(".Zy_TItle, .mark_name, .stem, .question-title, .tit, h3, h4")
         val headerText = headerEl?.let { cleanFormattedText(it) }.orEmpty()
         val scoreText = extractScoreText(typeRaw) ?: extractScoreText(headerText)
 
-        // 2. Parse options strictly per real option DOM container (keeps text + multi-image aligned with A/B/C/D!)
+        // 2. Parse options strictly inside THIS question element only (never crosses into sibling questions)
         val options = extractOptions(el, baseUrl)
 
-        // 3. Build clean stem & stem-ONLY images (option containers & UI chrome removed before image scan!)
-        val stemContainer = el.selectFirst(".mark_name, .Zy_TItle .clearfix, .Zy_TItle, .stem, .question-stem, .qtContent, .tit")
+        // 3. Build clean stem & stem-ONLY images (strip options, scores, buttons, status, hidden nodes & attachments)
+        val stemContainer = el.selectFirst(".Zy_TItle .clearfix, .Zy_TItle, .mark_name, .stem, .question-stem, .qtContent, .tit")
         val stemClone = if (stemContainer != null) {
             stemContainer.clone().apply {
-                select(".colorShallow, .quesType, .qt_type, .score, .mark_score").remove()
+                removeHiddenElements(this)
+                select(NON_STEM_NOISE_SELECTOR).remove()
                 select(OPTION_CONTAINER_COMBINED_SELECTOR).remove()
-                select(CHROME_ANCESTOR_SELECTOR).remove()
             }
         } else {
             el.clone().apply {
+                removeHiddenElements(this)
                 select("ul, $OPTION_CONTAINER_COMBINED_SELECTOR").remove()
-                select(CHROME_ANCESTOR_SELECTOR).remove()
+                select(NON_STEM_NOISE_SELECTOR).remove()
             }
         }
 
-        val stem = cleanStemPrefix(cleanFormattedText(stemClone))
+        val rawStemText = scrubIsolatedUiLines(cleanFormattedText(stemClone))
+        val stem = cleanStemPrefix(rawStemText)
         val stemImages = extractScopedImages(stemClone, baseUrl)
 
-        if (stem.isBlank() && options.isEmpty() && stemImages.isEmpty()) return null
+        // Preserve unrecognized non-empty question fragments with explicit anomaly marker (never silently drop)
+        if (stem.isBlank() && options.isEmpty() && stemImages.isEmpty()) {
+            val fallbackClone = el.clone().apply {
+                removeHiddenElements(this)
+                select("script, style, noscript, button, input, .edui-editor, .edui-toolbar, .attach-iframe").remove()
+            }
+            val rawFragment = scrubIsolatedUiLines(cleanFormattedText(fallbackClone)).take(1500)
+            if (rawFragment.isBlank()) return null
+            return HomeworkQuestion(
+                taskKey = taskKey,
+                orderIndex = fallbackIndex,
+                questionType = QuestionType.OTHER,
+                typeLabel = "未识别题型",
+                scoreText = scoreText,
+                stem = rawFragment,
+                options = emptyList(),
+                imageUrls = emptyList(),
+                extraHint = "题目结构解析异常（已保留原始题目片段）"
+            )
+        }
 
         val inferredType = classifyQuestionType(typeRaw, headerText, el, options)
         val cleanTypeLabel = normalizeTypeLabel(typeRaw, inferredType)
@@ -392,6 +486,35 @@ object ChaoxingDetailParser {
             imageUrls = stemImages,
             extraHint = extraHint
         )
+    }
+
+    private fun removeHiddenElements(root: Element) {
+        val toRemove = mutableListOf<Element>()
+        for (el in root.allElements) {
+            if (el === root) continue
+            val style = el.attr("style").lowercase().replace(" ", "")
+            if (el.hasAttr("hidden") ||
+                el.attr("aria-hidden").equals("true", ignoreCase = true) ||
+                style.contains("display:none") ||
+                style.contains("visibility:hidden")
+            ) {
+                toRemove.add(el)
+            }
+        }
+        toRemove.forEach { it.remove() }
+    }
+
+    private fun scrubIsolatedUiLines(text: String): String {
+        if (text.isBlank()) return ""
+        return text.lines()
+            .map { it.trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    line !in ISOLATED_UI_NOISE_LINES &&
+                    !Regex("""^(?:得分|分值|本题分值)\s*[:：]?\s*\d+(?:\.\d+)?\s*分?$""").matches(line)
+            }
+            .joinToString("\n")
+            .trim()
     }
 
     /**
@@ -599,33 +722,61 @@ object ChaoxingDetailParser {
             urlRaw: String,
             objectId: String? = null,
             sizeText: String? = null,
-            mimeType: String? = null
+            mimeType: String? = null,
+            fileTypeHint: String? = null
         ) {
             val cleanOid = objectId?.trim()?.takeIf { it.isNotEmpty() }
                 ?: extractObjectIdFromUrl(urlRaw)
             val resolvedUrl = when {
+                !cleanOid.isNullOrBlank() -> buildPreviewUrl(cleanOid)
                 urlRaw.isNotBlank() -> resolveUrl(urlRaw, baseUrl)
-                !cleanOid.isNullOrBlank() -> "$OBJECT_ID_PREVIEW_URL_PREFIX$cleanOid"
                 else -> return
             }
             if (resolvedUrl.startsWith("javascript:", ignoreCase = true) || resolvedUrl == "#") return
             val cleanName = cleanAttachmentName(nameRaw, resolvedUrl, cleanOid)
             val stableId = stableAttachmentId(cleanOid, resolvedUrl)
             val existing = dedup[stableId]
+            val inferredType = inferAttachmentFileType(cleanName, mimeType, fileTypeHint)
             val candidate = HomeworkAttachment(
                 id = stableId,
                 taskKey = taskKey,
                 name = cleanName,
                 url = resolvedUrl,
                 objectId = cleanOid,
-                fileType = AttachmentFileType.fromFileNameOrMime(cleanName, mimeType),
+                fileType = inferredType,
                 sizeText = sizeText?.takeIf { it.isNotBlank() } ?: existing?.sizeText,
-                mimeType = mimeType?.takeIf { it.isNotBlank() } ?: existing?.mimeType,
+                mimeType = mimeType?.takeIf { it.isNotBlank() } ?: fileTypeHint?.takeIf { it.isNotBlank() } ?: existing?.mimeType,
                 source = source
             )
             if (existing == null || (existing.name.startsWith("学习通附件") && !candidate.name.startsWith("学习通附件"))) {
                 dedup[stableId] = candidate
             }
+        }
+
+        // Strategy 0: Standard Chaoxing homework attachment iframes
+        // `<iframe class="attach-iframe" module="insertAttach" objectid="..." filename="..." filetype="...">`
+        for (iframe in doc.select("iframe.attach-iframe, iframe[module=insertAttach], iframe[objectid]")) {
+            val oid = iframe.attr("objectid").trim()
+                .ifEmpty { iframe.attr("data-objectid").trim() }
+            if (oid.isEmpty()) continue
+            val filename = iframe.attr("filename").trim()
+                .ifEmpty { iframe.attr("data-name").trim() }
+                .ifEmpty { iframe.attr("name").trim() }
+                .ifEmpty { iframe.attr("title").trim() }
+            val fileTypeHint = iframe.attr("filetype").trim()
+                .ifEmpty { iframe.attr("data-filetype").trim() }
+                .ifEmpty { iframe.attr("type").trim() }
+                .ifEmpty { null }
+            val sizeText = iframe.attr("filesize").trim()
+                .ifEmpty { iframe.attr("data-size").trim() }
+                .ifEmpty { null }
+            addAttachment(
+                nameRaw = filename,
+                urlRaw = buildPreviewUrl(oid),
+                objectId = oid,
+                sizeText = sizeText,
+                fileTypeHint = fileTypeHint
+            )
         }
 
         // Strategy 1: Chaoxing rich-editor attachment iframes (`<iframe class="ans-attach-online" data='{"objectid":"...","name":"...","size":...}'>`)
@@ -742,9 +893,31 @@ object ChaoxingDetailParser {
 
     // ---------------------------------------------------------------- Helpers
 
+    private fun inferAttachmentFileType(
+        fileName: String,
+        mimeType: String?,
+        fileTypeHint: String?
+    ): AttachmentFileType {
+        val fromName = AttachmentFileType.fromFileNameOrMime(fileName, mimeType)
+        if (fromName != AttachmentFileType.OTHER) return fromName
+        val hint = fileTypeHint?.trim()?.trimStart('.')?.lowercase().orEmpty()
+        if (hint.isEmpty()) return AttachmentFileType.OTHER
+        return AttachmentFileType.fromFileNameOrMime("file.$hint", hint)
+    }
+
     private fun isLikelyAttachmentLink(href: String, name: String): Boolean {
         val lowerHref = href.lowercase()
         if (lowerHref.contains("dohomeworknew") || lowerHref.contains("task-work") || lowerHref.contains("exam/test")) {
+            return false
+        }
+        // Strictly reject page chrome / decorative image assets from being mistaken for homework attachments
+        if (IRRELEVANT_URL_PATH_TOKENS.any { lowerHref.contains(it) }) {
+            return false
+        }
+        val pathOnly = lowerHref.substringBefore('?').substringBefore('#')
+        val isImageExt = pathOnly.endsWith(".png") || pathOnly.endsWith(".jpg") ||
+            pathOnly.endsWith(".jpeg") || pathOnly.endsWith(".gif") || pathOnly.endsWith(".webp")
+        if (isImageExt && !lowerHref.contains("objectid=") && !lowerHref.contains("download")) {
             return false
         }
         return FILE_EXTENSION_REGEX.containsMatchIn(href) ||
@@ -829,8 +1002,11 @@ object ChaoxingDetailParser {
     }
 
     /**
-     * Converts HTML nodes to readable plain text with ZERO raw tags while preserving intentional
-     * line breaks (`<br>`, `<p>`, `<div>`, `<li>`) and readable superscript/subscript formulas.
+     * Converts HTML nodes to readable structured text with ZERO raw tags while preserving:
+     * - Intentional line breaks (`<br>`, `<p>`, `<div>`, `<li>`)
+     * - Math formulas (`<script type="math/tex">`, `data-latex`, `<sup>`, `<sub>`)
+     * - Structured tables (`<table>`, `<tr>`, `<th>`, `<td>` formatted with ` | `)
+     * - Skipping hidden nodes (`display:none`, `visibility:hidden`, `hidden`).
      */
     fun cleanFormattedText(root: Element): String {
         val sb = StringBuilder()
@@ -842,25 +1018,83 @@ object ChaoxingDetailParser {
                 }
                 is Element -> {
                     val tag = node.tagName().lowercase()
-                    if (tag in setOf("script", "style", "noscript", "img")) return
+                    val style = node.attr("style").lowercase().replace(" ", "")
+                    if (node.hasAttr("hidden") ||
+                        node.attr("aria-hidden").equals("true", ignoreCase = true) ||
+                        style.contains("display:none") ||
+                        style.contains("visibility:hidden")
+                    ) {
+                        return
+                    }
+                    if (tag == "script") {
+                        // Preserve MathJax TeX script blocks while discarding JS
+                        val scriptType = node.attr("type").lowercase()
+                        if (scriptType.contains("math/tex") || scriptType.contains("math/asciimath")) {
+                            val tex = node.data().trim()
+                            if (tex.isNotEmpty()) sb.append(' ').append(tex).append(' ')
+                        }
+                        return
+                    }
+                    if (tag in setOf("style", "noscript")) return
+                    if (tag == "img") {
+                        // Preserve inline formula LaTeX/alt text when present on formula images
+                        val latex = node.attr("data-latex").trim()
+                            .ifEmpty {
+                                val cls = node.className().lowercase()
+                                if (cls.contains("formula") || cls.contains("latex") || cls.contains("math")) {
+                                    node.attr("alt").trim()
+                                } else {
+                                    ""
+                                }
+                            }
+                        if (latex.isNotEmpty()) {
+                            sb.append(' ').append(latex).append(' ')
+                        }
+                        return
+                    }
                     when (tag) {
                         "br" -> sb.append('\n')
+                        "table" -> {
+                            if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
+                            for (row in node.select("tr")) {
+                                val cells = row.select("> th, > td").map { cell ->
+                                    val cellSb = StringBuilder()
+                                    cell.childNodes().forEach { child ->
+                                        val piece = if (child is Element) cleanFormattedText(child) else (child as? TextNode)?.text().orEmpty()
+                                        if (piece.isNotBlank()) {
+                                            if (cellSb.isNotEmpty()) cellSb.append(' ')
+                                            cellSb.append(piece.trim())
+                                        }
+                                    }
+                                    cellSb.toString().replace('\n', ' ').trim()
+                                }.filter { it.isNotEmpty() }
+                                if (cells.isNotEmpty()) {
+                                    sb.append(cells.joinToString(" | ")).append('\n')
+                                }
+                            }
+                        }
                         "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6" -> {
                             if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
                             node.childNodes().forEach(::walk)
                             if (sb.isNotEmpty() && sb.last() != '\n') sb.append('\n')
                         }
                         "sup" -> {
-                            sb.append('^')
-                            node.childNodes().forEach(::walk)
+                            val inner = node.text().trim()
+                            if (inner.isNotEmpty()) {
+                                if (inner.length == 1) sb.append('^').append(inner)
+                                else sb.append("^{").append(inner).append('}')
+                            }
                         }
                         "sub" -> {
-                            sb.append('_')
-                            node.childNodes().forEach(::walk)
+                            val inner = node.text().trim()
+                            if (inner.isNotEmpty()) {
+                                if (inner.length == 1) sb.append('_').append(inner)
+                                else sb.append("_{").append(inner).append('}')
+                            }
                         }
                         "td", "th" -> {
                             node.childNodes().forEach(::walk)
-                            sb.append(' ')
+                            sb.append(" | ")
                         }
                         else -> node.childNodes().forEach(::walk)
                     }

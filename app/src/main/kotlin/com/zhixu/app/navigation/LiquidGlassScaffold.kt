@@ -1,5 +1,10 @@
 package com.zhixu.app.navigation
 
+import android.app.Activity
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
@@ -18,6 +23,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -31,11 +37,20 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.zhixu.app.ScheduleDeepLink
 import com.zhixu.app.core.AppState
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.homework.CollectionAttachmentItem
+import com.zhixu.app.data.homework.CourseAssociationOption
+import com.zhixu.app.data.homework.HomeworkCollection
+import com.zhixu.app.data.homework.LocalFileOpener
+import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskType
+import com.zhixu.app.data.homework.normalizeCourseLinkKey
+import com.zhixu.app.feature.files.DocumentPreviewReaderOverlay
 import com.zhixu.app.feature.files.FilesScreen
+import com.zhixu.app.feature.files.HomeworkCollectionDetailSheet
 import com.zhixu.app.feature.hitokoto.HitokotoAmbientState
 import com.zhixu.app.feature.hitokoto.HitokotoAutoRefreshSheet
 import com.zhixu.app.feature.hitokoto.HitokotoMotionMath
@@ -51,7 +66,9 @@ import com.zhixu.app.feature.schedule.auth.ScheduleAuthHalfSheet
 import com.zhixu.app.feature.schedule.components.CourseDetailSheet
 import com.zhixu.app.feature.schedule.components.CourseEditorDraft
 import com.zhixu.app.feature.schedule.components.CourseEditorSheet
+import com.zhixu.app.feature.schedule.components.CourseReminderSheet
 import com.zhixu.app.feature.schedule.components.ScheduleTimeConfigSheet
+import com.zhixu.app.feature.schedule.components.SystemCalendarSheet
 import com.zhixu.app.feature.schedule.components.TeachingWeekPickerSheet
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CoursePalette
@@ -63,6 +80,7 @@ import com.zhixu.app.feature.update.UpdateViewModel
 import com.zhixu.app.ui.miuix.HybridAppTheme
 import com.zhixu.app.ui.theme.LiquidGlassTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -82,9 +100,12 @@ fun LiquidGlassScaffold(
     syncViewModel: ScheduleSyncViewModel,
     homeworkViewModel: HomeworkViewModel,
     hitokotoViewModel: HitokotoViewModel,
-    updateViewModel: UpdateViewModel
+    updateViewModel: UpdateViewModel,
+    pendingDeepLink: ScheduleDeepLink? = null,
+    onConsumeDeepLink: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val syncState by syncViewModel.syncState.collectAsState()
     val chaoxingSyncState by syncViewModel.chaoxingSyncState.collectAsState()
     val schoolTimeConfigs by syncViewModel.schoolTimeConfigs.collectAsState()
@@ -92,8 +113,15 @@ fun LiquidGlassScaffold(
     val syncMonthCount by syncViewModel.syncMonthCount.collectAsState()
     val activeSchoolSource by syncViewModel.activeSchoolSource.collectAsState()
     val baseTeachingWeek by syncViewModel.baseTeachingWeek.collectAsState()
+    val reminderConfig by syncViewModel.reminderConfig.collectAsState()
+    val lastReminderSummary by syncViewModel.lastReminderSummary.collectAsState()
+    val exportedCalendarEvents by syncViewModel.exportedCalendarEvents.collectAsState()
+    val calendarSyncState by syncViewModel.calendarSyncState.collectAsState()
     val homeworkUiState by homeworkViewModel.uiState.collectAsState()
     val homeworkTasks by homeworkViewModel.tasks.collectAsState()
+    val savedLocalFiles by homeworkViewModel.localFiles.collectAsState()
+    val homeworkCollections by homeworkViewModel.homeworkCollections.collectAsState()
+    val chaoxingCourseOptions by homeworkViewModel.chaoxingCourseOptions.collectAsState()
     val hitokotoUiState by hitokotoViewModel.uiState.collectAsState()
     val updateScreenState by updateViewModel.state.collectAsState()
 
@@ -107,8 +135,102 @@ fun LiquidGlassScaffold(
     var editingCourseDraft by remember { mutableStateOf<CourseEditorDraft?>(null) }
     var showTimeConfigSheet by rememberSaveable { mutableStateOf(false) }
     var showTeachingWeekSheet by rememberSaveable { mutableStateOf(false) }
+    var showReminderSheet by rememberSaveable { mutableStateOf(false) }
+    var showSystemCalendarSheet by rememberSaveable { mutableStateOf(false) }
     var showHitokotoIntervalSheet by rememberSaveable { mutableStateOf(false) }
     var showAuthHalfSheet by rememberSaveable { mutableStateOf(false) }
+    var inspectingCollectionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeReaderState by remember { mutableStateOf<Triple<String, String, Int>?>(null) } // (collectionId, collectionAttachmentId, initialPageIdx)
+
+    val inspectingCollection: HomeworkCollection? = remember(inspectingCollectionId, homeworkCollections) {
+        inspectingCollectionId?.let { id -> homeworkCollections.firstOrNull { it.collectionId == id } }
+    }
+    val activeReaderCollection: HomeworkCollection? = remember(activeReaderState, homeworkCollections) {
+        activeReaderState?.first?.let { cid -> homeworkCollections.firstOrNull { it.collectionId == cid } }
+    }
+    val activeReaderAttachment: CollectionAttachmentItem? = remember(activeReaderState, activeReaderCollection) {
+        val attId = activeReaderState?.second ?: return@remember null
+        activeReaderCollection?.attachments?.firstOrNull { it.collectionAttachmentId == attId }
+    }
+
+    // Deep-link handler for desktop schedule widget & course reminder notifications
+    LaunchedEffect(pendingDeepLink?.token) {
+        val link = pendingDeepLink ?: return@LaunchedEffect
+        showTimeConfigSheet = false
+        showTeachingWeekSheet = false
+        showReminderSheet = false
+        showSystemCalendarSheet = false
+        showAuthHalfSheet = false
+        motionController.navigateTo(AppDestination.Schedule) { synced ->
+            appState.currentDestination = synced
+        }
+        val cid = link.courseId
+        if (!cid.isNullOrBlank()) {
+            val matched = syncViewModel.scheduleState.courses.firstOrNull {
+                it.id == cid || it.remoteId == cid
+            }
+            if (matched != null) {
+                inspectingCourse = matched
+            }
+        }
+        onConsumeDeepLink()
+    }
+
+    // Cross-module course <-> Files navigation & direct SAF attachment from Course Detail
+    var filesInitialCourseFilter by remember { mutableStateOf<String?>(null) }
+    var returnCourseFromFiles by remember { mutableStateOf<CourseItem?>(null) }
+    var pendingSafTargetCourse by remember { mutableStateOf<CourseItem?>(null) }
+
+    val courseSafPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val target = pendingSafTargetCourse
+        pendingSafTargetCourse = null
+        if (result.resultCode == Activity.RESULT_OK && target != null) {
+            val uri = result.data?.data ?: return@rememberLauncherForActivityResult
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            scope.launch {
+                val option = CourseAssociationOption(
+                    courseId = target.courseNo.ifBlank { target.id },
+                    courseName = target.title
+                )
+                homeworkViewModel.addLocalSafFile(context, uri, option)
+                    .onSuccess { (_, existed) ->
+                        val msg = if (existed) "文件已关联至「${target.title}」" else "已添加文件并关联至「${target.title}」"
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    .onFailure { err ->
+                        Toast.makeText(context, err.message ?: "添加文件失败", Toast.LENGTH_SHORT).show()
+                    }
+            }
+        }
+    }
+
+    val scheduleCoursesSnapshot = syncViewModel.scheduleState.courses.toList()
+    val unifiedCourseOptions = remember(scheduleCoursesSnapshot, chaoxingCourseOptions) {
+        val byKey = LinkedHashMap<String, CourseAssociationOption>()
+        scheduleCoursesSnapshot.forEach { c ->
+            val key = normalizeCourseLinkKey(c.title)
+            if (key.isNotEmpty() && !byKey.containsKey(key)) {
+                byKey[key] = CourseAssociationOption(
+                    courseId = c.courseNo.ifBlank { c.id },
+                    courseName = c.title.trim(),
+                    subjectCode = SubjectClassifier.classify(c.title).code
+                )
+            }
+        }
+        chaoxingCourseOptions.forEach { opt ->
+            if (opt.matchKey.isNotEmpty() && !byKey.containsKey(opt.matchKey)) {
+                byKey[opt.matchKey] = opt
+            }
+        }
+        byKey.values.sortedBy { it.courseName }
+    }
 
     // Track app foreground state cleanly so Hitokoto floating animation & idle timer pause in background
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -136,8 +258,12 @@ fun LiquidGlassScaffold(
         editingCourseDraft != null ||
         showTimeConfigSheet ||
         showTeachingWeekSheet ||
+        showReminderSheet ||
+        showSystemCalendarSheet ||
         showHitokotoIntervalSheet ||
         showAuthHalfSheet ||
+        inspectingCollection != null ||
+        activeReaderAttachment != null ||
         homeworkUiState.showFilterSheet ||
         homeworkUiState.showLoginSheet ||
         updateScreenState.showUpdateSheet
@@ -240,22 +366,44 @@ fun LiquidGlassScaffold(
                                 onOpenCourseEditor = { editingCourseDraft = it },
                                 onOpenTimeConfig = { showTimeConfigSheet = true },
                                 onOpenTeachingWeekPicker = { showTeachingWeekSheet = true },
+                                onOpenReminderSheet = { showReminderSheet = true },
+                                onOpenSystemCalendarSheet = { showSystemCalendarSheet = true },
                                 onPersistTimeConfig = { syncViewModel.persistScheduleAndTimeConfig() },
                                 dockBottomPadding = dockBottomPadding
                             )
 
                             AppDestination.Homework -> HomeworkScreen(
                                 viewModel = homeworkViewModel,
+                                onOpenAttachmentDocumentReader = { col, att ->
+                                    activeReaderState = Triple(col.collectionId, att.collectionAttachmentId, 0)
+                                },
                                 dockBottomPadding = dockBottomPadding
                             )
 
                             AppDestination.Files -> FilesScreen(
                                 homeworkViewModel = homeworkViewModel,
+                                courseOptions = unifiedCourseOptions,
+                                initialCourseFilter = filesInitialCourseFilter,
+                                returnCourseTitle = returnCourseFromFiles?.title,
+                                onConsumeInitialCourseFilter = { filesInitialCourseFilter = null },
+                                onReturnToCourseDetail = returnCourseFromFiles?.let { originCourse ->
+                                    {
+                                        returnCourseFromFiles = null
+                                        motionController.navigateTo(AppDestination.Schedule) { synced ->
+                                            appState.currentDestination = synced
+                                        }
+                                        inspectingCourse = originCourse
+                                    }
+                                },
                                 onNavigateToHomeworkTask = { taskKey ->
+                                    returnCourseFromFiles = null
                                     homeworkViewModel.focusTaskFromFiles(taskKey)
                                     motionController.navigateTo(AppDestination.Homework) { synced ->
                                         appState.currentDestination = synced
                                     }
+                                },
+                                onOpenCollectionDetail = { col ->
+                                    inspectingCollectionId = col.collectionId
                                 },
                                 dockBottomPadding = dockBottomPadding
                             )
@@ -284,6 +432,12 @@ fun LiquidGlassScaffold(
                                 syncMonthCount = syncMonthCount,
                                 syncRangeSummary = syncRangeSummary,
                                 onSyncMonthCountChange = { syncViewModel.updateSyncMonthCount(it) },
+                                reminderConfig = reminderConfig,
+                                onReminderToggleChange = { syncViewModel.toggleReminderEnabled(it) },
+                                onOpenReminderSheet = { showReminderSheet = true },
+                                exportedCalendarCount = exportedCalendarEvents.size,
+                                lastCalendarExportMillis = exportedCalendarEvents.maxOfOrNull { it.exportedAt } ?: 0L,
+                                onOpenSystemCalendarSheet = { showSystemCalendarSheet = true },
                                 dockBottomPadding = dockBottomPadding
                             )
                         }
@@ -316,11 +470,53 @@ fun LiquidGlassScaffold(
                     )
 
                     // TIER 3A: Course Detail Half-Sheet (unified swipe-to-dismiss above Dock)
+                    val linkedFilesForInspecting = remember(inspectingCourse, savedLocalFiles) {
+                        val c = inspectingCourse ?: return@remember emptyList()
+                        homeworkViewModel.filesLinkedToCourse(
+                            courseName = c.title,
+                            courseId = c.courseNo.ifBlank { c.id },
+                            savedList = savedLocalFiles
+                        )
+                    }
                     CourseDetailSheet(
                         course = inspectingCourse,
                         timeConfig = syncViewModel.timeConfigState,
                         resolvedColorHex = inspectingCourse?.let { syncViewModel.scheduleState.resolveColorHexFor(it) },
                         isCustomColor = inspectingCourse?.let { syncViewModel.scheduleState.hasUserCustomColor(it.title) } ?: false,
+                        linkedFiles = linkedFilesForInspecting,
+                        imageLoader = homeworkViewModel.imageLoader,
+                        onOpenLinkedFile = { file ->
+                            LocalFileOpener.open(context, file).onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: "无法打开该文件",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        onViewAllLinkedFiles = { course ->
+                            returnCourseFromFiles = course
+                            filesInitialCourseFilter = course.title
+                            inspectingCourse = null
+                            motionController.navigateTo(AppDestination.Files) { synced ->
+                                appState.currentDestination = synced
+                            }
+                        },
+                        onAddLocalFileForCourse = { course ->
+                            pendingSafTargetCourse = course
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                            }
+                            runCatching {
+                                courseSafPickerLauncher.launch(intent)
+                            }.onFailure {
+                                pendingSafTargetCourse = null
+                                Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onSelectColorForTitle = { title, hex ->
                             syncViewModel.scheduleState.setUserColorForTitle(title, hex)
                         },
@@ -388,6 +584,28 @@ fun LiquidGlassScaffold(
                         onConfirmWeek = { newWeek ->
                             syncViewModel.updateBaseTeachingWeek(newWeek)
                         }
+                    )
+
+                    // TIER 3A4b: Course Class Reminder Half-Sheet (above Dock)
+                    CourseReminderSheet(
+                        show = showReminderSheet,
+                        config = reminderConfig,
+                        lastSummary = lastReminderSummary,
+                        onSaveSettings = { enabled, leadMinutes ->
+                            syncViewModel.saveReminderSettings(enabled, leadMinutes)
+                        },
+                        onDismiss = { showReminderSheet = false }
+                    )
+
+                    // TIER 3A4c: Android System Calendar Export & Exact Delete Half-Sheet (above Dock)
+                    SystemCalendarSheet(
+                        show = showSystemCalendarSheet,
+                        opState = calendarSyncState,
+                        exportedEvents = exportedCalendarEvents,
+                        onRefreshCalendars = { syncViewModel.refreshWritableCalendars() },
+                        onExportToCalendar = { cal -> syncViewModel.exportScheduleToCalendar(cal) },
+                        onDeleteAllExported = { syncViewModel.deleteAllExportedCalendarEvents() },
+                        onDismiss = { showSystemCalendarSheet = false }
                     )
 
                     // TIER 3A5: Hitokoto Auto-Refresh Interval Half-Sheet (above Dock)
@@ -458,6 +676,63 @@ fun LiquidGlassScaffold(
                         onCancelDownload = { updateViewModel.cancelDownload() },
                         onInstallVerified = { updateViewModel.installVerifiedApk(context) }
                     )
+
+                    // TIER 3F: Homework Collection Detail Half-Sheet (strictly above Liquid Glass Dock)
+                    HomeworkCollectionDetailSheet(
+                        collection = inspectingCollection,
+                        imageLoader = homeworkViewModel.imageLoader,
+                        onOpenAttachmentReader = { att, initialPage ->
+                            val cid = inspectingCollection?.collectionId ?: return@HomeworkCollectionDetailSheet
+                            activeReaderState = Triple(cid, att.collectionAttachmentId, initialPage)
+                        },
+                        onNavigateToHomeworkTask = { taskKey ->
+                            inspectingCollectionId = null
+                            homeworkViewModel.focusTaskFromFiles(taskKey)
+                            motionController.navigateTo(AppDestination.Homework) { synced ->
+                                appState.currentDestination = synced
+                            }
+                        },
+                        onDeletePage = { page, deleteLocal ->
+                            homeworkViewModel.deletePreviewPage(page, deleteLocal) { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDeleteAttachment = { att, deleteLocal ->
+                            homeworkViewModel.deleteCollectionAttachment(att, deleteLocal) { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDeleteCollection = { col, deleteLocal ->
+                            inspectingCollectionId = null
+                            homeworkViewModel.deleteHomeworkCollection(col, deleteLocal) { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onDismiss = { inspectingCollectionId = null }
+                    )
+
+                    // TIER 4: Full-screen Continuous PDF-like Document Preview Reader
+                    if (activeReaderCollection != null && activeReaderAttachment != null) {
+                        DocumentPreviewReaderOverlay(
+                            homeworkTitle = activeReaderCollection.homeworkTitle,
+                            attachment = activeReaderAttachment,
+                            siblingAttachments = activeReaderCollection.attachments,
+                            initialPageIndex = activeReaderState?.third ?: 0,
+                            onSwitchAttachment = { nextAtt ->
+                                activeReaderState = Triple(
+                                    activeReaderCollection.collectionId,
+                                    nextAtt.collectionAttachmentId,
+                                    0
+                                )
+                            },
+                            onDeletePage = { page, deleteLocal ->
+                                homeworkViewModel.deletePreviewPage(page, deleteLocal) { msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDismiss = { activeReaderState = null }
+                        )
+                    }
                 }
             }
         }

@@ -107,7 +107,8 @@ class HomeworkSyncEngine(
                     clazzId = c.clazzId,
                     teacher = c.teacher,
                     subject = c.subject.code,
-                    updatedAt = now
+                    updatedAt = now,
+                    cpi = c.cpi
                 )
             }
         )
@@ -147,14 +148,19 @@ class HomeworkSyncEngine(
                 submittedAt = task.submittedAt ?: prev?.submittedAt,
                 score = task.score?.takeIf { it.isNotBlank() } ?: prev?.score,
                 url = task.url.ifBlank { prev?.url.orEmpty() },
-                // Preserve already-resolved answer URL, requirements, and question count!
-                answerUrl = prev?.answerUrl.orEmpty(),
+                // Preserve already-resolved answer URL, work URL parameters, requirements, and question count!
+                answerUrl = task.answerUrl.ifBlank { prev?.answerUrl.orEmpty() },
                 detailFetchedAt = prev?.detailFetchedAt ?: 0L,
                 requirementsSummary = prev?.requirementsSummary.orEmpty(),
                 questionCount = prev?.questionCount ?: 0,
                 firstSeenAt = prev?.firstSeenAt ?: now,
                 updatedAt = now,
-                isPreviewDemo = 0
+                isPreviewDemo = 0,
+                cpi = task.cpi.ifBlank { prev?.cpi.orEmpty() },
+                workId = task.workId.ifBlank { prev?.workId.orEmpty() },
+                workAnswerId = task.workAnswerId.ifBlank { prev?.workAnswerId.orEmpty() },
+                oldWorkId = task.oldWorkId.ifBlank { prev?.oldWorkId.orEmpty() },
+                workEnc = task.workEnc.ifBlank { prev?.workEnc.orEmpty() }
             )
             existingByKey[merged.key] = merged
             return merged
@@ -282,6 +288,7 @@ class HomeworkSyncEngine(
             val updatedDue = parsed.dueAt ?: entity.dueAt
             val tempTask = entity.toDomain().copy(dueAt = updatedDue)
             val updatedStatus = TaskBuckets.effectiveStatus(tempTask, now)
+            val wp = parsed.workParams
             val updated = entity.copy(
                 dueAt = updatedDue,
                 startAt = parsed.startAt ?: entity.startAt,
@@ -292,7 +299,12 @@ class HomeworkSyncEngine(
                 requirementsSummary = parsed.requirementsSummary.ifBlank { entity.requirementsSummary },
                 questionCount = if (parsed.questions.isNotEmpty()) parsed.questions.size else entity.questionCount,
                 detailFetchedAt = now,
-                updatedAt = now
+                updatedAt = now,
+                cpi = wp?.cpi?.ifBlank { null } ?: entity.cpi,
+                workId = wp?.workId?.ifBlank { null } ?: entity.workId,
+                workAnswerId = wp?.workAnswerId?.ifBlank { null } ?: entity.workAnswerId,
+                oldWorkId = wp?.oldWorkId?.ifBlank { null } ?: entity.oldWorkId,
+                workEnc = wp?.enc?.ifBlank { null } ?: entity.workEnc
             )
             dao.upsertTasks(listOf(updated))
             if (parsed.questions.isNotEmpty()) {

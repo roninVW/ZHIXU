@@ -30,7 +30,8 @@ data class ChaoxingCourseEntity(
     val clazzId: String,
     val teacher: String = "",
     val subject: String = Subject.OTHER.code,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val cpi: String = ""
 )
 
 @Entity(
@@ -58,7 +59,12 @@ data class HomeworkTaskEntity(
     val questionCount: Int = 0,
     val firstSeenAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val isPreviewDemo: Int = 0
+    val isPreviewDemo: Int = 0,
+    val cpi: String = "",
+    val workId: String = "",
+    val workAnswerId: String = "",
+    val oldWorkId: String = "",
+    val workEnc: String = ""
 )
 
 @Entity(
@@ -118,7 +124,11 @@ data class HomeworkAttachmentEntity(
         Index("attachmentId"),
         Index("taskKey"),
         Index("courseName"),
-        Index("fileType")
+        Index("fileType"),
+        Index("contentUri"),
+        Index("linkedCourseKey"),
+        Index("subjectCode"),
+        Index("collectionId")
     ]
 )
 data class LocalFileEntity(
@@ -138,7 +148,173 @@ data class LocalFileEntity(
     val courseId: String,
     val courseName: String,
     val savedAt: Long,
-    val downloadState: String
+    val downloadState: String,
+    val contentUri: String = "",
+    val fileOrigin: String = LocalFileOrigin.LEGACY_ATTACHMENT.wire,
+    val originalFileName: String = "",
+    val originalFileType: String = "",
+    val previewPageIndex: Int = 0,
+    val previewPageCount: Int = 0,
+    val linkedCourseKey: String = "",
+    val subjectCode: String = "",
+    val collectionId: String = ""
+)
+
+/**
+ * Per-homework Collection grouping all saved attachments & preview pages of a single assignment
+ * under `Subject -> Course -> Homework Collection -> Attachment -> Preview Pages`.
+ */
+@Entity(
+    tableName = "homework_collections",
+    indices = [
+        Index(value = ["taskKey"], unique = true),
+        Index("courseName"),
+        Index("linkedCourseKey"),
+        Index("subjectCode")
+    ]
+)
+data class HomeworkCollectionEntity(
+    @PrimaryKey val collectionId: String,
+    val taskKey: String,
+    val homeworkTitle: String,
+    val courseId: String,
+    val courseName: String,
+    val linkedCourseKey: String,
+    val subjectCode: String,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+/**
+ * Distinct attachment belonging to a [HomeworkCollectionEntity], preserving original filename,
+ * file type, Chaoxing `objectId`, and display order so multiple attachments in the same homework
+ * remain cleanly separated.
+ */
+@Entity(
+    tableName = "collection_attachments",
+    indices = [
+        Index("collectionId"),
+        Index("objectId"),
+        Index("attachmentId")
+    ]
+)
+data class CollectionAttachmentEntity(
+    @PrimaryKey val collectionAttachmentId: String,
+    val collectionId: String,
+    val attachmentId: String,
+    val objectId: String?,
+    val originalFileName: String,
+    val originalFileType: String,
+    val sourcePreviewUrl: String,
+    val orderIndex: Int,
+    val pageCount: Int,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+/**
+ * Ordered preview image page belonging to a single [CollectionAttachmentEntity].
+ * References the persistent local file on disk without duplicating image bytes.
+ */
+@Entity(
+    tableName = "collection_preview_pages",
+    indices = [
+        Index("collectionAttachmentId"),
+        Index("collectionId"),
+        Index("localFileId")
+    ]
+)
+data class CollectionPreviewPageEntity(
+    @PrimaryKey val pageId: String,
+    val collectionAttachmentId: String,
+    val collectionId: String,
+    val localFileId: String,
+    val pageIndex: Int,
+    val localPath: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val savedAt: Long
+)
+
+/**
+ * Persistent course class-reminder settings stored in Room (single-row config id = 1).
+ */
+@Entity(tableName = "course_reminder_config")
+data class CourseReminderConfigEntity(
+    @PrimaryKey val id: Int = 1,
+    val enabled: Boolean = false,
+    val leadMinutes: Int = 15,
+    val updatedAt: Long = 0L
+)
+
+/**
+ * Deduplication registry ensuring each exact course occurrence triggers at most ONE reminder.
+ */
+@Entity(
+    tableName = "triggered_course_reminders",
+    indices = [Index("startTimeMillis")]
+)
+data class TriggeredCourseReminderEntity(
+    @PrimaryKey val instanceKey: String,
+    val courseId: String,
+    val startTimeMillis: Long,
+    val triggeredAt: Long
+)
+
+/**
+ * Active scheduled alarm registry so removed/past/updated alarms can be cleanly cancelled.
+ */
+@Entity(tableName = "scheduled_course_alarms")
+data class ScheduledCourseAlarmEntity(
+    @PrimaryKey val instanceKey: String,
+    val requestCode: Int,
+    val courseId: String,
+    val triggerAtMillis: Long,
+    val startTimeMillis: Long
+)
+
+/**
+ * Per-instance App Widget state so each desktop widget independently tracks its selected day.
+ */
+@Entity(tableName = "schedule_widget_states")
+data class ScheduleWidgetStateEntity(
+    @PrimaryKey val appWidgetId: Int,
+    val selectedDayOfWeek: Int, // 1 = Monday .. 7 = Sunday
+    val anchoredWeekMondayIso: String,
+    val lastDirection: Int = 0, // displayed ViewFlipper page (0 or 1)
+    val weekOffset: Int = 0,    // 0 = current teaching week, 1 = next teaching week
+    val updatedAt: Long = 0L
+)
+
+/**
+ * Exact tracking of Android Calendar Provider events created by ZHIXU so repeated syncs update
+ * in place (zero duplicates) and one-tap delete removes ONLY ZHIXU-created events by exact Event ID.
+ */
+@Entity(
+    tableName = "calendar_exported_events",
+    indices = [
+        Index("targetCalendarId"),
+        Index("batchId"),
+        Index("courseDateIso")
+    ]
+)
+data class CalendarExportEventEntity(
+    @PrimaryKey val instanceKey: String,
+    val calendarEventId: Long,
+    val targetCalendarId: Long,
+    val targetCalendarName: String,
+    val batchId: String,
+    val courseId: String,
+    val courseTitle: String,
+    val courseDateIso: String,
+    val startTimeMillis: Long,
+    val endTimeMillis: Long,
+    val location: String,
+    val contentHash: String,
+    val exportedAt: Long
 )
 
 @Dao
@@ -252,17 +428,202 @@ interface HomeworkDao {
     @Query("SELECT * FROM local_files WHERE objectId = :objectId LIMIT 1")
     suspend fun findLocalFileByObjectId(objectId: String): LocalFileEntity?
 
+    @Query("SELECT * FROM local_files WHERE objectId = :objectId ORDER BY previewPageIndex ASC, savedAt ASC")
+    suspend fun findLocalFilesByObjectId(objectId: String): List<LocalFileEntity>
+
     @Query("SELECT * FROM local_files WHERE attachmentId = :attachmentId LIMIT 1")
     suspend fun findLocalFileByAttachmentId(attachmentId: String): LocalFileEntity?
 
-    @Query("SELECT * FROM local_files WHERE sha256 = :sha256 LIMIT 1")
+    @Query("SELECT * FROM local_files WHERE attachmentId = :attachmentId ORDER BY previewPageIndex ASC, savedAt ASC")
+    suspend fun findLocalFilesByAttachmentId(attachmentId: String): List<LocalFileEntity>
+
+    @Query("SELECT * FROM local_files WHERE contentUri = :contentUri AND contentUri != '' LIMIT 1")
+    suspend fun findLocalFileByContentUri(contentUri: String): LocalFileEntity?
+
+    @Query("SELECT * FROM local_files WHERE sha256 = :sha256 AND sha256 != '' LIMIT 1")
     suspend fun findLocalFileBySha256(sha256: String): LocalFileEntity?
 
     @Upsert
     suspend fun upsertLocalFile(entity: LocalFileEntity)
 
+    @Upsert
+    suspend fun upsertLocalFiles(entities: List<LocalFileEntity>)
+
+    @Query(
+        "UPDATE local_files SET courseId = :courseId, courseName = :courseName, linkedCourseKey = :linkedCourseKey, " +
+            "subjectCode = :subjectCode, taskKey = :taskKey, taskTitle = :taskTitle " +
+            "WHERE localFileId = :localFileId"
+    )
+    suspend fun updateLocalFileAssociations(
+        localFileId: String,
+        courseId: String,
+        courseName: String,
+        linkedCourseKey: String,
+        subjectCode: String,
+        taskKey: String,
+        taskTitle: String
+    )
+
+    @Query(
+        "UPDATE local_files SET courseId = :courseId, courseName = :courseName, linkedCourseKey = :linkedCourseKey " +
+            "WHERE localFileId = :localFileId"
+    )
+    suspend fun updateLocalFileCourseAssociation(
+        localFileId: String,
+        courseId: String,
+        courseName: String,
+        linkedCourseKey: String
+    )
+
+    @Query(
+        "UPDATE tasks SET cpi = :cpi, workId = :workId, workAnswerId = :workAnswerId, " +
+            "oldWorkId = :oldWorkId, workEnc = :workEnc, answerUrl = :answerUrl, updatedAt = :updatedAt " +
+            "WHERE key = :key"
+    )
+    suspend fun updateTaskWorkParams(
+        key: String,
+        cpi: String,
+        workId: String,
+        workAnswerId: String,
+        oldWorkId: String,
+        workEnc: String,
+        answerUrl: String,
+        updatedAt: Long
+    )
+
     @Query("DELETE FROM local_files WHERE localFileId = :localFileId")
     suspend fun deleteLocalFileById(localFileId: String)
+
+    @Query("DELETE FROM local_files WHERE localFileId IN (:localFileIds)")
+    suspend fun deleteLocalFilesByIds(localFileIds: List<String>)
+
+    // ---- Homework Attachment Collections & Ordered Preview Pages ----
+
+    @Query("SELECT * FROM homework_collections ORDER BY updatedAt DESC")
+    fun observeHomeworkCollections(): Flow<List<HomeworkCollectionEntity>>
+
+    @Query("SELECT * FROM homework_collections ORDER BY updatedAt DESC")
+    suspend fun allHomeworkCollections(): List<HomeworkCollectionEntity>
+
+    @Query("SELECT * FROM homework_collections WHERE taskKey = :taskKey LIMIT 1")
+    suspend fun getHomeworkCollectionByTaskKey(taskKey: String): HomeworkCollectionEntity?
+
+    @Query("SELECT * FROM homework_collections WHERE collectionId = :collectionId LIMIT 1")
+    suspend fun getHomeworkCollectionById(collectionId: String): HomeworkCollectionEntity?
+
+    @Upsert
+    suspend fun upsertHomeworkCollection(collection: HomeworkCollectionEntity)
+
+    @Query("DELETE FROM homework_collections WHERE collectionId = :collectionId")
+    suspend fun deleteHomeworkCollectionById(collectionId: String)
+
+    @Query("SELECT * FROM collection_attachments ORDER BY collectionId ASC, orderIndex ASC, createdAt ASC")
+    fun observeAllCollectionAttachments(): Flow<List<CollectionAttachmentEntity>>
+
+    @Query("SELECT * FROM collection_attachments WHERE collectionId = :collectionId ORDER BY orderIndex ASC, createdAt ASC")
+    suspend fun getCollectionAttachments(collectionId: String): List<CollectionAttachmentEntity>
+
+    @Query("SELECT * FROM collection_attachments WHERE collectionAttachmentId = :collectionAttachmentId LIMIT 1")
+    suspend fun getCollectionAttachmentById(collectionAttachmentId: String): CollectionAttachmentEntity?
+
+    @Query("SELECT * FROM collection_attachments WHERE collectionId = :collectionId AND objectId = :objectId LIMIT 1")
+    suspend fun findCollectionAttachmentByObjectId(collectionId: String, objectId: String): CollectionAttachmentEntity?
+
+    @Query("SELECT * FROM collection_attachments WHERE collectionId = :collectionId AND attachmentId = :attachmentId LIMIT 1")
+    suspend fun findCollectionAttachmentByAttachmentId(collectionId: String, attachmentId: String): CollectionAttachmentEntity?
+
+    @Upsert
+    suspend fun upsertCollectionAttachment(attachment: CollectionAttachmentEntity)
+
+    @Query("DELETE FROM collection_attachments WHERE collectionAttachmentId = :collectionAttachmentId")
+    suspend fun deleteCollectionAttachmentById(collectionAttachmentId: String)
+
+    @Query("DELETE FROM collection_attachments WHERE collectionId = :collectionId")
+    suspend fun deleteCollectionAttachmentsForCollection(collectionId: String)
+
+    @Query("SELECT * FROM collection_preview_pages ORDER BY collectionAttachmentId ASC, pageIndex ASC")
+    fun observeAllCollectionPreviewPages(): Flow<List<CollectionPreviewPageEntity>>
+
+    @Query("SELECT * FROM collection_preview_pages WHERE collectionAttachmentId = :collectionAttachmentId ORDER BY pageIndex ASC")
+    suspend fun getPagesForCollectionAttachment(collectionAttachmentId: String): List<CollectionPreviewPageEntity>
+
+    @Query("SELECT * FROM collection_preview_pages WHERE collectionId = :collectionId ORDER BY collectionAttachmentId ASC, pageIndex ASC")
+    suspend fun getPagesForCollection(collectionId: String): List<CollectionPreviewPageEntity>
+
+    @Upsert
+    suspend fun upsertCollectionPreviewPages(pages: List<CollectionPreviewPageEntity>)
+
+    @Query("DELETE FROM collection_preview_pages WHERE pageId = :pageId")
+    suspend fun deleteCollectionPreviewPageById(pageId: String)
+
+    @Query("DELETE FROM collection_preview_pages WHERE collectionAttachmentId = :collectionAttachmentId")
+    suspend fun deleteCollectionPreviewPagesForAttachment(collectionAttachmentId: String)
+
+    @Query("DELETE FROM collection_preview_pages WHERE collectionId = :collectionId")
+    suspend fun deleteCollectionPreviewPagesForCollection(collectionId: String)
+
+    // ---- Course Reminder Config & Deduplication ----
+
+    @Query("SELECT * FROM course_reminder_config WHERE id = 1 LIMIT 1")
+    fun observeReminderConfig(): Flow<CourseReminderConfigEntity?>
+
+    @Query("SELECT * FROM course_reminder_config WHERE id = 1 LIMIT 1")
+    suspend fun getReminderConfig(): CourseReminderConfigEntity?
+
+    @Upsert
+    suspend fun upsertReminderConfig(config: CourseReminderConfigEntity)
+
+    @Query("SELECT EXISTS(SELECT 1 FROM triggered_course_reminders WHERE instanceKey = :instanceKey)")
+    suspend fun hasTriggeredReminder(instanceKey: String): Boolean
+
+    @Upsert
+    suspend fun markReminderTriggered(entry: TriggeredCourseReminderEntity)
+
+    @Query("DELETE FROM triggered_course_reminders WHERE startTimeMillis < :olderThanMillis")
+    suspend fun pruneOldTriggeredReminders(olderThanMillis: Long)
+
+    @Query("SELECT * FROM scheduled_course_alarms")
+    suspend fun allScheduledAlarms(): List<ScheduledCourseAlarmEntity>
+
+    @Upsert
+    suspend fun upsertScheduledAlarms(alarms: List<ScheduledCourseAlarmEntity>)
+
+    @Query("DELETE FROM scheduled_course_alarms")
+    suspend fun clearAllScheduledAlarms()
+
+    // ---- Desktop Schedule Widget Per-Instance State ----
+
+    @Query("SELECT * FROM schedule_widget_states WHERE appWidgetId = :appWidgetId LIMIT 1")
+    suspend fun getWidgetState(appWidgetId: Int): ScheduleWidgetStateEntity?
+
+    @Upsert
+    suspend fun upsertWidgetState(state: ScheduleWidgetStateEntity)
+
+    @Query("DELETE FROM schedule_widget_states WHERE appWidgetId = :appWidgetId")
+    suspend fun deleteWidgetState(appWidgetId: Int)
+
+    // ---- System Calendar Exported Events Registry ----
+
+    @Query("SELECT * FROM calendar_exported_events ORDER BY startTimeMillis ASC")
+    fun observeCalendarExportEvents(): Flow<List<CalendarExportEventEntity>>
+
+    @Query("SELECT * FROM calendar_exported_events ORDER BY startTimeMillis ASC")
+    suspend fun allCalendarExportEvents(): List<CalendarExportEventEntity>
+
+    @Query("SELECT * FROM calendar_exported_events WHERE instanceKey = :instanceKey LIMIT 1")
+    suspend fun getCalendarExportEvent(instanceKey: String): CalendarExportEventEntity?
+
+    @Upsert
+    suspend fun upsertCalendarExportEvent(event: CalendarExportEventEntity)
+
+    @Upsert
+    suspend fun upsertCalendarExportEvents(events: List<CalendarExportEventEntity>)
+
+    @Query("DELETE FROM calendar_exported_events WHERE instanceKey = :instanceKey")
+    suspend fun deleteCalendarExportEvent(instanceKey: String)
+
+    @Query("DELETE FROM calendar_exported_events")
+    suspend fun clearAllCalendarExportEvents()
 
     @Transaction
     suspend fun clearAllUserHomeworkData() {
@@ -281,9 +642,17 @@ interface HomeworkDao {
         StatusHistoryEntity::class,
         HomeworkQuestionEntity::class,
         HomeworkAttachmentEntity::class,
-        LocalFileEntity::class
+        LocalFileEntity::class,
+        HomeworkCollectionEntity::class,
+        CollectionAttachmentEntity::class,
+        CollectionPreviewPageEntity::class,
+        CourseReminderConfigEntity::class,
+        TriggeredCourseReminderEntity::class,
+        ScheduledCourseAlarmEntity::class,
+        ScheduleWidgetStateEntity::class,
+        CalendarExportEventEntity::class
     ],
-    version = 3,
+    version = 6,
     exportSchema = false
 )
 abstract class HomeworkDatabase : RoomDatabase() {
@@ -378,6 +747,290 @@ abstract class HomeworkDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Safe, non-destructive migration from v3 to v4 adding:
+         * - Chaoxing homework URL parameters (`cpi`, `workId`, `workAnswerId`, `oldWorkId`, `workEnc`)
+         * - SAF local document URI, preview-image metadata, and course association columns on `local_files`.
+         */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE courses ADD COLUMN cpi TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN cpi TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN workId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN workAnswerId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN oldWorkId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE tasks ADD COLUMN workEnc TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL("ALTER TABLE local_files ADD COLUMN contentUri TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN fileOrigin TEXT NOT NULL DEFAULT 'legacy_attachment'")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN originalFileName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN originalFileType TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN previewPageIndex INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN previewPageCount INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN linkedCourseKey TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_files_contentUri` ON `local_files` (`contentUri`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_files_linkedCourseKey` ON `local_files` (`linkedCourseKey`)")
+            }
+        }
+
+        /**
+         * Safe, non-destructive migration from v4 to v5 adding persistent tables for:
+         * - Course reminder settings, triggered-reminder dedup, and scheduled alarm tracking
+         * - Per-instance desktop schedule widget state
+         * - System calendar exported event ID registry for duplicate prevention & exact one-tap delete
+         */
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `course_reminder_config` (
+                        `id` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `leadMinutes` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `triggered_course_reminders` (
+                        `instanceKey` TEXT NOT NULL,
+                        `courseId` TEXT NOT NULL,
+                        `startTimeMillis` INTEGER NOT NULL,
+                        `triggeredAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`instanceKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_triggered_course_reminders_startTimeMillis` ON `triggered_course_reminders` (`startTimeMillis`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `scheduled_course_alarms` (
+                        `instanceKey` TEXT NOT NULL,
+                        `requestCode` INTEGER NOT NULL,
+                        `courseId` TEXT NOT NULL,
+                        `triggerAtMillis` INTEGER NOT NULL,
+                        `startTimeMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`instanceKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `schedule_widget_states` (
+                        `appWidgetId` INTEGER NOT NULL,
+                        `selectedDayOfWeek` INTEGER NOT NULL,
+                        `anchoredWeekMondayIso` TEXT NOT NULL,
+                        `lastDirection` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`appWidgetId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `calendar_exported_events` (
+                        `instanceKey` TEXT NOT NULL,
+                        `calendarEventId` INTEGER NOT NULL,
+                        `targetCalendarId` INTEGER NOT NULL,
+                        `targetCalendarName` TEXT NOT NULL,
+                        `batchId` TEXT NOT NULL,
+                        `courseId` TEXT NOT NULL,
+                        `courseTitle` TEXT NOT NULL,
+                        `courseDateIso` TEXT NOT NULL,
+                        `startTimeMillis` INTEGER NOT NULL,
+                        `endTimeMillis` INTEGER NOT NULL,
+                        `location` TEXT NOT NULL,
+                        `contentHash` TEXT NOT NULL,
+                        `exportedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`instanceKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_calendar_exported_events_targetCalendarId` ON `calendar_exported_events` (`targetCalendarId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_calendar_exported_events_batchId` ON `calendar_exported_events` (`batchId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_calendar_exported_events_courseDateIso` ON `calendar_exported_events` (`courseDateIso`)")
+            }
+        }
+
+        /**
+         * Safe, non-destructive migration from v5 to v6 adding Homework Collection hierarchy:
+         * `Subject -> Course -> Homework Collection -> Attachment -> Ordered Preview Pages`.
+         * Automatically migrates previously saved independent homework preview images into their
+         * corresponding homework Collections without deleting or duplicating any files; preview
+         * records without identifiable homework ownership remain safely preserved in `local_files`.
+         */
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE local_files ADD COLUMN subjectCode TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_files ADD COLUMN collectionId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE schedule_widget_states ADD COLUMN weekOffset INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_files_subjectCode` ON `local_files` (`subjectCode`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_local_files_collectionId` ON `local_files` (`collectionId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `homework_collections` (
+                        `collectionId` TEXT NOT NULL,
+                        `taskKey` TEXT NOT NULL,
+                        `homeworkTitle` TEXT NOT NULL,
+                        `courseId` TEXT NOT NULL,
+                        `courseName` TEXT NOT NULL,
+                        `linkedCourseKey` TEXT NOT NULL,
+                        `subjectCode` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`collectionId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_homework_collections_taskKey` ON `homework_collections` (`taskKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_homework_collections_courseName` ON `homework_collections` (`courseName`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_homework_collections_linkedCourseKey` ON `homework_collections` (`linkedCourseKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_homework_collections_subjectCode` ON `homework_collections` (`subjectCode`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `collection_attachments` (
+                        `collectionAttachmentId` TEXT NOT NULL,
+                        `collectionId` TEXT NOT NULL,
+                        `attachmentId` TEXT NOT NULL,
+                        `objectId` TEXT,
+                        `originalFileName` TEXT NOT NULL,
+                        `originalFileType` TEXT NOT NULL,
+                        `sourcePreviewUrl` TEXT NOT NULL,
+                        `orderIndex` INTEGER NOT NULL,
+                        `pageCount` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`collectionAttachmentId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_attachments_collectionId` ON `collection_attachments` (`collectionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_attachments_objectId` ON `collection_attachments` (`objectId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_attachments_attachmentId` ON `collection_attachments` (`attachmentId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `collection_preview_pages` (
+                        `pageId` TEXT NOT NULL,
+                        `collectionAttachmentId` TEXT NOT NULL,
+                        `collectionId` TEXT NOT NULL,
+                        `localFileId` TEXT NOT NULL,
+                        `pageIndex` INTEGER NOT NULL,
+                        `localPath` TEXT NOT NULL,
+                        `mimeType` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `sha256` TEXT NOT NULL,
+                        `widthPx` INTEGER NOT NULL,
+                        `heightPx` INTEGER NOT NULL,
+                        `savedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`pageId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_preview_pages_collectionAttachmentId` ON `collection_preview_pages` (`collectionAttachmentId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_preview_pages_collectionId` ON `collection_preview_pages` (`collectionId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_collection_preview_pages_localFileId` ON `collection_preview_pages` (`localFileId`)")
+
+                // Backfill subjectCode on existing local_files from tasks or courses when available
+                db.execSQL(
+                    """
+                    UPDATE local_files
+                    SET subjectCode = COALESCE(
+                        (SELECT subject FROM tasks WHERE tasks.key = local_files.taskKey LIMIT 1),
+                        (SELECT subject FROM courses WHERE courses.id = local_files.courseId AND local_files.courseId != '' LIMIT 1),
+                        ''
+                    )
+                    WHERE subjectCode = ''
+                    """.trimIndent()
+                )
+
+                // Migrate previously saved independent homework preview images with known taskKey into Collections
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO homework_collections (
+                        collectionId, taskKey, homeworkTitle, courseId, courseName,
+                        linkedCourseKey, subjectCode, createdAt, updatedAt
+                    )
+                    SELECT
+                        'hwcol_mig_' || taskKey,
+                        taskKey,
+                        COALESCE(NULLIF(MAX(taskTitle), ''), '作业附件合集'),
+                        MAX(courseId),
+                        MAX(courseName),
+                        MAX(linkedCourseKey),
+                        MAX(subjectCode),
+                        MIN(savedAt),
+                        MAX(savedAt)
+                    FROM local_files
+                    WHERE fileOrigin = 'homework_preview' AND taskKey != ''
+                    GROUP BY taskKey
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO collection_attachments (
+                        collectionAttachmentId, collectionId, attachmentId, objectId,
+                        originalFileName, originalFileType, sourcePreviewUrl,
+                        orderIndex, pageCount, createdAt, updatedAt
+                    )
+                    SELECT
+                        'att_mig_' || taskKey || '|' || COALESCE(NULLIF(objectId, ''), NULLIF(attachmentId, ''), NULLIF(originalFileName, ''), localFileId),
+                        'hwcol_mig_' || taskKey,
+                        MAX(attachmentId),
+                        MAX(objectId),
+                        COALESCE(NULLIF(MAX(originalFileName), ''), MAX(fileName)),
+                        COALESCE(NULLIF(MAX(originalFileType), ''), MAX(fileType)),
+                        MAX(sourceUrl),
+                        0,
+                        COUNT(*),
+                        MIN(savedAt),
+                        MAX(savedAt)
+                    FROM local_files
+                    WHERE fileOrigin = 'homework_preview' AND taskKey != ''
+                    GROUP BY taskKey, COALESCE(NULLIF(objectId, ''), NULLIF(attachmentId, ''), NULLIF(originalFileName, ''), localFileId)
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO collection_preview_pages (
+                        pageId, collectionAttachmentId, collectionId, localFileId,
+                        pageIndex, localPath, mimeType, sizeBytes, sha256,
+                        widthPx, heightPx, savedAt
+                    )
+                    SELECT
+                        'pg_mig_' || localFileId,
+                        'att_mig_' || taskKey || '|' || COALESCE(NULLIF(objectId, ''), NULLIF(attachmentId, ''), NULLIF(originalFileName, ''), localFileId),
+                        'hwcol_mig_' || taskKey,
+                        localFileId,
+                        CASE WHEN previewPageIndex > 0 THEN previewPageIndex ELSE 1 END,
+                        localPath,
+                        mimeType,
+                        sizeBytes,
+                        sha256,
+                        0,
+                        0,
+                        savedAt
+                    FROM local_files
+                    WHERE fileOrigin = 'homework_preview' AND taskKey != ''
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    UPDATE local_files
+                    SET collectionId = 'hwcol_mig_' || taskKey
+                    WHERE fileOrigin = 'homework_preview' AND taskKey != ''
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: HomeworkDatabase? = null
 
@@ -388,7 +1041,7 @@ abstract class HomeworkDatabase : RoomDatabase() {
                     HomeworkDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { instance = it }
             }
@@ -416,7 +1069,12 @@ fun HomeworkTaskEntity.toDomain(): HomeworkTask = HomeworkTask(
     detailFetchedAt = detailFetchedAt,
     requirementsSummary = requirementsSummary,
     questionCount = questionCount,
-    isPreviewDemo = isPreviewDemo != 0
+    isPreviewDemo = isPreviewDemo != 0,
+    cpi = cpi,
+    workId = workId,
+    workAnswerId = workAnswerId,
+    oldWorkId = oldWorkId,
+    workEnc = workEnc
 )
 
 fun HomeworkQuestion.toEntity(): HomeworkQuestionEntity {
@@ -533,7 +1191,16 @@ fun LocalSavedFile.toEntity(): LocalFileEntity = LocalFileEntity(
     courseId = courseId,
     courseName = courseName,
     savedAt = savedAt,
-    downloadState = downloadState.wire
+    downloadState = downloadState.wire,
+    contentUri = contentUri,
+    fileOrigin = fileOrigin.wire,
+    originalFileName = originalFileName,
+    originalFileType = originalFileType,
+    previewPageIndex = previewPageIndex,
+    previewPageCount = previewPageCount,
+    linkedCourseKey = linkedCourseKey.ifBlank { normalizeCourseLinkKey(courseName) },
+    subjectCode = subjectCode,
+    collectionId = collectionId
 )
 
 fun LocalFileEntity.toDomain(): LocalSavedFile = LocalSavedFile(
@@ -553,5 +1220,58 @@ fun LocalFileEntity.toDomain(): LocalSavedFile = LocalSavedFile(
     courseId = courseId,
     courseName = courseName,
     savedAt = savedAt,
-    downloadState = AttachmentDownloadState.fromWire(downloadState)
+    downloadState = AttachmentDownloadState.fromWire(downloadState),
+    contentUri = contentUri,
+    fileOrigin = LocalFileOrigin.fromWire(fileOrigin),
+    originalFileName = originalFileName,
+    originalFileType = originalFileType,
+    previewPageIndex = previewPageIndex,
+    previewPageCount = previewPageCount,
+    linkedCourseKey = linkedCourseKey.ifBlank { normalizeCourseLinkKey(courseName) },
+    subjectCode = subjectCode,
+    collectionId = collectionId
 )
+
+fun CollectionPreviewPageEntity.toDomain(): CollectionPreviewPage = CollectionPreviewPage(
+    pageId = pageId,
+    collectionAttachmentId = collectionAttachmentId,
+    collectionId = collectionId,
+    localFileId = localFileId,
+    pageIndex = pageIndex,
+    localPath = localPath,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    sha256 = sha256,
+    widthPx = widthPx,
+    heightPx = heightPx,
+    savedAt = savedAt
+)
+
+fun CollectionAttachmentEntity.toDomain(pages: List<CollectionPreviewPage>): CollectionAttachmentItem =
+    CollectionAttachmentItem(
+        collectionAttachmentId = collectionAttachmentId,
+        collectionId = collectionId,
+        attachmentId = attachmentId,
+        objectId = objectId,
+        originalFileName = originalFileName,
+        originalFileType = AttachmentFileType.fromWire(originalFileType),
+        sourcePreviewUrl = sourcePreviewUrl,
+        orderIndex = orderIndex,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        pages = pages.sortedBy { it.pageIndex }
+    )
+
+fun HomeworkCollectionEntity.toDomain(attachments: List<CollectionAttachmentItem>): HomeworkCollection =
+    HomeworkCollection(
+        collectionId = collectionId,
+        taskKey = taskKey,
+        homeworkTitle = homeworkTitle,
+        courseId = courseId,
+        courseName = courseName,
+        linkedCourseKey = linkedCourseKey,
+        subjectCode = subjectCode,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        attachments = attachments.sortedWith(compareBy<CollectionAttachmentItem> { it.orderIndex }.thenBy { it.createdAt })
+    )

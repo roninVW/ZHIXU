@@ -1,12 +1,27 @@
 package com.zhixu.app
 
+import com.zhixu.app.data.auth.PacketCaptureManager
 import com.zhixu.app.data.auth.PortalCredentials
 import com.zhixu.app.data.schedule.PortalBatchFetchOutcome
 import com.zhixu.app.data.schedule.PortalFetchOutcome
+import com.zhixu.app.data.schedule.PzhZhixingScheduleProvider
 import com.zhixu.app.data.schedule.YearMonth
 import com.zhixu.app.data.schedule.ZxEventParser
 import com.zhixu.app.data.schedule.ZxPortalApiClient
+import com.zhixu.app.data.vpn.PortalCaptureVpnService
+import com.zhixu.app.data.vpn.TargetTrafficFilter
+import com.zhixu.app.domain.auth.AuthErrorCategory
 import com.zhixu.app.domain.auth.JwtInspector
+import com.zhixu.app.domain.auth.LocalCaptureProxy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CoursePalette
@@ -44,7 +59,7 @@ class AuthAndSyncUnitTest {
         val rawJson = """
             {
               "captured_at": "2026-12-02 20:30:00",
-              "host": "portal.example.edu.cn",
+              "host": "zx.campus-demo.test",
               "header": "$secretCookie",
               "authorization": "$secretBearer",
               "auth_scheme": "Bearer",
@@ -55,9 +70,10 @@ class AuthAndSyncUnitTest {
         val parsed = PortalCredentials.parseFromJson(rawJson).getOrThrow()
         assertEquals(secretCookie, parsed.cookieHeader)
         assertEquals(secretBearer, parsed.bearerToken)
-        assertEquals("portal.example.edu.cn", parsed.host)
+        assertEquals("zx.campus-demo.test", parsed.host)
         assertTrue(parsed.hasCookie)
         assertTrue(parsed.hasBearer)
+        assertTrue(parsed.hasValidHost)
         assertTrue(parsed.isUsableForApi)
 
         // Strict security check: toString() and toSafeMetadata() must never expose raw secrets
@@ -800,5 +816,157 @@ class AuthAndSyncUnitTest {
         )
         assertEquals(customHex, restored.resolveColorHexFor(resyncedMath))
         assertEquals(state.resolveColorHexFor(osTue), restored.resolveColorHexFor(osTue))
+    }
+
+    @Test
+    fun portalCredentials_rejectsPlaceholderHostAndExtractsCookieEditorDomain() {
+        assertFalse(PortalCredentials.isUsableHost(""))
+        assertFalse(PortalCredentials.isUsableHost("portal.example.edu.cn"))
+        assertFalse(PortalCredentials.isUsableHost("http://portal.example.edu.cn/Schedule"))
+        assertTrue(PortalCredentials.isUsableHost("https://zx.campus-demo.test/Schedule/MyCalendar"))
+        assertEquals("zx.campus-demo.test", PortalCredentials.normalizeHost("http://ZX.Campus-Demo.Test/api/Sch/GetMyEvents"))
+
+        val cookieEditorArr = """
+            [
+              {"name": ".ASPXAUTH", "value": "AUTH_VAL", "domain": ".zx.campus-demo.test"},
+              {"name": "ASP.NET_SessionId", "value": "SESS_VAL", "domain": ".zx.campus-demo.test"}
+            ]
+        """.trimIndent()
+        val parsed = PortalCredentials.parseFromJson(cookieEditorArr).getOrThrow()
+        assertEquals("zx.campus-demo.test", parsed.host)
+        assertTrue(parsed.hasValidHost)
+
+        val provider = PzhZhixingScheduleProvider(ZxPortalApiClient())
+        val badHostCred = PortalCredentials(
+            cookieHeader = ".ASPXAUTH=OK",
+            bearerToken = buildSampleJwt(expEpochSec = 2_000_000_000L),
+            host = "portal.example.edu.cn"
+        )
+        val issue = provider.validateCredentials(badHostCred, nowMillis = 1_800_000_000_000L)
+        assertNotNull("Placeholder host must fail credential validation cleanly", issue)
+        assertEquals(AuthErrorCategory.MissingCredentials, issue!!.errorCategory)
+
+        val apiClient = ZxPortalApiClient()
+        val fetchOutcome = apiClient.fetchSingleMonth(badHostCred, YearMonth(2026, 12))
+        assertTrue(fetchOutcome is PortalFetchOutcome.NetworkError)
+    }
+
+    @Test
+    fun localCaptureProxy_autoDiscoversHostCapturesRequestCookieAndBearerAndForwardsPost() = runBlocking {
+        // Real upstream mock portal server
+        val upstream = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val receivedPostBody = StringBuilder()
+        upstream.createContext("/Login/WxCallback") { ex ->
+            val body = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+            receivedPostBody.append(body)
+            ex.responseHeaders.add("Set-Cookie", ".ASPXAUTH=OAUTH_COOKIE_A1; path=/; HttpOnly")
+            ex.responseHeaders.add("Set-Cookie", "ASP.NET_SessionId=OAUTH_SESS_B2; path=/")
+            val resp = """{"ok":true}""".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        upstream.createContext("/api/Sch/GetMyEvents") { ex ->
+            val resp = """{"code":0,"data":[]}""".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        upstream.createContext("/unrelated") { ex ->
+            val resp = "unrelated-ok".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+        upstream.start()
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Auto-discovery mode: targetHost = "" (matches public open-source APK!)
+        val proxy = LocalCaptureProxy(targetHost = "", port = 0)
+        val manager = PacketCaptureManager("")
+        val events = CopyOnWriteArrayList<Pair<PortalCredentials, Boolean>>()
+
+        try {
+            proxy.start(scope) { raw, _ ->
+                manager.ingestProxyPacket(raw)?.let { events.add(it) }
+            }
+            var waited = 0
+            while (!proxy.state.value.isRunning && waited < 40) {
+                delay(25)
+                waited++
+            }
+            assertTrue("LocalCaptureProxy must start on loopback", proxy.state.value.isRunning)
+            val proxyObj = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxy.state.value.port))
+            val upstreamPort = upstream.address.port
+
+            // 1. Unrelated plaintext request must NOT be captured
+            val unrelatedConn = (URL("http://127.0.0.1:$upstreamPort/unrelated").openConnection(proxyObj) as HttpURLConnection)
+            unrelatedConn.setRequestProperty("Authorization", "Bearer UNRELATED_TOKEN")
+            assertEquals(200, unrelatedConn.responseCode)
+            unrelatedConn.inputStream.use { it.readBytes() }
+            unrelatedConn.disconnect()
+            assertTrue("Unrelated traffic must not produce credentials", events.isEmpty())
+
+            // 2. Already-logged-in WeCom request: Cookie + Authorization sent in request, NO Set-Cookie in response!
+            val sampleJwt = buildSampleJwt(expEpochSec = 2_000_000_000L)
+            val apiConn = (URL("http://127.0.0.1:$upstreamPort/api/Sch/GetMyEvents?year=2026&month=12").openConnection(proxyObj) as HttpURLConnection)
+            apiConn.setRequestProperty("Cookie", ".ASPXAUTH=EXISTING_ASPX_TOKEN; ASP.NET_SessionId=EXISTING_SESS; NOISE=ignored")
+            apiConn.setRequestProperty("Authorization", "Bearer $sampleJwt")
+            assertEquals(200, apiConn.responseCode)
+            apiConn.inputStream.use { it.readBytes() }
+            apiConn.disconnect()
+
+            delay(100)
+            val completed = events.lastOrNull { it.second }
+            assertNotNull("Already-logged-in session must capture complete credentials from request Cookie + Bearer", completed)
+            val (cred, isComplete) = completed!!
+            assertTrue(isComplete)
+            assertEquals("127.0.0.1:$upstreamPort", cred.host)
+            assertEquals(sampleJwt, cred.bearerToken)
+            assertTrue(cred.cookieHeader.contains(".ASPXAUTH=EXISTING_ASPX_TOKEN"))
+            assertTrue(cred.cookieHeader.contains("ASP.NET_SessionId=EXISTING_SESS"))
+            assertFalse("Non-essential noise cookies must be stripped", cred.cookieHeader.contains("NOISE"))
+
+            // 3. POST OAuth callback body must be forwarded intact through proxy
+            val postConn = (URL("http://127.0.0.1:$upstreamPort/Login/WxCallback").openConnection(proxyObj) as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            }
+            val payload = "code=wx_oauth_code_123&state=verify_ok"
+            postConn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            assertEquals(200, postConn.responseCode)
+            postConn.inputStream.use { it.readBytes() }
+            postConn.disconnect()
+            assertEquals(payload, receivedPostBody.toString())
+
+            // Verify zero secret leakage in UI snapshot & proxy state
+            assertFalse(manager.snapshot.value.toString().contains("EXISTING_ASPX_TOKEN"))
+            assertFalse(proxy.state.value.toString().contains("EXISTING_ASPX_TOKEN"))
+        } finally {
+            proxy.stop()
+            scope.cancel()
+            upstream.stop(0)
+        }
+    }
+
+    @Test
+    fun vpnActions_and_manualCredentials_matchZhixuPackageAndValidateHost() {
+        assertTrue(PortalCaptureVpnService.ACTION_START.startsWith("com.zhixu.app."))
+        assertTrue(PortalCaptureVpnService.ACTION_STOP.startsWith("com.zhixu.app."))
+        assertTrue(PortalCaptureVpnService.EXTRA_TARGET_HOST.startsWith("com.zhixu.app."))
+
+        val manager = PacketCaptureManager("")
+        // Rejects missing or placeholder host
+        assertTrue(manager.buildManualCredentials(".ASPXAUTH=A", "B", "").isFailure)
+        assertTrue(manager.buildManualCredentials(".ASPXAUTH=A", "B", "portal.example.edu.cn").isFailure)
+
+        // Accepts real user-provided host (normalizing URL format)
+        val ok = manager.buildManualCredentials(
+            cookieHeader = ".ASPXAUTH=A; ASP.NET_SessionId=S",
+            bearerToken = "Bearer TOKEN_VAL",
+            host = "http://ZX.Campus-Demo.Test/Schedule"
+        ).getOrThrow()
+        assertEquals("zx.campus-demo.test", ok.host)
+        assertEquals("TOKEN_VAL", ok.bearerToken)
+        assertTrue(ok.hasValidHost)
     }
 }

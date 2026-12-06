@@ -2,6 +2,7 @@ package com.zhixu.app.domain.auth
 
 import androidx.compose.runtime.Immutable
 import com.zhixu.app.data.auth.PortalCredentials
+import com.zhixu.app.data.vpn.TargetTrafficFilter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,22 +31,29 @@ data class CaptureProxyState(
 )
 
 /**
- * Android-native Kotlin port of zx-portal-auth `proxy_capture.py`.
+ * Android-native Kotlin loopback HTTP capture proxy.
  *
  * - Listens on localhost (127.0.0.1:port) with zero CA certs and zero root required.
  * - HTTPS CONNECT requests are blind-tunneled untouched (never intercepts or decrypts TLS).
- * - Plaintext HTTP requests/responses for `portal.example.edu.cn` capture `Set-Cookie` and
- *   `Authorization: Bearer ...` headers and report masked progress (NEVER logging raw secrets).
+ * - Plaintext HTTP requests/responses matching either the configured [targetHost] or (when blank)
+ *   the campus portal protocol signature (`.ASPXAUTH` cookie / `/api/Sch/` Bearer auth) capture
+ *   outbound `Cookie` + `Authorization: Bearer` and inbound `Set-Cookie`, preserving the real
+ *   observed host and reporting masked progress only (NEVER logging raw secrets).
  */
 class LocalCaptureProxy(
-    private val targetHost: String = PortalCredentials.DEFAULT_HOST,
+    targetHost: String = PortalCredentials.DEFAULT_HOST,
     private val port: Int = 8899,
     private val socketProtector: ((Socket) -> Boolean)? = null
 ) {
-    private val _state = MutableStateFlow(CaptureProxyState(port = port, targetHost = targetHost))
+    private val configuredHost: String = PortalCredentials.normalizeHost(targetHost)
+    private val configuredBareHost: String = configuredHost.substringBefore(":")
+    private val isExplicitMode: Boolean = configuredHost.isNotEmpty()
+
+    private val _state = MutableStateFlow(CaptureProxyState(port = port, targetHost = configuredHost))
     val state: StateFlow<CaptureProxyState> = _state.asStateFlow()
 
     private val capturedCookies = ConcurrentHashMap<String, String>()
+    @Volatile private var discoveredHost: String = ""
     @Volatile private var capturedBearer: String = ""
     @Volatile private var capturedScheme: String = "Bearer"
     @Volatile private var capturedSeenOn: String = ""
@@ -58,6 +66,7 @@ class LocalCaptureProxy(
     ) {
         if (_state.value.isRunning) return
         capturedCookies.clear()
+        discoveredHost = ""
         capturedBearer = ""
         capturedSeenOn = ""
 
@@ -69,7 +78,7 @@ class LocalCaptureProxy(
                 _state.value = CaptureProxyState(
                     isRunning = true,
                     port = activePort,
-                    targetHost = targetHost,
+                    targetHost = configuredHost,
                     statusHint = "本地捕获通道已自动启动，请在企业微信打开校园门户日历"
                 )
 
@@ -96,9 +105,8 @@ class LocalCaptureProxy(
     }
 
     /**
-     * Automatically binds preferred port (default 8899 from zx-portal-auth),
-     * transparently falling back to nearby loopback ports or an OS-assigned port
-     * so users never need to configure ports manually.
+     * Automatically binds preferred port (default 8899), transparently falling back to nearby
+     * loopback ports or an OS-assigned port so users never need to configure ports manually.
      */
     private fun bindLoopbackSocket(preferredPort: Int): ServerSocket {
         val loopback = InetAddress.getByName("127.0.0.1")
@@ -159,9 +167,8 @@ class LocalCaptureProxy(
 
             // 1. HTTPS CONNECT: blind bidirectional TCP tunnel (zero TLS decryption)
             if (method.equals("CONNECT", ignoreCase = true)) {
-                val hostPort = target.split(":")
-                val host = hostPort[0]
-                val destPort = hostPort.getOrNull(1)?.toIntOrNull() ?: 443
+                val (host, destPort) = parseConnectHostPort(target)
+                if (host.isBlank()) return
                 openUpstreamSocket(host, destPort).use { upstream ->
                     upstream.soTimeout = 30_000
                     output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
@@ -186,14 +193,23 @@ class LocalCaptureProxy(
             }
 
             if (hostHeader.isBlank()) return
-            val hostParts = hostHeader.split(":")
-            val bareHost = hostParts[0]
-            val destPort = hostParts.getOrNull(1)?.toIntOrNull() ?: 80
+            val normalizedAuthority = PortalCredentials.normalizeHost(hostHeader)
+            val bareHost = normalizedAuthority.substringBefore(":")
+            val destPort = normalizedAuthority.substringAfter(":", "").toIntOrNull() ?: 80
+            if (bareHost.isEmpty()) return
 
-            val isTarget = bareHost.equals(targetHost, ignoreCase = true)
+            val observedHost = if (destPort == 80) bareHost else "$bareHost:$destPort"
+            var isTarget = isRequestTargetHost(observedHost, bareHost, path, reqHeaders)
             if (isTarget) {
-                recordRequestAuth(reqHeaders, path, onCredentialsUpdated)
+                recordRequestAuth(reqHeaders, path, observedHost, onCredentialsUpdated)
             }
+
+            val contentLength = reqHeaders
+                .firstOrNull { it.first.equals("Content-Length", ignoreCase = true) }
+                ?.second
+                ?.toLongOrNull()
+                ?.coerceAtLeast(0L)
+                ?: 0L
 
             openUpstreamSocket(bareHost, destPort).use { upstream ->
                 upstream.soTimeout = 30_000
@@ -213,15 +229,31 @@ class LocalCaptureProxy(
                 if (restBytes.isNotEmpty()) {
                     upOut.write(restBytes)
                 }
+                // Forward any remaining POST/PUT request body bytes cleanly so OAuth callbacks never hang
+                var remainingBody = (contentLength - restBytes.size).coerceAtLeast(0L).coerceAtMost(MAX_REQ_BODY_BYTES)
+                if (remainingBody > 0L) {
+                    val bodyBuf = ByteArray(8192)
+                    while (remainingBody > 0L) {
+                        val toRead = remainingBody.coerceAtMost(bodyBuf.size.toLong()).toInt()
+                        val read = input.read(bodyBuf, 0, toRead)
+                        if (read <= 0) break
+                        upOut.write(bodyBuf, 0, read)
+                        remainingBody -= read
+                    }
+                }
                 upOut.flush()
 
                 val (respHead, respRest) = readUntilDoubleCrlf(upIn)
                 if (respHead.isEmpty()) return
 
+                val respLines = String(respHead, Charsets.ISO_8859_1).split("\r\n")
+                val respHeaders = parseHeaders(respLines.drop(1))
+                if (!isTarget && !isExplicitMode && responseHasAspxAuthCookie(respHeaders)) {
+                    discoveredHost = observedHost
+                    isTarget = true
+                }
                 if (isTarget) {
-                    val respLines = String(respHead, Charsets.ISO_8859_1).split("\r\n")
-                    val respHeaders = parseHeaders(respLines.drop(1))
-                    recordResponseCookies(respHeaders, onCredentialsUpdated)
+                    recordResponseCookies(respHeaders, observedHost, onCredentialsUpdated)
                 }
 
                 output.write(respHead)
@@ -246,25 +278,106 @@ class LocalCaptureProxy(
         }
     }
 
+    private fun parseConnectHostPort(target: String): Pair<String, Int> {
+        val trimmed = target.trim()
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx > 1) {
+                val host = trimmed.substring(1, closeIdx)
+                val port = trimmed.substring(closeIdx + 1).removePrefix(":").toIntOrNull() ?: 443
+                return host to port
+            }
+        }
+        val sep = trimmed.lastIndexOf(':')
+        return if (sep > 0) {
+            trimmed.substring(0, sep) to (trimmed.substring(sep + 1).toIntOrNull() ?: 443)
+        } else {
+            trimmed to 443
+        }
+    }
+
+    private fun isRequestTargetHost(
+        observedHost: String,
+        bareHost: String,
+        path: String,
+        reqHeaders: List<Pair<String, String>>
+    ): Boolean {
+        if (isExplicitMode) {
+            return observedHost.equals(configuredHost, ignoreCase = true) ||
+                bareHost.equals(configuredBareHost, ignoreCase = true)
+        }
+        val locked = discoveredHost
+        if (locked.isNotEmpty() && observedHost.equals(locked, ignoreCase = true)) {
+            return true
+        }
+        val cookieHeader = reqHeaders
+            .filter { it.first.equals("Cookie", ignoreCase = true) }
+            .joinToString("; ") { it.second }
+        val authHeader = reqHeaders.firstOrNull { it.first.equals("Authorization", ignoreCase = true) }?.second.orEmpty()
+        val bearerToken = authHeader.trim().split(" ", limit = 2).getOrNull(1).orEmpty().trim()
+        if (TargetTrafficFilter.matchesPortalRequestSignature(path, cookieHeader, bearerToken)) {
+            discoveredHost = observedHost
+            return true
+        }
+        return false
+    }
+
+    private fun responseHasAspxAuthCookie(headers: List<Pair<String, String>>): Boolean {
+        return headers.any { (name, value) ->
+            name.equals("Set-Cookie", ignoreCase = true) &&
+                value.substringBefore(";").substringBefore("=").trim().equals(".ASPXAUTH", ignoreCase = true)
+        }
+    }
+
+    /**
+     * Captures BOTH outbound `Cookie` (for already-logged-in WeCom WebView sessions that do not
+     * receive a fresh `Set-Cookie`) AND `Authorization: Bearer ...` headers from target requests.
+     */
     private fun recordRequestAuth(
         headers: List<Pair<String, String>>,
         path: String,
+        observedHost: String,
         onCredentialsUpdated: (PortalCredentials, Boolean) -> Unit
     ) {
-        val authValue = headers.firstOrNull { it.first.equals("Authorization", ignoreCase = true) }?.second ?: return
-        val split = authValue.trim().split(" ", limit = 2)
-        val scheme = split.getOrNull(0).orEmpty().ifBlank { "Bearer" }
-        val token = split.getOrNull(1)?.trim().orEmpty()
-        if (token.isEmpty() || token == capturedBearer) return
+        var changed = false
 
-        capturedScheme = scheme
-        capturedBearer = token
-        capturedSeenOn = path
-        emitCapturedSnapshot(onCredentialsUpdated)
+        for ((name, value) in headers) {
+            if (name.equals("Cookie", ignoreCase = true) && value.isNotBlank()) {
+                value.split(";").forEach { part ->
+                    val eqIdx = part.indexOf('=')
+                    if (eqIdx > 0) {
+                        val k = part.substring(0, eqIdx).trim()
+                        val v = part.substring(eqIdx + 1).trim()
+                        if (k.isNotEmpty() && v.isNotEmpty() && capturedCookies[k] != v) {
+                            capturedCookies[k] = v
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        val authValue = headers.firstOrNull { it.first.equals("Authorization", ignoreCase = true) }?.second
+        if (!authValue.isNullOrBlank()) {
+            val split = authValue.trim().split(" ", limit = 2)
+            val scheme = split.getOrNull(0).orEmpty().ifBlank { "Bearer" }
+            val token = split.getOrNull(1)?.trim().orEmpty()
+            if (token.isNotEmpty() && token != capturedBearer) {
+                capturedScheme = scheme
+                capturedBearer = token
+                capturedSeenOn = path
+                changed = true
+            }
+        }
+
+        if (changed) {
+            emitCapturedSnapshot(observedHost, onCredentialsUpdated)
+        }
     }
 
     private fun recordResponseCookies(
         headers: List<Pair<String, String>>,
+        observedHost: String,
         onCredentialsUpdated: (PortalCredentials, Boolean) -> Unit
     ) {
         var changed = false
@@ -281,13 +394,19 @@ class LocalCaptureProxy(
             }
         }
         if (changed) {
-            emitCapturedSnapshot(onCredentialsUpdated)
+            emitCapturedSnapshot(observedHost, onCredentialsUpdated)
         }
     }
 
     private fun emitCapturedSnapshot(
+        observedHost: String,
         onCredentialsUpdated: (PortalCredentials, Boolean) -> Unit
     ) {
+        val resolvedHost = when {
+            isExplicitMode -> configuredHost
+            observedHost.isNotBlank() -> observedHost
+            else -> discoveredHost
+        }
         val cookieHeader = capturedCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val hasAspx = capturedCookies.keys.any { it.equals(".ASPXAUTH", ignoreCase = true) }
         val hasBearer = capturedBearer.isNotBlank()
@@ -301,6 +420,7 @@ class LocalCaptureProxy(
         }
 
         _state.value = _state.value.copy(
+            targetHost = resolvedHost,
             cookieCapturedCount = capturedCookies.size,
             hasAspxAuth = hasAspx,
             hasBearerToken = hasBearer,
@@ -312,7 +432,7 @@ class LocalCaptureProxy(
             PortalCredentials(
                 cookieHeader = cookieHeader,
                 bearerToken = capturedBearer,
-                host = targetHost,
+                host = resolvedHost,
                 authScheme = capturedScheme,
                 authSeenOn = capturedSeenOn
             ),
@@ -391,5 +511,9 @@ class LocalCaptureProxy(
             runCatching { src.shutdownInput() }
             runCatching { dst.shutdownOutput() }
         }
+    }
+
+    companion object {
+        private const val MAX_REQ_BODY_BYTES = 4L * 1024L * 1024L
     }
 }

@@ -1,0 +1,487 @@
+package com.zhixu.app
+
+import com.zhixu.app.data.homework.CalendarExportEventEntity
+import com.zhixu.app.data.homework.ChaoxingCourseEntity
+import com.zhixu.app.data.homework.CollectionAttachmentEntity
+import com.zhixu.app.data.homework.CollectionPreviewPageEntity
+import com.zhixu.app.data.homework.CourseReminderConfigEntity
+import com.zhixu.app.data.homework.HomeworkAttachmentEntity
+import com.zhixu.app.data.homework.HomeworkCollectionEntity
+import com.zhixu.app.data.homework.HomeworkDao
+import com.zhixu.app.data.homework.HomeworkQuestionEntity
+import com.zhixu.app.data.homework.HomeworkTaskEntity
+import com.zhixu.app.data.homework.LocalFileEntity
+import com.zhixu.app.data.homework.ScheduleWidgetStateEntity
+import com.zhixu.app.data.homework.ScheduledCourseAlarmEntity
+import com.zhixu.app.data.homework.StatusHistoryEntity
+import com.zhixu.app.data.homework.TriggeredCourseReminderEntity
+import com.zhixu.app.data.schedule.PersistedScheduleBundle
+import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
+import com.zhixu.app.data.schedule.calendar.CalendarEventPayload
+import com.zhixu.app.data.schedule.calendar.DeviceCalendarInfo
+import com.zhixu.app.data.schedule.calendar.SystemCalendarGateway
+import com.zhixu.app.data.schedule.calendar.SystemCalendarSyncManager
+import com.zhixu.app.data.schedule.reminder.CourseReminderScheduler
+import com.zhixu.app.feature.schedule.model.CalendarDayInfo
+import com.zhixu.app.feature.schedule.model.CourseItem
+import com.zhixu.app.feature.schedule.model.CourseSource
+import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
+import com.zhixu.app.feature.schedule.model.SchoolTimeConfigSnapshot
+import com.zhixu.app.feature.schedule.model.SectionSlot
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Calendar
+import java.util.TimeZone
+
+class ScheduleExtensionsUnitTest {
+
+    private val testTz = TimeZone.getTimeZone("Asia/Shanghai")
+
+    private fun epochOf(y: Int, m: Int, d: Int, h: Int = 0, min: Int = 0): Long {
+        return Calendar.getInstance(testTz).apply {
+            clear()
+            set(y, m - 1, d, h, min, 0)
+        }.timeInMillis
+    }
+
+    private fun buildSampleBundle(
+        source: ScheduleSchoolSource = ScheduleSchoolSource.CHAOXING_KB,
+        courses: List<CourseItem>,
+        schoolConfigs: Map<ScheduleSchoolSource, SchoolTimeConfigSnapshot> = ScheduleSchoolSource.entries.associateWith {
+            SchoolTimeConfigSnapshot.defaultFor(it)
+        },
+        baseWeek: Int = 1,
+        anchoredMondayIso: String = "2026-09-07"
+    ): PersistedScheduleBundle = PersistedScheduleBundle(
+        courses = courses,
+        sections = schoolConfigs[source]?.sections.orEmpty(),
+        defaultBreakMinutes = 10,
+        afternoonBoundaryMinute = 13 * 60,
+        eveningBoundaryMinute = 18 * 60,
+        lastSyncTimeMillis = 0L,
+        demoCoursesCleared = true,
+        syncMonthCount = 5,
+        syncMonthCountCustomized = false,
+        userTitleColors = emptyMap(),
+        autoTitleColors = emptyMap(),
+        activeSchoolSource = source,
+        baseTeachingWeek = baseWeek,
+        baseTeachingWeekAnchoredMondayIso = anchoredMondayIso,
+        semesterFirstWeekDateMillis = epochOf(2026, 9, 7, 0, 0),
+        semesterMaxWeek = 16,
+        schoolTimeConfigs = schoolConfigs
+    )
+
+    @Test
+    fun occurrenceResolver_respectsDiscontinuousWeeksIndependentTimeConfigsAndWeekRollover() {
+        val customSectionsA = listOf(
+            SectionSlot(1, 8 * 60, 8 * 60 + 45),
+            SectionSlot(2, 8 * 60 + 55, 9 * 60 + 40)
+        )
+        val customSectionsB = listOf(
+            SectionSlot(1, 8 * 60 + 30, 9 * 60 + 15),
+            SectionSlot(2, 9 * 60 + 25, 10 * 60 + 10)
+        )
+        val configs = mapOf(
+            ScheduleSchoolSource.CAMPUS_PORTAL to SchoolTimeConfigSnapshot(
+                schoolSource = ScheduleSchoolSource.CAMPUS_PORTAL,
+                sections = customSectionsA,
+                defaultBreakMinutes = 10,
+                afternoonBoundaryMinute = 13 * 60,
+                eveningBoundaryMinute = 18 * 60
+            ),
+            ScheduleSchoolSource.CHAOXING_KB to SchoolTimeConfigSnapshot(
+                schoolSource = ScheduleSchoolSource.CHAOXING_KB,
+                sections = customSectionsB,
+                defaultBreakMinutes = 10,
+                afternoonBoundaryMinute = 13 * 60,
+                eveningBoundaryMinute = 18 * 60
+            )
+        )
+
+        val oddWeeksCourse = CourseItem(
+            id = "c_odd",
+            title = "离散数学",
+            location = "A201",
+            teacher = "李老师",
+            dayOfWeek = 1,
+            startMinute = 8 * 60,
+            endMinute = 9 * 60 + 40,
+            startSection = 1,
+            endSection = 2,
+            usesCustomTime = false,
+            startWeek = 1,
+            endWeek = 6,
+            activeWeeks = listOf(1, 3, 5),
+            source = CourseSource.MANUAL
+        )
+
+        // Source A uses 08:00-09:40; Source B uses 08:30-10:10 independently
+        val snapA = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(ScheduleSchoolSource.CAMPUS_PORTAL, listOf(oddWeeksCourse), configs),
+            nowMillis = epochOf(2026, 9, 7, 7, 0)
+        )
+        val snapB = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(ScheduleSchoolSource.CHAOXING_KB, listOf(oddWeeksCourse), configs),
+            nowMillis = epochOf(2026, 9, 7, 7, 0)
+        )
+
+        val allA = ScheduleOccurrenceResolver.resolveAllSemesterOccurrences(snapA, epochOf(2026, 9, 7, 7, 0), testTz)
+        val allB = ScheduleOccurrenceResolver.resolveAllSemesterOccurrences(snapB, epochOf(2026, 9, 7, 7, 0), testTz)
+
+        // Discontinuous activeWeeks [1, 3, 5] -> strictly 3 occurrences, ZERO non-teaching weeks (2, 4, 6)
+        assertEquals(3, allA.size)
+        assertEquals(listOf(1, 3, 5), allA.map { it.teachingWeek })
+        assertEquals(listOf("2026-09-07", "2026-09-21", "2026-10-05"), allA.map { it.day.isoDate })
+
+        assertEquals("08:00-09:40", allA.first().formattedTimeRange)
+        assertEquals("08:30-10:10", allB.first().formattedTimeRange)
+        assertNotEquals(allA.first().startMillis, allB.first().startMillis)
+
+        // Teaching week automatically advances when moving to Week 2 Monday (2026-09-14)
+        val week2Monday = CalendarDayInfo(2026, 9, 14, dayOfWeek = 1, isToday = false)
+        assertEquals(2, ScheduleOccurrenceResolver.teachingWeekForDay(snapA, week2Monday))
+        assertTrue(
+            "Even week 2 must have zero occurrences for odd-week course",
+            ScheduleOccurrenceResolver.resolveOccurrencesForDay(snapA, week2Monday, timeZone = testTz).isEmpty()
+        )
+    }
+
+    @Test
+    fun reminderPlanner_deduplicatesAndSeparatesSimultaneousConflictingCourses() {
+        val course1 = CourseItem(
+            id = "c_conf_1",
+            title = "软件工程",
+            location = "东301",
+            teacher = "王老师",
+            dayOfWeek = 1,
+            startMinute = 10 * 60 + 10,
+            endMinute = 11 * 60 + 50,
+            startSection = 3,
+            endSection = 4,
+            usesCustomTime = false,
+            startWeek = 1,
+            endWeek = 4,
+            source = CourseSource.MANUAL
+        )
+        val course2 = CourseItem(
+            id = "c_conf_2",
+            title = "创新实验",
+            location = "实验楼B2",
+            teacher = "赵老师",
+            dayOfWeek = 1,
+            startMinute = 10 * 60 + 10,
+            endMinute = 11 * 60 + 50,
+            startSection = 3,
+            endSection = 4,
+            usesCustomTime = false,
+            startWeek = 1,
+            endWeek = 4,
+            source = CourseSource.MANUAL
+        )
+        val now = epochOf(2026, 9, 7, 8, 0)
+        val snap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(course1, course2)),
+            nowMillis = now
+        )
+        val upcoming = ScheduleOccurrenceResolver.resolveUpcomingOccurrences(snap, fromMillis = now, horizonDays = 1, timeZone = testTz)
+        assertEquals(2, upcoming.size)
+
+        val plan = CourseReminderScheduler.planAlarms(
+            occurrences = upcoming,
+            leadMinutes = 15,
+            nowMillis = now,
+            alreadyTriggeredKeys = emptySet()
+        )
+        assertEquals(2, plan.size)
+        // Exact 15-minute lead time before 10:10 -> 09:55
+        assertEquals(epochOf(2026, 9, 7, 9, 55), plan[0].second)
+        assertEquals(epochOf(2026, 9, 7, 9, 55), plan[1].second)
+
+        // Simultaneous courses MUST get distinct request codes and notification IDs
+        val req1 = CourseReminderScheduler.stableRequestCode(plan[0].first.instanceKey)
+        val req2 = CourseReminderScheduler.stableRequestCode(plan[1].first.instanceKey)
+        val nid1 = CourseReminderScheduler.stableNotificationId(plan[0].first.instanceKey)
+        val nid2 = CourseReminderScheduler.stableNotificationId(plan[1].first.instanceKey)
+        assertNotEquals(req1, req2)
+        assertNotEquals(nid1, nid2)
+
+        // Already triggered instance is strictly skipped (zero duplicate firing)
+        val planAfterFirstFired = CourseReminderScheduler.planAlarms(
+            occurrences = upcoming,
+            leadMinutes = 15,
+            nowMillis = now,
+            alreadyTriggeredKeys = setOf(plan[0].first.instanceKey)
+        )
+        assertEquals(1, planAfterFirstFired.size)
+        assertEquals(plan[1].first.instanceKey, planAfterFirstFired[0].first.instanceKey)
+    }
+
+    @Test
+    fun systemCalendarSync_isIdempotentUpdatesInPlaceAndDeletesStrictlyByExactEventId() = runBlocking {
+        val dao = FakeScheduleDao()
+        val gateway = FakeCalendarGateway()
+        val targetCalendar = DeviceCalendarInfo(
+            id = 42L,
+            displayName = "学习日历",
+            accountName = "local",
+            accountType = "LOCAL",
+            colorInt = 0xFF3A82F6.toInt(),
+            isPrimary = true
+        )
+
+        // Pre-existing user personal event with the EXACT SAME title & time as a course — must NEVER be touched!
+        val personalEventId = gateway.seedExternalUserEvent(
+            calendarId = 42L,
+            payload = CalendarEventPayload(
+                title = "编译原理",
+                location = "图书馆",
+                description = "个人自习安排",
+                startMillis = epochOf(2026, 9, 7, 8, 0),
+                endMillis = epochOf(2026, 9, 7, 9, 40),
+                timeZoneId = testTz.id,
+                isAllDay = false
+            )
+        )
+
+        val course = CourseItem(
+            id = "c_comp",
+            title = "编译原理",
+            location = "主楼 401",
+            teacher = "孙教授",
+            dayOfWeek = 1,
+            startMinute = 8 * 60,
+            endMinute = 9 * 60 + 40,
+            startSection = 1,
+            endSection = 2,
+            usesCustomTime = false,
+            startWeek = 1,
+            endWeek = 4,
+            activeWeeks = listOf(1, 3),
+            source = CourseSource.MANUAL
+        )
+        val now = epochOf(2026, 9, 7, 7, 0)
+        val snap1 = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(course)),
+            nowMillis = now
+        )
+
+        // 1. Initial export -> inserts exactly 2 active occurrences (weeks 1 and 3)
+        val res1 = SystemCalendarSyncManager.exportOccurrences(targetCalendar, snap1, dao, gateway, now, testTz)
+        assertEquals(2, res1.totalOccurrences)
+        assertEquals(2, res1.insertedCount)
+        assertEquals(0, res1.updatedCount)
+        assertEquals(0, res1.skippedCount)
+        assertEquals(0, res1.failedCount)
+        assertEquals(2, dao.allCalendarExportEvents().size)
+        assertEquals(3, gateway.events.size) // 1 personal + 2 ZHIXU
+
+        // Verify privacy: description has no school/domain/cookie strings
+        val exportedPayloads = gateway.events.filterKeys { it != personalEventId }.values
+        assertTrue(exportedPayloads.all { it.description.contains("由知序课表写入") })
+        assertTrue(exportedPayloads.none { it.description.contains("chaoxing", ignoreCase = true) })
+
+        // 2. Repeat export with identical schedule -> 0 inserted, 0 updated, 2 skipped (ZERO duplicates!)
+        val res2 = SystemCalendarSyncManager.exportOccurrences(targetCalendar, snap1, dao, gateway, now + 1000, testTz)
+        assertEquals(0, res2.insertedCount)
+        assertEquals(0, res2.updatedCount)
+        assertEquals(2, res2.skippedCount)
+        assertEquals(3, gateway.events.size)
+
+        // 3. Edit course location -> updates BOTH existing events in-place preserving exact Event IDs
+        val originalIds = dao.allCalendarExportEvents().map { it.calendarEventId }.toSet()
+        val updatedCourse = course.copy(location = "新教 502")
+        val snap2 = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(updatedCourse)),
+            nowMillis = now
+        )
+        val res3 = SystemCalendarSyncManager.exportOccurrences(targetCalendar, snap2, dao, gateway, now + 2000, testTz)
+        assertEquals(0, res3.insertedCount)
+        assertEquals(2, res3.updatedCount)
+        assertEquals(0, res3.skippedCount)
+        assertEquals(originalIds, dao.allCalendarExportEvents().map { it.calendarEventId }.toSet())
+        assertTrue(originalIds.all { gateway.events[it]?.location == "新教 502" })
+
+        // 4. Simulate user manually deleting one ZHIXU event in system calendar + failing deletion on the other once
+        val records = dao.allCalendarExportEvents()
+        gateway.events.remove(records[0].calendarEventId)
+        gateway.failDeleteForId = records[1].calendarEventId
+
+        val delPartial = SystemCalendarSyncManager.deleteRecordedEvents(dao, gateway)
+        assertEquals(0, delPartial.deletedCount)
+        assertEquals(1, delPartial.alreadyGoneCount)
+        assertEquals(1, delPartial.failedCount)
+        // Failed row MUST remain in Room for safe retry; already-gone row MUST be cleaned up
+        assertEquals(1, dao.allCalendarExportEvents().size)
+        assertEquals(records[1].calendarEventId, dao.allCalendarExportEvents().first().calendarEventId)
+
+        // 5. Retry delete after clearing fault -> deletes remaining ZHIXU event, leaves personal event 100% untouched!
+        gateway.failDeleteForId = null
+        val delFinal = SystemCalendarSyncManager.deleteRecordedEvents(dao, gateway)
+        assertEquals(1, delFinal.deletedCount)
+        assertEquals(0, delFinal.alreadyGoneCount)
+        assertEquals(0, delFinal.failedCount)
+        assertEquals(0, dao.allCalendarExportEvents().size)
+        assertTrue("Personal user calendar event MUST remain untouched", gateway.eventExists(personalEventId))
+        assertEquals(1, gateway.events.size)
+    }
+
+    @Test
+    fun widgetCourseStatusClassifier_distinguishesEndedOngoingNextAndLaterAcrossWeeks() {
+        val c1 = CourseItem("w1", "早八课程", "A101", "", 1, 8 * 60, 9 * 60 + 40, 1, 2, false, 1, 16, source = CourseSource.MANUAL)
+        val c2 = CourseItem("w2", "进行中课程", "B202", "", 1, 10 * 60 + 10, 11 * 60 + 50, 3, 4, false, 1, 16, source = CourseSource.MANUAL)
+        val c3 = CourseItem("w3", "即将开始课程", "C303", "", 1, 14 * 60, 15 * 60 + 40, 5, 6, false, 1, 16, source = CourseSource.MANUAL)
+        val c4 = CourseItem("w4", "晚间课程", "D404", "", 1, 19 * 60, 20 * 60 + 40, 9, 10, false, 1, 16, source = CourseSource.MANUAL)
+
+        val nowAt1030 = epochOf(2026, 9, 7, 10, 30)
+        val snap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(c1, c2, c3, c4)),
+            nowMillis = nowAt1030
+        )
+        val today = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
+        val occs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, today, teachingWeek = 1, timeZone = testTz)
+        assertEquals(4, occs.size)
+
+        val statuses = ScheduleWidgetProvider.classifyCourseStatuses(occs, nowAt1030)
+        assertEquals(WidgetCourseVisualStatus.ENDED, statuses[occs[0].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.ONGOING, statuses[occs[1].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_NEXT, statuses[occs[2].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, statuses[occs[3].instanceKey])
+
+        // Verify next week (weekOffset = 1) date calculation advances exactly +7 days cleanly
+        val curWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowAt1030, weekOffset = 0)
+        val nextWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowAt1030, weekOffset = 1)
+        assertEquals("2026-09-07", curWeek.first().isoDate)
+        assertEquals("2026-09-14", nextWeek.first().isoDate)
+        assertEquals("2026-09-20", nextWeek.last().isoDate)
+    }
+
+    private class FakeCalendarGateway : SystemCalendarGateway {
+        private var nextId = 100L
+        val events = LinkedHashMap<Long, CalendarEventPayload>()
+        var failDeleteForId: Long? = null
+
+        fun seedExternalUserEvent(calendarId: Long, payload: CalendarEventPayload): Long {
+            val id = nextId++
+            events[id] = payload
+            return id
+        }
+
+        override fun eventExists(eventId: Long): Boolean = eventId in events
+
+        override fun insertEvent(calendarId: Long, payload: CalendarEventPayload): Long {
+            val id = nextId++
+            events[id] = payload
+            return id
+        }
+
+        override fun updateEvent(eventId: Long, payload: CalendarEventPayload): Boolean {
+            if (eventId !in events) return false
+            events[eventId] = payload
+            return true
+        }
+
+        override fun deleteEventById(eventId: Long): Boolean {
+            if (failDeleteForId == eventId) return false
+            return events.remove(eventId) != null
+        }
+    }
+
+    private class FakeScheduleDao : HomeworkDao {
+        private var reminderConfig: CourseReminderConfigEntity? = null
+        private val triggered = LinkedHashMap<String, TriggeredCourseReminderEntity>()
+        private val alarms = LinkedHashMap<String, ScheduledCourseAlarmEntity>()
+        private val widgets = LinkedHashMap<Int, ScheduleWidgetStateEntity>()
+        private val exports = LinkedHashMap<String, CalendarExportEventEntity>()
+
+        override fun observeCourses(): Flow<List<ChaoxingCourseEntity>> = MutableStateFlow(emptyList())
+        override suspend fun allCourses(): List<ChaoxingCourseEntity> = emptyList()
+        override suspend fun upsertCourses(list: List<ChaoxingCourseEntity>) = Unit
+        override fun observeTasks(): Flow<List<HomeworkTaskEntity>> = MutableStateFlow(emptyList())
+        override suspend fun allTasks(): List<HomeworkTaskEntity> = emptyList()
+        override suspend fun getTask(key: String): HomeworkTaskEntity? = null
+        override suspend fun upsertTasks(list: List<HomeworkTaskEntity>) = Unit
+        override suspend fun deletePreviewDemoTasks() = Unit
+        override suspend fun pruneOrphanQuestions() = Unit
+        override suspend fun pruneOrphanAttachments() = Unit
+        override suspend fun deleteStaleTasksInCourse(courseId: String, keepKeys: List<String>) = Unit
+        override suspend fun deleteAllTasksInCourse(courseId: String) = Unit
+        override suspend fun addHistory(entry: StatusHistoryEntity) = Unit
+        override suspend fun historyForTask(taskKey: String): List<StatusHistoryEntity> = emptyList()
+        override fun observeAllQuestions(): Flow<List<HomeworkQuestionEntity>> = MutableStateFlow(emptyList())
+        override suspend fun getQuestionsForTask(taskKey: String): List<HomeworkQuestionEntity> = emptyList()
+        override suspend fun deleteQuestionsForTask(taskKey: String) = Unit
+        override suspend fun upsertQuestions(list: List<HomeworkQuestionEntity>) = Unit
+        override fun observeAllAttachments(): Flow<List<HomeworkAttachmentEntity>> = MutableStateFlow(emptyList())
+        override suspend fun getAttachmentsForTask(taskKey: String): List<HomeworkAttachmentEntity> = emptyList()
+        override suspend fun upsertAttachments(list: List<HomeworkAttachmentEntity>) = Unit
+        override fun observeLocalFiles(): Flow<List<LocalFileEntity>> = MutableStateFlow(emptyList())
+        override suspend fun allLocalFiles(): List<LocalFileEntity> = emptyList()
+        override suspend fun getLocalFile(localFileId: String): LocalFileEntity? = null
+        override suspend fun findLocalFileByObjectId(objectId: String): LocalFileEntity? = null
+        override suspend fun findLocalFilesByObjectId(objectId: String): List<LocalFileEntity> = emptyList()
+        override suspend fun findLocalFileByAttachmentId(attachmentId: String): LocalFileEntity? = null
+        override suspend fun findLocalFilesByAttachmentId(attachmentId: String): List<LocalFileEntity> = emptyList()
+        override suspend fun findLocalFileByContentUri(contentUri: String): LocalFileEntity? = null
+        override suspend fun findLocalFileBySha256(sha256: String): LocalFileEntity? = null
+        override suspend fun upsertLocalFile(entity: LocalFileEntity) = Unit
+        override suspend fun upsertLocalFiles(entities: List<LocalFileEntity>) = Unit
+        override suspend fun updateLocalFileAssociations(localFileId: String, courseId: String, courseName: String, linkedCourseKey: String, subjectCode: String, taskKey: String, taskTitle: String) = Unit
+        override suspend fun updateLocalFileCourseAssociation(localFileId: String, courseId: String, courseName: String, linkedCourseKey: String) = Unit
+        override suspend fun updateTaskWorkParams(key: String, cpi: String, workId: String, workAnswerId: String, oldWorkId: String, workEnc: String, answerUrl: String, updatedAt: Long) = Unit
+        override suspend fun deleteLocalFileById(localFileId: String) = Unit
+        override suspend fun deleteLocalFilesByIds(localFileIds: List<String>) = Unit
+        override fun observeHomeworkCollections(): Flow<List<HomeworkCollectionEntity>> = MutableStateFlow(emptyList())
+        override suspend fun allHomeworkCollections(): List<HomeworkCollectionEntity> = emptyList()
+        override suspend fun getHomeworkCollectionByTaskKey(taskKey: String): HomeworkCollectionEntity? = null
+        override suspend fun getHomeworkCollectionById(collectionId: String): HomeworkCollectionEntity? = null
+        override suspend fun upsertHomeworkCollection(collection: HomeworkCollectionEntity) = Unit
+        override suspend fun deleteHomeworkCollectionById(collectionId: String) = Unit
+        override fun observeAllCollectionAttachments(): Flow<List<CollectionAttachmentEntity>> = MutableStateFlow(emptyList())
+        override suspend fun getCollectionAttachments(collectionId: String): List<CollectionAttachmentEntity> = emptyList()
+        override suspend fun getCollectionAttachmentById(collectionAttachmentId: String): CollectionAttachmentEntity? = null
+        override suspend fun findCollectionAttachmentByObjectId(collectionId: String, objectId: String): CollectionAttachmentEntity? = null
+        override suspend fun findCollectionAttachmentByAttachmentId(collectionId: String, attachmentId: String): CollectionAttachmentEntity? = null
+        override suspend fun upsertCollectionAttachment(attachment: CollectionAttachmentEntity) = Unit
+        override suspend fun deleteCollectionAttachmentById(collectionAttachmentId: String) = Unit
+        override suspend fun deleteCollectionAttachmentsForCollection(collectionId: String) = Unit
+        override fun observeAllCollectionPreviewPages(): Flow<List<CollectionPreviewPageEntity>> = MutableStateFlow(emptyList())
+        override suspend fun getPagesForCollectionAttachment(collectionAttachmentId: String): List<CollectionPreviewPageEntity> = emptyList()
+        override suspend fun getPagesForCollection(collectionId: String): List<CollectionPreviewPageEntity> = emptyList()
+        override suspend fun upsertCollectionPreviewPages(pages: List<CollectionPreviewPageEntity>) = Unit
+        override suspend fun deleteCollectionPreviewPageById(pageId: String) = Unit
+        override suspend fun deleteCollectionPreviewPagesForAttachment(collectionAttachmentId: String) = Unit
+        override suspend fun deleteCollectionPreviewPagesForCollection(collectionId: String) = Unit
+        override fun observeReminderConfig(): Flow<CourseReminderConfigEntity?> = MutableStateFlow(reminderConfig)
+        override suspend fun getReminderConfig(): CourseReminderConfigEntity? = reminderConfig
+        override suspend fun upsertReminderConfig(config: CourseReminderConfigEntity) { reminderConfig = config }
+        override suspend fun hasTriggeredReminder(instanceKey: String): Boolean = instanceKey in triggered
+        override suspend fun markReminderTriggered(entry: TriggeredCourseReminderEntity) { triggered[entry.instanceKey] = entry }
+        override suspend fun pruneOldTriggeredReminders(olderThanMillis: Long) { triggered.entries.removeIf { it.value.startTimeMillis < olderThanMillis } }
+        override suspend fun allScheduledAlarms(): List<ScheduledCourseAlarmEntity> = alarms.values.toList()
+        override suspend fun upsertScheduledAlarms(alarms: List<ScheduledCourseAlarmEntity>) { alarms.forEach { this.alarms[it.instanceKey] = it } }
+        override suspend fun clearAllScheduledAlarms() { alarms.clear() }
+        override suspend fun getWidgetState(appWidgetId: Int): ScheduleWidgetStateEntity? = widgets[appWidgetId]
+        override suspend fun upsertWidgetState(state: ScheduleWidgetStateEntity) { widgets[state.appWidgetId] = state }
+        override suspend fun deleteWidgetState(appWidgetId: Int) { widgets.remove(appWidgetId) }
+        override fun observeCalendarExportEvents(): Flow<List<CalendarExportEventEntity>> = MutableStateFlow(exports.values.sortedBy { it.startTimeMillis })
+        override suspend fun allCalendarExportEvents(): List<CalendarExportEventEntity> = exports.values.sortedBy { it.startTimeMillis }
+        override suspend fun getCalendarExportEvent(instanceKey: String): CalendarExportEventEntity? = exports[instanceKey]
+        override suspend fun upsertCalendarExportEvent(event: CalendarExportEventEntity) { exports[event.instanceKey] = event }
+        override suspend fun upsertCalendarExportEvents(events: List<CalendarExportEventEntity>) { events.forEach { exports[it.instanceKey] = it } }
+        override suspend fun deleteCalendarExportEvent(instanceKey: String) { exports.remove(instanceKey) }
+        override suspend fun clearAllCalendarExportEvents() { exports.clear() }
+        override suspend fun clearAllTasks() = Unit
+        override suspend fun clearAllCourses() = Unit
+        override suspend fun clearAllQuestions() = Unit
+        override suspend fun clearAllAttachments() = Unit
+    }
+}

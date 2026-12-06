@@ -5,25 +5,57 @@ import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 
 /**
+ * Result of inspecting a plaintext HTTP request header block.
+ */
+data class HttpRequestInspection(
+    val hostMatched: Boolean,
+    val observedHost: String,
+    val credentials: PortalCredentials?
+)
+
+/**
  * Strict target traffic filter for [PortalCaptureVpnService].
  *
  * Security & privacy rules:
- * - ONLY inspects plaintext HTTP (port 80) destined for `portal.example.edu.cn` (matched by dynamically
- *   resolved host IPs AND/OR HTTP `Host: portal.example.edu.cn` request header).
- * - NEVER inspects HTTPS/TLS (port 443), UDP, DNS, or any unrelated third-party traffic; all
- *   non-target traffic bypasses this filter completely and is forwarded transparently.
- * - Extracts ONLY the minimal `Authorization: Bearer ...` and `Set-Cookie:` headers needed by
- *   `PacketCaptureManager`, discarding request/response bodies and never logging raw values.
+ * - NEVER inspects HTTPS/TLS (port 443), UDP, DNS, or any non-HTTP traffic; all encrypted and
+ *   unrelated traffic bypasses this filter completely and is forwarded transparently.
+ * - Supports TWO safe matching modes:
+ *   1. **Explicit host mode** (when a target host is provided): only inspects plaintext HTTP
+ *      matching that host (and resolved target IPs when known).
+ *   2. **Dynamic auto-discovery mode** (when no host is configured in open-source builds):
+ *      only locks onto a plaintext HTTP host exhibiting the campus portal protocol signature
+ *      (`.ASPXAUTH` / `ASP.NET_SessionId` or `/api/Sch/` & `/Schedule/Schedule/` + `Bearer`),
+ *      then captures ONLY that discovered host's minimal credentials for the rest of the session.
+ * - Extracts ONLY minimal `Authorization: Bearer ...`, `Cookie:` (portal session cookies), and
+ *   `Set-Cookie:` headers, discarding bodies and never logging raw secret values.
  */
 class TargetTrafficFilter(
-    private val targetHost: String = PortalCredentials.DEFAULT_HOST,
+    targetHost: String = PortalCredentials.DEFAULT_HOST,
     private val targetPort: Int = 80
 ) {
+    private val configuredHost: String = PortalCredentials.normalizeHost(targetHost)
+    private val configuredBareHost: String = configuredHost.substringBefore(":")
+    private val configuredPort: Int = configuredHost.substringAfter(":", "").toIntOrNull() ?: targetPort
+    private val isExplicitMode: Boolean = configuredHost.isNotEmpty()
+
+    @Volatile
+    private var discoveredHost: String = ""
+
     private val targetIps = ConcurrentHashMap.newKeySet<String>()
 
+    fun currentMatchedHost(): String = configuredHost.ifEmpty { discoveredHost }
+
+    fun reset() {
+        discoveredHost = ""
+        if (!isExplicitMode) {
+            targetIps.clear()
+        }
+    }
+
     fun refreshTargetIps() {
+        if (configuredBareHost.isEmpty()) return
         runCatching {
-            val resolved = InetAddress.getAllByName(targetHost)
+            val resolved = InetAddress.getAllByName(configuredBareHost)
             resolved.forEach { addr ->
                 addr.hostAddress?.let { targetIps.add(it) }
             }
@@ -39,24 +71,39 @@ class TargetTrafficFilter(
      * unrelated/encrypted traffic never enters HTTP header inspection.
      */
     fun isCandidatePlaintextHttp(dstIp: String, dstPort: Int): Boolean {
-        if (dstPort != targetPort) return false
-        return targetIps.isEmpty() || dstIp in targetIps
+        if (dstPort == 443) return false
+        return if (isExplicitMode) {
+            dstPort == configuredPort && (targetIps.isEmpty() || dstIp in targetIps)
+        } else {
+            dstPort == 80 || dstPort == 8080
+        }
+    }
+
+    /**
+     * Backward-compatible wrapper returning `(hostMatched, extractedCredentials)`.
+     */
+    fun inspectHttpRequest(payload: ByteArray, length: Int = payload.size): Pair<Boolean, PortalCredentials?> {
+        val result = inspectHttpRequestDetailed(payload, length)
+        return result.hostMatched to result.credentials
     }
 
     /**
      * Inspects an outbound plaintext HTTP request header block.
-     * Returns a minimal [PortalCredentials] if this request targets [targetHost] and carries an
-     * `Authorization` header (or `Cookie` header); returns null for any non-target host.
+     * Returns [HttpRequestInspection] with the observed host (if any), whether it matched the
+     * target campus portal, and any extracted minimal [PortalCredentials].
      */
-    fun inspectHttpRequest(payload: ByteArray, length: Int = payload.size): Pair<Boolean, PortalCredentials?> {
-        val headerText = extractHttpHeaderBlock(payload, length) ?: return false to null
+    fun inspectHttpRequestDetailed(payload: ByteArray, length: Int = payload.size): HttpRequestInspection {
+        val headerText = extractHttpHeaderBlock(payload, length)
+            ?: return HttpRequestInspection(false, "", null)
         val lines = headerText.split("\r\n")
-        if (lines.isEmpty()) return false to null
+        if (lines.isEmpty()) return HttpRequestInspection(false, "", null)
 
         val firstLine = lines[0]
-        if (!HTTP_METHODS.any { firstLine.startsWith(it) }) return false to null
+        if (!HTTP_METHODS.any { firstLine.startsWith(it) }) {
+            return HttpRequestInspection(false, "", null)
+        }
 
-        var hostMatched = false
+        var observedHost = ""
         var authScheme = "Bearer"
         var bearerToken = ""
         var requestCookies = ""
@@ -71,10 +118,7 @@ class TargetTrafficFilter(
 
             when {
                 name.equals("Host", ignoreCase = true) -> {
-                    val bareHost = value.substringBefore(":").trim()
-                    if (bareHost.equals(targetHost, ignoreCase = true)) {
-                        hostMatched = true
-                    }
+                    observedHost = PortalCredentials.normalizeHost(value)
                 }
 
                 name.equals("Authorization", ignoreCase = true) -> {
@@ -93,28 +137,64 @@ class TargetTrafficFilter(
             }
         }
 
-        if (!hostMatched) return false to null
-        if (bearerToken.isEmpty() && requestCookies.isEmpty()) return true to null
+        if (observedHost.isEmpty()) {
+            return HttpRequestInspection(false, "", null)
+        }
 
-        return true to PortalCredentials(
-            cookieHeader = requestCookies,
-            bearerToken = bearerToken,
-            host = targetHost,
-            authScheme = authScheme,
-            authSeenOn = requestPath
+        val observedBare = observedHost.substringBefore(":")
+        val hostMatched = if (isExplicitMode) {
+            observedHost.equals(configuredHost, ignoreCase = true) ||
+                observedBare.equals(configuredBareHost, ignoreCase = true)
+        } else {
+            val locked = discoveredHost
+            when {
+                locked.isNotEmpty() && observedHost.equals(locked, ignoreCase = true) -> true
+                matchesPortalRequestSignature(requestPath, requestCookies, bearerToken) -> {
+                    discoveredHost = observedHost
+                    true
+                }
+                else -> false
+            }
+        }
+
+        if (!hostMatched) {
+            return HttpRequestInspection(false, observedHost, null)
+        }
+        if (bearerToken.isEmpty() && requestCookies.isEmpty()) {
+            return HttpRequestInspection(true, observedHost, null)
+        }
+
+        val resolvedHost = if (isExplicitMode) configuredHost else observedHost
+        return HttpRequestInspection(
+            hostMatched = true,
+            observedHost = resolvedHost,
+            credentials = PortalCredentials(
+                cookieHeader = requestCookies,
+                bearerToken = bearerToken,
+                host = resolvedHost,
+                authScheme = authScheme,
+                authSeenOn = requestPath
+            )
         )
     }
 
     /**
-     * Inspects an inbound plaintext HTTP response header block belonging to a confirmed
-     * [targetHost] TCP session and extracts `Set-Cookie` pairs only.
+     * Inspects an inbound plaintext HTTP response header block and extracts `Set-Cookie` pairs.
+     * In explicit mode, only call for confirmed target sessions. In auto-discovery mode, if
+     * `Set-Cookie` carries `.ASPXAUTH=`, dynamically locks onto [sessionHost].
      */
-    fun inspectHttpResponse(payload: ByteArray, length: Int = payload.size): PortalCredentials? {
+    fun inspectHttpResponse(
+        payload: ByteArray,
+        length: Int = payload.size,
+        sessionHost: String = "",
+        alreadyConfirmedTarget: Boolean = true
+    ): PortalCredentials? {
         val headerText = extractHttpHeaderBlock(payload, length) ?: return null
         val lines = headerText.split("\r\n")
         if (lines.isEmpty() || !lines[0].startsWith("HTTP/")) return null
 
         val cookiePairs = mutableListOf<String>()
+        var hasAspxAuth = false
         for (i in 1 until lines.size) {
             val line = lines[i]
             val sep = line.indexOf(':')
@@ -124,14 +204,36 @@ class TargetTrafficFilter(
             val pair = line.substring(sep + 1).substringBefore(";").trim()
             if (pair.contains("=")) {
                 cookiePairs.add(pair)
+                val cookieName = pair.substringBefore("=").trim()
+                if (cookieName.equals(".ASPXAUTH", ignoreCase = true)) {
+                    hasAspxAuth = true
+                }
             }
         }
 
         if (cookiePairs.isEmpty()) return null
+
+        val normalizedSessionHost = PortalCredentials.normalizeHost(sessionHost)
+        val matched = when {
+            alreadyConfirmedTarget -> true
+            !isExplicitMode && hasAspxAuth && normalizedSessionHost.isNotEmpty() -> {
+                discoveredHost = normalizedSessionHost
+                true
+            }
+            else -> false
+        }
+        if (!matched) return null
+
+        val resolvedHost = when {
+            isExplicitMode -> configuredHost
+            normalizedSessionHost.isNotEmpty() -> normalizedSessionHost
+            else -> discoveredHost
+        }
+
         return PortalCredentials(
             cookieHeader = cookiePairs.joinToString("; "),
             bearerToken = "",
-            host = targetHost
+            host = resolvedHost
         )
     }
 
@@ -153,5 +255,32 @@ class TargetTrafficFilter(
     companion object {
         private const val MAX_HEADER_SCAN_BYTES = 8192
         private val HTTP_METHODS = listOf("GET ", "POST ", "PUT ", "HEAD ", "OPTIONS ", "DELETE ", "PATCH ")
+
+        fun hasPortalPathSignature(path: String): Boolean {
+            if (path.isBlank()) return false
+            return path.contains("/api/Sch/", ignoreCase = true) ||
+                path.contains("GetMyEvents", ignoreCase = true) ||
+                path.contains("/Schedule/Schedule/", ignoreCase = true) ||
+                path.contains("MyCalendar", ignoreCase = true)
+        }
+
+        fun hasAspxAuthCookie(cookieHeader: String): Boolean {
+            if (cookieHeader.isBlank()) return false
+            return cookieHeader.split(";").any { part ->
+                part.substringBefore("=", "").trim().equals(".ASPXAUTH", ignoreCase = true)
+            }
+        }
+
+        fun matchesPortalRequestSignature(
+            path: String,
+            cookieHeader: String,
+            bearerToken: String
+        ): Boolean {
+            if (hasAspxAuthCookie(cookieHeader)) return true
+            if (hasPortalPathSignature(path) && (bearerToken.isNotBlank() || cookieHeader.isNotBlank())) {
+                return true
+            }
+            return false
+        }
     }
 }

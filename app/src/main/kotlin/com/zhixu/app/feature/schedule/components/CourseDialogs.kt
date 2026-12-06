@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MeetingRoom
@@ -54,8 +55,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.homework.AttachmentFileType
+import com.zhixu.app.data.homework.LocalSavedFile
+import com.zhixu.app.feature.homework.ChaoxingImageLoader
+import com.zhixu.app.feature.homework.LocalFileImageThumbnail
+import com.zhixu.app.feature.homework.attachmentIconFor
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CoursePalette
 import com.zhixu.app.feature.schedule.model.CourseSource
@@ -91,6 +98,11 @@ fun CourseDetailSheet(
     timeConfig: ScheduleTimeConfigState,
     resolvedColorHex: String? = null,
     isCustomColor: Boolean = false,
+    linkedFiles: List<LocalSavedFile> = emptyList(),
+    imageLoader: ChaoxingImageLoader? = null,
+    onOpenLinkedFile: ((LocalSavedFile) -> Unit)? = null,
+    onViewAllLinkedFiles: ((CourseItem) -> Unit)? = null,
+    onAddLocalFileForCourse: ((CourseItem) -> Unit)? = null,
     onSelectColorForTitle: ((title: String, hex: String) -> Unit)? = null,
     onResetColorForTitle: ((title: String) -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -292,6 +304,156 @@ fun CourseDetailSheet(
                                 label = "详细备注",
                                 value = displayCourse.notes.ifBlank { "无备注信息" }
                             )
+                        }
+                    }
+                }
+
+                if (onViewAllLinkedFiles != null || onAddLocalFileForCourse != null) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.defaultColors(
+                            color = MiuixTheme.colorScheme.secondaryContainer
+                        ),
+                        insideMargin = PaddingValues(14.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.primary,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Text(
+                                        text = "关联文件（${linkedFiles.size}）",
+                                        style = MiuixTheme.textStyles.body1,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MiuixTheme.colorScheme.onSurface
+                                    )
+                                }
+                                if (onViewAllLinkedFiles != null && linkedFiles.isNotEmpty()) {
+                                    SmallStepPill("在文件页查看") {
+                                        onViewAllLinkedFiles(displayCourse)
+                                    }
+                                }
+                            }
+
+                            if (linkedFiles.isEmpty()) {
+                                Text(
+                                    text = "暂无关联的本地文件或作业预览图，可点击下方按钮添加或前往「文件」页关联。",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    linkedFiles.take(4).forEach { file ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MiuixTheme.colorScheme.surface)
+                                                .clickable { onOpenLinkedFile?.invoke(file) }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (file.fileType == AttachmentFileType.IMAGE && imageLoader != null) {
+                                                    LocalFileImageThumbnail(
+                                                        localPath = file.localPath,
+                                                        contentUri = file.contentUri,
+                                                        loader = imageLoader,
+                                                        size = 34.dp
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = attachmentIconFor(file.fileType),
+                                                        contentDescription = file.fileName,
+                                                        tint = MiuixTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = file.fileName,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MiuixTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val sub = buildString {
+                                                    append(file.fileOrigin.label)
+                                                    if (file.isPreviewImage && file.previewPageCount > 1) {
+                                                        append(" · 第 ${file.previewPageIndex}/${file.previewPageCount} 页")
+                                                    } else if (file.taskTitle.isNotBlank()) {
+                                                        append(" · ${file.taskTitle}")
+                                                    }
+                                                }
+                                                Text(
+                                                    text = sub,
+                                                    fontSize = 11.sp,
+                                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            MiuixTagBadge(
+                                                text = if (file.isPreviewImage) "预览图" else file.fileType.badge,
+                                                accent = MiuixTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                    if (linkedFiles.size > 4 && onViewAllLinkedFiles != null) {
+                                        Text(
+                                            text = "还有 ${linkedFiles.size - 4} 份文件，点击「在文件页查看」浏览全部",
+                                            style = MiuixTheme.textStyles.footnote1,
+                                            color = MiuixTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .clickable { onViewAllLinkedFiles(displayCourse) }
+                                                .padding(top = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (onAddLocalFileForCourse != null) {
+                                    TextButton(
+                                        text = "添加本地文件",
+                                        onClick = { onAddLocalFileForCourse(displayCourse) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (onViewAllLinkedFiles != null) {
+                                    TextButton(
+                                        text = "管理关联文件",
+                                        onClick = { onViewAllLinkedFiles(displayCourse) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

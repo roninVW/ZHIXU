@@ -74,6 +74,13 @@ class PzhZhixingScheduleProvider(
         credentials: PortalCredentials,
         nowMillis: Long
     ): CredentialValidationIssue? {
+        if (!credentials.hasValidHost) {
+            return CredentialValidationIssue(
+                statusMessage = "未配置有效的校园门户域名",
+                errorCategory = AuthErrorCategory.MissingCredentials,
+                errorDetail = "请开启临时 VPN 自动识别校园门户域名，或在「更多设置 / 手动导入」中填写正确的校园门户域名。"
+            )
+        }
         if (!credentials.hasBearer) {
             return CredentialValidationIssue(
                 statusMessage = "缺少 Bearer Token，请重新捕获完整凭据",

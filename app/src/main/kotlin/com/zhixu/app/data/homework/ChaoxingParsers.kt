@@ -6,6 +6,9 @@ package com.zhixu.app.data.homework
 
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.Calendar
 import java.util.GregorianCalendar
 
@@ -37,6 +40,19 @@ object ChaoxingParsers {
             val status = statusOf(el.attr("status").toIntOrNull(), action)
             val publishAt = parseTime(el.selectFirst("p")?.text(), nowMillis) ?: parseTime(itemText, nowMillis)
             val dueAt = grabTime(itemText, DUE_KEYS, nowMillis)
+            val normalizedUrl = normalizeUrl(rawUrl, baseHost)
+            val urlParams = extractWorkParamsFromUrl(normalizedUrl)
+            val attrParams = ChaoxingWorkUrlParams(
+                courseId = el.attr("courseid").ifBlank { el.attr("data-courseid") }.ifBlank { course.id },
+                workId = el.attr("workid").ifBlank { el.attr("data-workid") },
+                cpi = el.attr("cpi").ifBlank { el.attr("data-cpi") }.ifBlank { course.cpi },
+                workAnswerId = el.attr("workanswerid").ifBlank { el.attr("data-workanswerid") },
+                classId = el.attr("classid").ifBlank { el.attr("clazzid") }.ifBlank { course.clazzId },
+                oldWorkId = el.attr("oldworkid").ifBlank { el.attr("data-oldworkid") },
+                enc = el.attr("enc").ifBlank { el.attr("data-enc") }
+            )
+            val mergedParams = urlParams.mergeWith(attrParams)
+            val builtAnswerUrl = buildDoHomeWorkUrl(mergedParams).orEmpty()
             HomeworkTask(
                 key = keyOf(TaskType.WORK, course.id, title, rawUrl, publishAt, dueAt),
                 courseId = course.id,
@@ -51,7 +67,13 @@ object ChaoxingParsers {
                 startAt = publishAt,
                 submittedAt = null,
                 score = scoreFromElement(el, itemText),
-                url = normalizeUrl(rawUrl, baseHost)
+                url = normalizedUrl,
+                answerUrl = builtAnswerUrl,
+                cpi = mergedParams.cpi,
+                workId = mergedParams.workId,
+                workAnswerId = mergedParams.workAnswerId,
+                oldWorkId = mergedParams.oldWorkId,
+                workEnc = mergedParams.enc
             )
         }.distinctBy { it.key }
 
@@ -317,20 +339,26 @@ object ChaoxingParsers {
 
     // ---------------------------------------------------------------- Answer Page Resolution
 
-    private const val ANSWER_PATH = "doHomeWorkNew|selectWorkQuestion|reVersionTestStartNew|work/dowork|exam/test"
+    private const val ANSWER_PATH =
+        "work/phone/doHomeWork|doHomeWorkNew|selectWorkQuestion|selectWorkQuestionYiPiYue|mooc2/work/view|reVersionTestStartNew|work/dowork|exam/test"
+    const val DO_HOMEWORK_PATH = "/mooc-ans/work/phone/doHomeWork"
 
     private val CP_URL = Regex(
         """(?:var|let|const)?\s*url\s*=\s*location\.origin\s*\+\s*_CP_\s*\+\s*['"]([^'"]+)['"]""",
         RegexOption.IGNORE_CASE
     )
     private val CP_ONLY = Regex("""_CP_\s*\+\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
+    private val LOCATION_REDIRECT = Regex(
+        """(?:window\.)?location(?:\.href\s*=|\.replace\s*\()\s*['"]([^'"]*(?:$ANSWER_PATH|mooc-ans/(?:work|mooc2/work|exam))[^'"]*)['"]""",
+        RegexOption.IGNORE_CASE
+    )
     private val HREF_ANSWER = Regex(
         """href\s*=\s*["']([^"']*(?:$ANSWER_PATH)[^"']*)["']""",
         RegexOption.IGNORE_CASE
     )
-    private val MOOC_ANS_HREF = Regex("""href\s*=\s*["']([^"']*mooc-ans[^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val MOOC_ANS_HREF = Regex("""href\s*=\s*["']([^"']*mooc-ans/(?:work|mooc2/work|exam)[^"']*)["']""", RegexOption.IGNORE_CASE)
     private val GENERIC_ANSWER = Regex(
-        """(?:url|href|src)\s*[=:]\s*['"]([^'"]*(?:$ANSWER_PATH)[^'"]*)['"]""",
+        """(?:url|href|src|action)\s*[=:]\s*['"]([^'"]*(?:$ANSWER_PATH)[^'"]*)['"]""",
         RegexOption.IGNORE_CASE
     )
 
@@ -343,6 +371,9 @@ object ChaoxingParsers {
         CP_ONLY.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
             return absoluteAnswer(it, baseHost)
         }
+        LOCATION_REDIRECT.find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            return absoluteAnswer(it, baseHost)
+        }
         for (regex in listOf(HREF_ANSWER, MOOC_ANS_HREF, GENERIC_ANSWER)) {
             val raw = regex.find(text)?.groupValues?.get(1)?.trim().orEmpty()
             if (raw.isNotEmpty() && !raw.startsWith("javascript:", ignoreCase = true)) {
@@ -352,8 +383,168 @@ object ChaoxingParsers {
         return null
     }
 
+    /**
+     * Strictly validates that a resolved Chaoxing task URL has:
+     * 1. Valid Chaoxing host (or local loopback during JVM tests)
+     * 2. Valid homework/exam path (never login, blank, or generic homepage)
+     * 3. Non-conflicting `courseId` / `workId` when present, preventing cross-task URL leakage.
+     */
+    fun isValidChaoxingTaskUrl(
+        rawUrl: String?,
+        taskType: TaskType = TaskType.WORK,
+        expectedCourseId: String = "",
+        expectedWorkId: String = ""
+    ): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase().orEmpty()
+        val hostOk = host == "chaoxing.com" || host.endsWith(".chaoxing.com") ||
+            host == "127.0.0.1" || host == "localhost"
+        if (!hostOk) return false
+
+        val path = uri.path.orEmpty().lowercase()
+        if (path.isBlank() || path == "/" || path.contains("/login") || path.contains("/error")) {
+            return false
+        }
+        val pathValid = when (taskType) {
+            TaskType.WORK -> isAnswerUrl(rawUrl) || path.contains("/work/")
+            TaskType.EXAM -> isAnswerUrl(rawUrl) || path.contains("/exam/")
+        }
+        if (!pathValid) return false
+
+        val params = extractWorkParamsFromUrl(rawUrl)
+        if (expectedCourseId.isNotBlank() && params.courseId.isNotBlank() && params.courseId != expectedCourseId) {
+            return false
+        }
+        if (expectedWorkId.isNotBlank() && params.workId.isNotBlank() && params.workId != expectedWorkId) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Parses query parameters from a Chaoxing homework URL without conflating distinct ID meanings
+     * (`courseId` vs `workId` vs `oldWorkId` vs `workAnswerId` vs `classId` vs `cpi` vs `enc`).
+     */
+    fun extractWorkParamsFromUrl(rawUrl: String?): ChaoxingWorkUrlParams {
+        if (rawUrl.isNullOrBlank()) return ChaoxingWorkUrlParams()
+        val cleaned = rawUrl.trim().replace("&amp;", "&").replace("&#38;", "&")
+        val query = runCatching {
+            val uri = URI(cleaned)
+            uri.rawQuery
+        }.getOrNull() ?: cleaned.substringAfter('?', "").substringBefore('#')
+        if (query.isBlank()) return ChaoxingWorkUrlParams()
+
+        val map = LinkedHashMap<String, String>()
+        for (pair in query.split("&")) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val k = pair.substring(0, eq).trim().lowercase()
+            val rawVal = pair.substring(eq + 1).trim()
+            if (k.isEmpty() || rawVal.isEmpty()) continue
+            val decoded = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrElse { rawVal }.trim()
+            if (decoded.isNotEmpty() && !map.containsKey(k)) {
+                map[k] = decoded
+            }
+        }
+        return ChaoxingWorkUrlParams(
+            courseId = map["courseid"].orEmpty(),
+            workId = map["workid"].orEmpty().ifBlank { map["courseworkid"].orEmpty() },
+            cpi = map["cpi"].orEmpty(),
+            workAnswerId = map["workanswerid"].orEmpty().ifBlank { map["answerid"].orEmpty() },
+            classId = map["classid"].orEmpty().ifBlank { map["clazzid"].orEmpty() },
+            oldWorkId = map["oldworkid"].orEmpty(),
+            enc = map["enc"].orEmpty().ifBlank { map["workenc"].orEmpty() }
+        )
+    }
+
+    /**
+     * Extracts Chaoxing homework URL parameters from a fetched entry/detail HTML page and its
+     * final URL (checks embedded `doHomeWork` URLs, hidden `<input>` elements, and JS variables).
+     */
+    fun extractWorkParamsFromHtml(html: String, pageUrl: String = ""): ChaoxingWorkUrlParams {
+        val fromPageUrl = extractWorkParamsFromUrl(pageUrl)
+        val embeddedAnswerUrl = extractAnswerUrl(html, MOOC_WEB_BASE)
+        val fromAnswerUrl = extractWorkParamsFromUrl(embeddedAnswerUrl)
+
+        val doc = Jsoup.parse(html)
+        fun inputVal(vararg names: String): String {
+            for (n in names) {
+                val byName = doc.selectFirst("input[name=$n], input[id=$n]")?.attr("value")?.trim().orEmpty()
+                if (byName.isNotEmpty()) return byName
+            }
+            return ""
+        }
+
+        fun jsVarVal(vararg names: String): String {
+            for (n in names) {
+                val pattern = Regex(
+                    """(?:["']?${Regex.escape(n)}["']?\s*[:=]\s*["'])([^"'&\s<>{}]{1,128})["']""",
+                    RegexOption.IGNORE_CASE
+                )
+                val match = pattern.find(html)?.groupValues?.get(1)?.trim().orEmpty()
+                if (match.isNotEmpty() && !match.equals("null", ignoreCase = true) && !match.equals("undefined", ignoreCase = true)) {
+                    return match
+                }
+            }
+            return ""
+        }
+
+        val fromInputs = ChaoxingWorkUrlParams(
+            courseId = inputVal("courseId", "courseid"),
+            workId = inputVal("workId", "workid", "courseWorkId"),
+            cpi = inputVal("cpi"),
+            workAnswerId = inputVal("workAnswerId", "workanswerid", "answerId"),
+            classId = inputVal("classId", "classid", "clazzId", "clazzid"),
+            oldWorkId = inputVal("oldWorkId", "oldworkid"),
+            enc = inputVal("enc", "workEnc")
+        )
+
+        val fromJs = ChaoxingWorkUrlParams(
+            courseId = jsVarVal("courseId"),
+            workId = jsVarVal("workId"),
+            cpi = jsVarVal("cpi"),
+            workAnswerId = jsVarVal("workAnswerId", "answerId"),
+            classId = jsVarVal("classId", "clazzId"),
+            oldWorkId = jsVarVal("oldWorkId"),
+            enc = jsVarVal("enc", "workEnc")
+        )
+
+        return fromAnswerUrl
+            .mergeWith(fromInputs)
+            .mergeWith(fromPageUrl)
+            .mergeWith(fromJs)
+    }
+
+    /**
+     * Builds the canonical Chaoxing mobile homework answer URL:
+     * `https://mooc1.chaoxing.com/mooc-ans/work/phone/doHomeWork?courseId=...&workId=...&cpi=...&workAnswerId=...&classId=...&oldWorkId=...&mooc=1&msgId=0&source=0&checkIntegrity=true&enc=...`
+     *
+     * Returns `null` if ANY required parameter is missing so we never fabricate an invalid URL.
+     */
+    fun buildDoHomeWorkUrl(params: ChaoxingWorkUrlParams): String? {
+        if (!params.isCompleteForDoHomeWork) return null
+        fun enc(v: String): String = URLEncoder.encode(v.trim(), "UTF-8")
+        return buildString {
+            append(MOOC_WEB_BASE)
+            append(DO_HOMEWORK_PATH)
+            append("?courseId=").append(enc(params.courseId))
+            append("&workId=").append(enc(params.workId))
+            append("&cpi=").append(enc(params.cpi))
+            append("&workAnswerId=").append(enc(params.workAnswerId))
+            append("&classId=").append(enc(params.classId))
+            append("&oldWorkId=").append(enc(params.oldWorkId))
+            append("&mooc=1&msgId=0&source=0&checkIntegrity=true")
+            append("&enc=").append(enc(params.enc))
+        }
+    }
+
     fun isAnswerUrl(url: String): Boolean =
-        url.contains("/mooc-ans/") || Regex(ANSWER_PATH).containsMatchIn(url)
+        url.contains("/mooc-ans/work/phone/doHomeWork", ignoreCase = true) ||
+            url.contains("/mooc-ans/") ||
+            Regex(ANSWER_PATH, RegexOption.IGNORE_CASE).containsMatchIn(url)
 
     private fun absoluteAnswer(raw: String, baseHost: String): String {
         val p = raw.trim()

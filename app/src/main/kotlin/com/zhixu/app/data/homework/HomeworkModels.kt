@@ -59,8 +59,43 @@ data class ChaoxingCourse(
     val name: String,
     val clazzId: String,
     val teacher: String = "",
-    val subject: Subject = Subject.OTHER
+    val subject: Subject = Subject.OTHER,
+    val cpi: String = ""
 )
+
+@Immutable
+data class ChaoxingWorkUrlParams(
+    val courseId: String = "",
+    val workId: String = "",
+    val cpi: String = "",
+    val workAnswerId: String = "",
+    val classId: String = "",
+    val oldWorkId: String = "",
+    val enc: String = ""
+) {
+    fun mergeWith(fallback: ChaoxingWorkUrlParams): ChaoxingWorkUrlParams = ChaoxingWorkUrlParams(
+        courseId = courseId.ifBlank { fallback.courseId },
+        workId = workId.ifBlank { fallback.workId },
+        cpi = cpi.ifBlank { fallback.cpi },
+        workAnswerId = workAnswerId.ifBlank { fallback.workAnswerId },
+        classId = classId.ifBlank { fallback.classId },
+        oldWorkId = oldWorkId.ifBlank { fallback.oldWorkId },
+        enc = enc.ifBlank { fallback.enc }
+    )
+
+    fun missingRequiredFields(): List<String> = buildList {
+        if (courseId.isBlank()) add("courseId")
+        if (workId.isBlank()) add("workId")
+        if (cpi.isBlank()) add("cpi")
+        if (workAnswerId.isBlank()) add("workAnswerId")
+        if (classId.isBlank()) add("classId")
+        if (oldWorkId.isBlank()) add("oldWorkId")
+        if (enc.isBlank()) add("enc")
+    }
+
+    val isCompleteForDoHomeWork: Boolean
+        get() = missingRequiredFields().isEmpty()
+}
 
 @Immutable
 data class HomeworkTask(
@@ -82,7 +117,12 @@ data class HomeworkTask(
     val detailFetchedAt: Long = 0L,
     val requirementsSummary: String = "",
     val questionCount: Int = 0,
-    val isPreviewDemo: Boolean = false
+    val isPreviewDemo: Boolean = false,
+    val cpi: String = "",
+    val workId: String = "",
+    val workAnswerId: String = "",
+    val oldWorkId: String = "",
+    val workEnc: String = ""
 )
 
 enum class QuestionType(val wire: String, val label: String) {
@@ -196,6 +236,38 @@ data class AttachmentDownloadProgress(
         get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
 }
 
+enum class LocalFileOrigin(val wire: String, val label: String) {
+    HOMEWORK_PREVIEW("homework_preview", "作业预览图"),
+    LOCAL_SAF("local_saf", "本地文件"),
+    LEGACY_ATTACHMENT("legacy_attachment", "作业附件");
+
+    companion object {
+        fun fromWire(wire: String?): LocalFileOrigin =
+            entries.firstOrNull { it.wire.equals(wire, ignoreCase = true) } ?: LEGACY_ATTACHMENT
+    }
+}
+
+@Immutable
+data class CourseAssociationOption(
+    val courseId: String,
+    val courseName: String,
+    val subjectCode: String = ""
+) {
+    val matchKey: String get() = normalizeCourseLinkKey(courseName)
+    val resolvedSubject: Subject?
+        get() = subjectCode.takeIf { it.isNotBlank() }?.let { code ->
+            Subject.entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+        }
+}
+
+fun normalizeCourseLinkKey(rawName: String?): String {
+    if (rawName.isNullOrBlank()) return ""
+    return rawName
+        .trim()
+        .replace(Regex("""\s+"""), "")
+        .lowercase()
+}
+
 @Immutable
 data class LocalSavedFile(
     val localFileId: String,
@@ -214,8 +286,100 @@ data class LocalSavedFile(
     val courseId: String,
     val courseName: String,
     val savedAt: Long,
-    val downloadState: AttachmentDownloadState = AttachmentDownloadState.COMPLETED
+    val downloadState: AttachmentDownloadState = AttachmentDownloadState.COMPLETED,
+    val contentUri: String = "",
+    val fileOrigin: LocalFileOrigin = LocalFileOrigin.LEGACY_ATTACHMENT,
+    val originalFileName: String = "",
+    val originalFileType: String = "",
+    val previewPageIndex: Int = 0,
+    val previewPageCount: Int = 0,
+    val linkedCourseKey: String = "",
+    val subjectCode: String = "",
+    val collectionId: String = ""
+) {
+    val isSafDocument: Boolean
+        get() = contentUri.isNotBlank() || fileOrigin == LocalFileOrigin.LOCAL_SAF
+
+    val isPreviewImage: Boolean
+        get() = fileOrigin == LocalFileOrigin.HOMEWORK_PREVIEW
+
+    val effectiveCourseKey: String
+        get() = linkedCourseKey.ifBlank { normalizeCourseLinkKey(courseName) }
+
+    val hasCourseAssociation: Boolean
+        get() = courseName.isNotBlank()
+
+    val resolvedSubject: Subject?
+        get() = subjectCode.takeIf { it.isNotBlank() }?.let { code ->
+            Subject.entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+        }
+
+    val hasSubjectAssociation: Boolean
+        get() = resolvedSubject != null
+}
+
+@Immutable
+data class CollectionPreviewPage(
+    val pageId: String,
+    val collectionAttachmentId: String,
+    val collectionId: String,
+    val localFileId: String,
+    val pageIndex: Int,
+    val localPath: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val savedAt: Long = 0L
 )
+
+@Immutable
+data class CollectionAttachmentItem(
+    val collectionAttachmentId: String,
+    val collectionId: String,
+    val attachmentId: String,
+    val objectId: String?,
+    val originalFileName: String,
+    val originalFileType: AttachmentFileType,
+    val sourcePreviewUrl: String,
+    val orderIndex: Int,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val pages: List<CollectionPreviewPage> = emptyList()
+) {
+    val pageCount: Int get() = pages.size
+    val coverPage: CollectionPreviewPage? get() = pages.firstOrNull()
+    val totalSizeBytes: Long get() = pages.sumOf { it.sizeBytes }
+}
+
+@Immutable
+data class HomeworkCollection(
+    val collectionId: String,
+    val taskKey: String,
+    val homeworkTitle: String,
+    val courseId: String,
+    val courseName: String,
+    val linkedCourseKey: String,
+    val subjectCode: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val attachments: List<CollectionAttachmentItem> = emptyList()
+) {
+    val attachmentCount: Int get() = attachments.size
+    val totalPageCount: Int get() = attachments.sumOf { it.pageCount }
+    val totalSizeBytes: Long get() = attachments.sumOf { it.totalSizeBytes }
+    val coverPage: CollectionPreviewPage?
+        get() = attachments.firstNotNullOfOrNull { it.coverPage }
+    val effectiveCourseKey: String
+        get() = linkedCourseKey.ifBlank { normalizeCourseLinkKey(courseName) }
+    val resolvedSubject: Subject?
+        get() = subjectCode.takeIf { it.isNotBlank() }?.let { code ->
+            Subject.entries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+        }
+    val attachmentTypes: Set<AttachmentFileType>
+        get() = attachments.map { it.originalFileType }.toSet()
+}
 
 @Immutable
 data class HomeworkTaskWithDetails(
@@ -246,6 +410,7 @@ data class ParsedTaskDetails(
     val attachments: List<HomeworkAttachment> = emptyList(),
     val iframeUrls: List<String> = emptyList(),
     val resolvedAnswerUrl: String? = null,
+    val workParams: ChaoxingWorkUrlParams? = null,
     val dueAt: Long? = null,
     val startAt: Long? = null,
     val submittedAt: Long? = null,

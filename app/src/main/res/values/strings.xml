@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">知序</string>
+    <string name="schedule_widget_label">知序课表</string>
+    <string name="schedule_widget_description">展示当前教学周课程安排，支持周一至周日切换与点击直达课程详情</string>
 </resources>

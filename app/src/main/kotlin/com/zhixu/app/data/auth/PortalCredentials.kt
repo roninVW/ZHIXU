@@ -23,7 +23,8 @@ data class PortalCredentials(
 ) {
     val hasCookie: Boolean get() = cookieHeader.isNotBlank()
     val hasBearer: Boolean get() = bearerToken.isNotBlank()
-    val isUsableForApi: Boolean get() = hasBearer
+    val hasValidHost: Boolean get() = isUsableHost(host)
+    val isUsableForApi: Boolean get() = hasBearer && hasValidHost
 
     fun toSafeMetadata(nowMillis: Long = System.currentTimeMillis()): CredentialMetadata {
         val cookieNames = cookieHeader
@@ -34,7 +35,7 @@ data class PortalCredentials(
             }
         val jwt = if (hasBearer) JwtInspector.inspect(bearerToken, nowMillis) else null
         return CredentialMetadata(
-            host = host.ifBlank { DEFAULT_HOST },
+            host = normalizeHost(host).ifBlank { DEFAULT_HOST },
             capturedAt = capturedAt,
             hasCookie = hasCookie,
             hasBearer = hasBearer,
@@ -54,7 +55,7 @@ data class PortalCredentials(
     fun toEncryptedJsonString(): String {
         return JSONObject().apply {
             put("captured_at", capturedAt)
-            put("host", host)
+            put("host", normalizeHost(host))
             put("header", cookieHeader)
             put("authorization", bearerToken)
             put("auth_scheme", authScheme)
@@ -68,7 +69,46 @@ data class PortalCredentials(
     }
 
     companion object {
-        val DEFAULT_HOST: String = BuildConfig.DEFAULT_PORTAL_HOST.ifBlank { "portal.example.edu.cn" }
+        const val PLACEHOLDER_HOST: String = "portal.example.edu.cn"
+
+        /**
+         * Build-time optional default host (`zhixu.portal.host` in local.properties or `ZHIXU_PORTAL_HOST`).
+         * In public open-source builds this is intentionally empty so capture uses dynamic host
+         * discovery instead of silently filtering against a fake placeholder domain.
+         */
+        val DEFAULT_HOST: String = normalizeHost(BuildConfig.DEFAULT_PORTAL_HOST).let { normalized ->
+            if (normalized.equals(PLACEHOLDER_HOST, ignoreCase = true)) "" else normalized
+        }
+
+        /**
+         * Extracts a clean `host[:port]` authority from raw user/JSON/URL input, stripping schemes,
+         * paths, query strings, whitespace, and leading Cookie-Editor dots.
+         */
+        fun normalizeHost(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            var cleaned = raw.trim()
+            if (cleaned.startsWith("http://", ignoreCase = true)) {
+                cleaned = cleaned.substring(7)
+            } else if (cleaned.startsWith("https://", ignoreCase = true)) {
+                cleaned = cleaned.substring(8)
+            }
+            cleaned = cleaned.substringBefore("/").substringBefore("?").substringBefore("#").trim()
+            cleaned = cleaned.trimStart('.')
+            if (cleaned.isEmpty() || cleaned.any { it.isWhitespace() }) return ""
+            return cleaned.lowercase(Locale.US)
+        }
+
+        /**
+         * Returns true when [host] is a real connectable portal host (non-blank and not the
+         * documentation placeholder domain).
+         */
+        fun isUsableHost(host: String?): Boolean {
+            val normalized = normalizeHost(host)
+            if (normalized.isEmpty()) return false
+            val bareHost = normalized.substringBefore(":")
+            if (bareHost.isEmpty() || bareHost.equals(PLACEHOLDER_HOST, ignoreCase = true)) return false
+            return true
+        }
 
         fun currentTimestampString(): String =
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
@@ -77,24 +117,33 @@ data class PortalCredentials(
          * Parses zx-portal-auth `cookies.json` format, browser Cookie-Editor array format,
          * or simple JSON key-value map. Mirrors calendar.mjs & pull.mjs loadCredentials().
          */
-        fun parseFromJson(rawJson: String): Result<PortalCredentials> = runCatching {
+        fun parseFromJson(rawJson: String, fallbackHost: String = DEFAULT_HOST): Result<PortalCredentials> = runCatching {
             val trimmed = rawJson.trim()
             require(trimmed.isNotEmpty()) { "导入内容为空" }
+            val safeFallbackHost = normalizeHost(fallbackHost)
 
             if (trimmed.startsWith("[")) {
                 val arr = JSONArray(trimmed)
                 val pairs = mutableListOf<String>()
+                var extractedDomain = ""
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val name = obj.optString("name").trim()
                     val value = obj.optString("value").trim()
                     if (name.isNotEmpty()) pairs.add("$name=$value")
+                    if (extractedDomain.isEmpty()) {
+                        val candidateDomain = normalizeHost(obj.optString("domain"))
+                        if (candidateDomain.isNotEmpty()) {
+                            extractedDomain = candidateDomain
+                        }
+                    }
                 }
                 require(pairs.isNotEmpty()) { "Cookie 数组中未找到有效条目" }
                 return@runCatching PortalCredentials(
                     cookieHeader = pairs.joinToString("; "),
                     bearerToken = "",
-                    capturedAt = currentTimestampString()
+                    capturedAt = currentTimestampString(),
+                    host = extractedDomain.ifBlank { safeFallbackHost }
                 )
             }
 
@@ -126,7 +175,7 @@ data class PortalCredentials(
                     pairs.joinToString("; ")
                 } else {
                     // Fallback: treat top-level non-meta keys as cookie map
-                    val metaKeys = setOf("captured_at", "host", "auth_scheme", "auth_seen_on", "authorization", "token", "bearer")
+                    val metaKeys = setOf("captured_at", "host", "domain", "base_url", "auth_scheme", "auth_seen_on", "authorization", "token", "bearer")
                     val pairs = mutableListOf<String>()
                     val keys = obj.keys()
                     while (keys.hasNext()) {
@@ -144,11 +193,16 @@ data class PortalCredentials(
                 "JSON 中未找到 Cookie (header/cookies) 或 Bearer Token (authorization)"
             }
 
+            val rawHost = obj.optString("host")
+                .ifBlank { obj.optString("domain") }
+                .ifBlank { obj.optString("base_url") }
+            val resolvedHost = normalizeHost(rawHost).ifBlank { safeFallbackHost }
+
             PortalCredentials(
                 cookieHeader = cookieHeader,
                 bearerToken = rawAuth,
                 capturedAt = obj.optString("captured_at").ifBlank { currentTimestampString() },
-                host = obj.optString("host").ifBlank { DEFAULT_HOST },
+                host = resolvedHost,
                 authScheme = obj.optString("auth_scheme").ifBlank { "Bearer" },
                 authSeenOn = obj.optString("auth_seen_on")
             )

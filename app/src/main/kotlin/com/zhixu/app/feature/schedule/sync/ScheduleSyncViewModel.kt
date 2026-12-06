@@ -8,7 +8,10 @@ import com.zhixu.app.data.auth.CredentialMetadata
 import com.zhixu.app.data.auth.CredentialStore
 import com.zhixu.app.data.auth.PacketCaptureManager
 import com.zhixu.app.data.auth.PortalCredentials
+import com.zhixu.app.data.homework.CalendarExportEventEntity
 import com.zhixu.app.data.homework.ChaoxingCookieVault
+import com.zhixu.app.data.homework.CourseReminderConfigEntity
+import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.network.TemporaryProxyManager
 import com.zhixu.app.data.network.TemporaryProxyState
 import com.zhixu.app.data.schedule.ChaoxingScheduleProvider
@@ -17,10 +20,16 @@ import com.zhixu.app.data.schedule.ChaoxingSemesterSyncOutcome
 import com.zhixu.app.data.schedule.PortalTimeConfigMapper
 import com.zhixu.app.data.schedule.PzhZhixingScheduleProvider
 import com.zhixu.app.data.schedule.ScheduleLocalStore
+import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
 import com.zhixu.app.data.schedule.ScheduleProvider
 import com.zhixu.app.data.schedule.ScheduleProviderOutcome
 import com.zhixu.app.data.schedule.ScheduleSyncRequest
 import com.zhixu.app.data.schedule.ZxPortalApiClient
+import com.zhixu.app.data.schedule.calendar.DeviceCalendarInfo
+import com.zhixu.app.data.schedule.calendar.SystemCalendarSyncManager
+import com.zhixu.app.data.schedule.reminder.CourseReminderScheduler
+import com.zhixu.app.data.schedule.reminder.ReminderScheduleSummary
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.data.vpn.PortalCaptureVpnService
 import com.zhixu.app.data.vpn.VpnCaptureBridge
 import com.zhixu.app.data.vpn.VpnCaptureState
@@ -38,8 +47,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -80,6 +92,14 @@ data class ChaoxingScheduleSyncUiState(
         get() = if (totalWeeks > 0) (completedWeeks.toFloat() / totalWeeks.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+@Immutable
+data class CalendarSyncUiState(
+    val isBusy: Boolean = false,
+    val progressText: String = "",
+    val calendars: List<DeviceCalendarInfo> = emptyList(),
+    val statusMessage: String? = null
+)
+
 /**
  * Lifecycle-aware ViewModel owning:
  * - Campus Portal (企业微信门户) Enterprise WeChat encrypted credential persistence & monthly schedule sync
@@ -89,8 +109,10 @@ data class ChaoxingScheduleSyncUiState(
  */
 class ScheduleSyncViewModel(application: Application) : AndroidViewModel(application) {
     private val credentialStore = CredentialStore(application)
+    private val portalPrefs = application.getSharedPreferences("zx_portal_prefs", android.content.Context.MODE_PRIVATE)
     private val chaoxingCookieVault = ChaoxingCookieVault(application)
     private val localStore = ScheduleLocalStore(application)
+    private val homeworkDao = HomeworkDatabase.getInstance(application).dao()
     private val apiClient = ZxPortalApiClient()
     private val chaoxingScheduleRepository = ChaoxingScheduleRepository(
         cookieProvider = { chaoxingCookieVault.getCookie() }
@@ -124,6 +146,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     private val _baseTeachingWeek = MutableStateFlow(ScheduleTimeConfig.BASE_CURRENT_WEEK)
     val baseTeachingWeek: StateFlow<Int> = _baseTeachingWeek.asStateFlow()
 
+    private val _portalHost = MutableStateFlow(loadPersistedPortalHost())
+    val portalHost: StateFlow<String> = _portalHost.asStateFlow()
+
     private val _schoolTimeConfigs = MutableStateFlow(
         ScheduleSchoolSource.entries.associateWith { SchoolTimeConfigSnapshot.defaultFor(it) }
     )
@@ -136,19 +161,84 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
 
     private var semesterFirstWeekDateMillis: Long = 0L
     private var semesterMaxWeek: Int = 20
+    private var baseTeachingWeekAnchoredMondayIso: String = ScheduleOccurrenceResolver.mondayIsoForMillis(System.currentTimeMillis())
+
+    val reminderConfig: StateFlow<CourseReminderConfigEntity> = homeworkDao.observeReminderConfig()
+        .map { it ?: CourseReminderConfigEntity(id = 1, enabled = false, leadMinutes = 15) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = CourseReminderConfigEntity(id = 1, enabled = false, leadMinutes = 15)
+        )
+
+    private val _lastReminderSummary = MutableStateFlow<ReminderScheduleSummary?>(null)
+    val lastReminderSummary: StateFlow<ReminderScheduleSummary?> = _lastReminderSummary.asStateFlow()
+
+    val exportedCalendarEvents: StateFlow<List<CalendarExportEventEntity>> =
+        homeworkDao.observeCalendarExportEvents()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.Eagerly,
+                initialValue = emptyList()
+            )
+
+    private val _calendarSyncState = MutableStateFlow(CalendarSyncUiState())
+    val calendarSyncState: StateFlow<CalendarSyncUiState> = _calendarSyncState.asStateFlow()
 
     val proxyState: StateFlow<TemporaryProxyState> = temporaryProxyManager.state
     val vpnState: StateFlow<VpnCaptureState> = VpnCaptureBridge.state
 
     private val startupSyncTriggered = AtomicBoolean(false)
     private var activeSyncJob: Job? = null
+    @Volatile private var lastCapturedSignature: String = ""
+    @Volatile private var lastCapturedTimestampMs: Long = 0L
 
     init {
         cleanupRemovedLegacyFiles(application)
         restoreLocalData()
+        temporaryProxyManager.updateTargetHost(_portalHost.value)
+        packetCaptureManager.reset(_portalHost.value)
         observeVpnCapturedCredentials()
         refreshChaoxingLoginStatus()
         triggerStartupSyncOnce()
+        viewModelScope.launch(Dispatchers.IO) {
+            CourseReminderScheduler.ensureNotificationChannel(application)
+            val summary = CourseReminderScheduler.rescheduleAll(application)
+            _lastReminderSummary.value = summary
+            ScheduleWidgetProvider.refreshAllWidgets(application)
+        }
+    }
+
+    private fun loadPersistedPortalHost(): String {
+        val storedPref = PortalCredentials.normalizeHost(portalPrefs.getString(KEY_PORTAL_HOST, ""))
+        if (PortalCredentials.isUsableHost(storedPref)) return storedPref
+        val storedCredHost = runCatching {
+            PortalCredentials.normalizeHost(credentialStore.load()?.host)
+        }.getOrDefault("")
+        if (PortalCredentials.isUsableHost(storedCredHost)) {
+            portalPrefs.edit().putString(KEY_PORTAL_HOST, storedCredHost).apply()
+            return storedCredHost
+        }
+        return PortalCredentials.DEFAULT_HOST
+    }
+
+    fun updatePortalHost(rawHost: String) {
+        val normalized = PortalCredentials.normalizeHost(rawHost)
+        val effective = if (PortalCredentials.isUsableHost(normalized)) normalized else ""
+        _portalHost.value = effective
+        portalPrefs.edit().putString(KEY_PORTAL_HOST, effective).apply()
+        temporaryProxyManager.updateTargetHost(effective)
+        packetCaptureManager.reset(effective)
+    }
+
+    private fun rememberPortalHostIfValid(rawHost: String) {
+        val normalized = PortalCredentials.normalizeHost(rawHost)
+        if (!PortalCredentials.isUsableHost(normalized)) return
+        if (_portalHost.value != normalized) {
+            _portalHost.value = normalized
+            portalPrefs.edit().putString(KEY_PORTAL_HOST, normalized).apply()
+            temporaryProxyManager.updateTargetHost(normalized)
+        }
     }
 
     private fun cleanupRemovedLegacyFiles(application: Application) {
@@ -161,15 +251,29 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     private fun observeVpnCapturedCredentials() {
         viewModelScope.launch {
             VpnCaptureBridge.capturedEvents.collect { event ->
+                rememberPortalHostIfValid(event.credentials.host)
                 if (event.isComplete) {
+                    val signature = "${event.credentials.host}|${event.credentials.bearerToken.hashCode()}|${event.credentials.cookieHeader.hashCode()}"
+                    val now = System.currentTimeMillis()
+                    if (signature == lastCapturedSignature && (now - lastCapturedTimestampMs) < 3_000L) {
+                        return@collect
+                    }
+                    lastCapturedSignature = signature
+                    lastCapturedTimestampMs = now
                     saveAndVerify(event.credentials)
                 } else if (event.credentials.hasCookie || event.credentials.hasBearer) {
-                    withContext(Dispatchers.IO) {
-                        credentialStore.save(event.credentials)
+                    // Never clobber an already-stored valid credential with a partial capture packet
+                    val hasExistingComplete = withContext(Dispatchers.IO) {
+                        credentialStore.load()?.isUsableForApi == true
                     }
-                    _syncState.value = _syncState.value.copy(
-                        metadata = event.credentials.toSafeMetadata()
-                    )
+                    if (!hasExistingComplete) {
+                        withContext(Dispatchers.IO) {
+                            credentialStore.save(event.credentials)
+                        }
+                        _syncState.value = _syncState.value.copy(
+                            metadata = event.credentials.toSafeMetadata()
+                        )
+                    }
                 }
             }
         }
@@ -190,6 +294,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
 
             _activeSchoolSource.value = saved.activeSchoolSource
             _baseTeachingWeek.value = saved.baseTeachingWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
+            baseTeachingWeekAnchoredMondayIso = saved.baseTeachingWeekAnchoredMondayIso
+                .takeIf { ScheduleOccurrenceResolver.parseIsoDate(it) != null }
+                ?: ScheduleOccurrenceResolver.mondayIsoForMillis(System.currentTimeMillis())
             semesterFirstWeekDateMillis = saved.semesterFirstWeekDateMillis
             semesterMaxWeek = saved.semesterMaxWeek.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
             scheduleState.replaceFromPersistence(
@@ -245,6 +352,7 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     fun updateBaseTeachingWeek(week: Int) {
         val safe = week.coerceIn(1, ScheduleUiState.MAX_TEACHING_WEEK)
         _baseTeachingWeek.value = safe
+        baseTeachingWeekAnchoredMondayIso = ScheduleOccurrenceResolver.mondayIsoForMillis(System.currentTimeMillis())
         scheduleState.applyBaseTeachingWeek(safe)
         persistAllAsync()
     }
@@ -284,10 +392,113 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
             autoTitleColors = autoColorsCopy,
             activeSchoolSource = schoolSource,
             baseTeachingWeek = teachingWeek,
+            baseTeachingWeekAnchoredMondayIso = baseTeachingWeekAnchoredMondayIso,
             semesterFirstWeekDateMillis = semesterFirstWeekDateMillis,
             semesterMaxWeek = semesterMaxWeek,
             schoolTimeConfigs = _schoolTimeConfigs.value
         )
+        // Event-driven sync to desktop widgets & course reminder alarms (zero polling)
+        val app = getApplication<Application>()
+        ScheduleWidgetProvider.refreshAllWidgets(app)
+        viewModelScope.launch(Dispatchers.IO) {
+            _lastReminderSummary.value = CourseReminderScheduler.rescheduleAll(app)
+        }
+    }
+
+    // =========================================================================
+    // Course Class Reminder & Android System Calendar Integration
+    // =========================================================================
+
+    fun saveReminderSettings(enabled: Boolean, leadMinutes: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val summary = CourseReminderScheduler.saveConfigAndReschedule(
+                context = getApplication(),
+                enabled = enabled,
+                leadMinutes = leadMinutes
+            )
+            _lastReminderSummary.value = summary
+        }
+    }
+
+    fun toggleReminderEnabled(enabled: Boolean) {
+        saveReminderSettings(enabled = enabled, leadMinutes = reminderConfig.value.leadMinutes)
+    }
+
+    fun refreshWritableCalendars() {
+        viewModelScope.launch {
+            val list = SystemCalendarSyncManager.listWritableCalendars(getApplication())
+            _calendarSyncState.value = _calendarSyncState.value.copy(calendars = list)
+        }
+    }
+
+    fun exportScheduleToCalendar(targetCalendar: DeviceCalendarInfo) {
+        if (_calendarSyncState.value.isBusy) return
+        viewModelScope.launch {
+            _calendarSyncState.value = _calendarSyncState.value.copy(
+                isBusy = true,
+                progressText = "正在准备课程数据…",
+                statusMessage = null
+            )
+            withContext(Dispatchers.IO) {
+                saveAllSnapshot(_syncState.value.lastSyncTimeMillis)
+            }
+            val result = SystemCalendarSyncManager.exportScheduleToCalendar(
+                context = getApplication(),
+                targetCalendar = targetCalendar,
+                onProgress = { done, total ->
+                    _calendarSyncState.value = _calendarSyncState.value.copy(
+                        progressText = "正在写入 $done / $total…"
+                    )
+                }
+            )
+            val summaryText = when {
+                result.errorMessage != null && result.totalOccurrences == 0 ->
+                    "写入失败：${result.errorMessage}"
+                result.totalOccurrences == 0 ->
+                    "当前课表没有可写入的课程安排。"
+                result.failedCount > 0 ->
+                    "写入「${result.targetCalendarName}」完成：新增 ${result.insertedCount} 条 · 更新 ${result.updatedCount} 条 · 跳过重复 ${result.skippedCount} 条 · 失败 ${result.failedCount} 条（${result.errorMessage.orEmpty()}）"
+                else ->
+                    "已同步至「${result.targetCalendarName}」：新增 ${result.insertedCount} 条 · 更新 ${result.updatedCount} 条 · 跳过无变化 ${result.skippedCount} 条。"
+            }
+            _calendarSyncState.value = _calendarSyncState.value.copy(
+                isBusy = false,
+                progressText = "",
+                statusMessage = summaryText
+            )
+        }
+    }
+
+    fun deleteAllExportedCalendarEvents() {
+        if (_calendarSyncState.value.isBusy) return
+        viewModelScope.launch {
+            _calendarSyncState.value = _calendarSyncState.value.copy(
+                isBusy = true,
+                progressText = "正在按记录 ID 精准删除…",
+                statusMessage = null
+            )
+            val result = SystemCalendarSyncManager.deleteAllExportedEvents(
+                context = getApplication(),
+                onProgress = { done, total ->
+                    _calendarSyncState.value = _calendarSyncState.value.copy(
+                        progressText = "正在删除 $done / $total…"
+                    )
+                }
+            )
+            val msg = when {
+                result.errorMessage != null && result.deletedCount == 0 && result.alreadyGoneCount == 0 ->
+                    "删除失败：${result.errorMessage}"
+                result.failedCount > 0 ->
+                    "删除完成：已删除 ${result.deletedCount} 条 · 已清理失效记录 ${result.alreadyGoneCount} 条 · 失败 ${result.failedCount} 条（已保留失败记录，可稍后重试）"
+                else ->
+                    "已精准删除 ${result.deletedCount} 条知序写入的日程（另清理 ${result.alreadyGoneCount} 条已手动移除的记录），您的其他系统日程未受影响。"
+            }
+            _calendarSyncState.value = _calendarSyncState.value.copy(
+                isBusy = false,
+                progressText = "",
+                statusMessage = msg
+            )
+        }
     }
 
     // =========================================================================
@@ -471,11 +682,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                     metadata = null,
                     statusMessage = "未授权，点击配置校园门户凭据",
                     errorCategory = AuthErrorCategory.MissingCredentials,
-                    errorDetail = "请通过导入 cookies.json、本机抓包代理或手动填写完成首次授权。",
+                    errorDetail = "请通过临时 VPN 自动捕获、导入 cookies.json 或手动填写完成首次授权。",
                     isBusy = false
                 )
                 return@launch
             }
+            rememberPortalHostIfValid(cred.host)
 
             val provider = providers.getValue(ScheduleSchoolSource.CAMPUS_PORTAL)
             val meta = cred.toSafeMetadata()
@@ -900,7 +1112,7 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     // =========================================================================
 
     fun importCredentialsFromJson(rawJson: String): Result<Unit> {
-        val parsed = packetCaptureManager.parseImportedJson(rawJson)
+        val parsed = packetCaptureManager.parseImportedJson(rawJson, fallbackHost = _portalHost.value)
         val cred = parsed.getOrElse { err ->
             _syncState.value = _syncState.value.copy(
                 errorCategory = AuthErrorCategory.ParseError,
@@ -912,8 +1124,16 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         return Result.success(Unit)
     }
 
-    fun saveManualCredentials(cookieHeader: String, bearerToken: String): Result<Unit> {
-        val cred = packetCaptureManager.buildManualCredentials(cookieHeader, bearerToken).getOrElse { err ->
+    fun saveManualCredentials(
+        cookieHeader: String,
+        bearerToken: String,
+        host: String = _portalHost.value
+    ): Result<Unit> {
+        val cred = packetCaptureManager.buildManualCredentials(
+            cookieHeader = cookieHeader,
+            bearerToken = bearerToken,
+            host = host
+        ).getOrElse { err ->
             _syncState.value = _syncState.value.copy(
                 errorCategory = AuthErrorCategory.MissingCredentials,
                 errorDetail = err.message
@@ -925,17 +1145,23 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun saveAndVerify(cred: PortalCredentials) {
+        rememberPortalHostIfValid(cred.host)
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 credentialStore.save(cred)
             }
+            val isPortalActive = _activeSchoolSource.value == ScheduleSchoolSource.CAMPUS_PORTAL
             _syncState.value = _syncState.value.copy(
                 metadata = cred.toSafeMetadata(),
-                statusMessage = "凭据已加密保存，正在验证并同步课表…",
+                statusMessage = if (isPortalActive) {
+                    "凭据已加密保存，正在验证并同步课表…"
+                } else {
+                    "企业微信门户凭据已加密保存"
+                },
                 errorCategory = AuthErrorCategory.None,
                 errorDetail = null
             )
-            if (_activeSchoolSource.value == ScheduleSchoolSource.CAMPUS_PORTAL) {
+            if (isPortalActive) {
                 activeSyncJob?.cancel()
                 activeSyncJob = null
                 verifyAndSyncNow()
@@ -946,9 +1172,10 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     fun clearCredentials() {
         stopVpnCapture()
         temporaryProxyManager.stopTemporaryCapture()
-        packetCaptureManager.reset()
+        packetCaptureManager.reset(_portalHost.value)
         activeSyncJob?.cancel()
         activeSyncJob = null
+        lastCapturedSignature = ""
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 credentialStore.clear()
@@ -965,11 +1192,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun refreshProxyEnvironment() {
+        temporaryProxyManager.updateTargetHost(_portalHost.value)
         temporaryProxyManager.detectEnvironment(viewModelScope)
     }
 
     fun startVpnCapture() {
-        PortalCaptureVpnService.start(getApplication())
+        PortalCaptureVpnService.start(getApplication(), targetHost = _portalHost.value)
     }
 
     fun stopVpnCapture() {
@@ -983,12 +1211,16 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun startAutoCapture() {
+        temporaryProxyManager.updateTargetHost(_portalHost.value)
         temporaryProxyManager.startTemporaryCapture(viewModelScope) { captured, isComplete ->
+            rememberPortalHostIfValid(captured.host)
             if (isComplete) {
                 saveAndVerify(captured)
             } else if (captured.hasCookie || captured.hasBearer) {
                 viewModelScope.launch(Dispatchers.IO) {
-                    credentialStore.save(captured)
+                    if (credentialStore.load()?.isUsableForApi != true) {
+                        credentialStore.save(captured)
+                    }
                 }
                 _syncState.value = _syncState.value.copy(
                     metadata = captured.toSafeMetadata()
@@ -1006,5 +1238,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         stopVpnCapture()
         activeSyncJob?.cancel()
         temporaryProxyManager.release()
+    }
+
+    companion object {
+        private const val KEY_PORTAL_HOST = "portal_host"
     }
 }

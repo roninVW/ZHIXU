@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.Inet4Address
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class VpnCaptureStatus(val badgeLabel: String) {
     Idle("未启动"),
@@ -82,7 +83,7 @@ object VpnCaptureBridge {
             status = VpnCaptureStatus.PermissionDenied,
             statusText = "未授予系统 VPN 权限，可改用导入文件或手动方式",
             isRunning = false,
-            errorHint = "您取消了系统 VPN 授权，原有导入 cookies.json 与手动方式仍可正常使用。"
+            errorHint = "您取消了系统 VPN 授权，已有凭据与课表数据均不受影响，也可改用导入 cookies.json 或手动填入。"
         )
     }
 
@@ -92,7 +93,7 @@ object VpnCaptureBridge {
 }
 
 /**
- * Controlled Android [VpnService] global proxy tunnel for `portal.example.edu.cn` credential capture.
+ * Controlled Android [VpnService] global proxy tunnel for campus portal credential capture.
  *
  * Key engineering & security guarantees:
  * - Establishes a real local TUN interface (MTU 1500, IPv4 routing + real system DNS + IPv6 bypass
@@ -102,15 +103,18 @@ object VpnCaptureBridge {
  * - On Android 10+ (API 29+), attaches a local protected loopback HTTP proxy via `setHttpProxy`
  *   in addition to raw TUN forwarding so WebView / WeCom HTTP traffic is captured cleanly with
  *   zero manual proxy parameters.
- * - Strictly filters traffic via [TargetTrafficFilter] so ONLY plaintext `portal.example.edu.cn:80` headers
- *   are inspected by [PacketCaptureManager]. Zero CA certs, zero TLS decryption, zero secret logs.
+ * - Supports both explicit portal host matching and automatic portal host discovery on plaintext
+ *   HTTP traffic when no host is preconfigured. Zero CA certs, zero TLS decryption, zero secret logs.
  * - Automatically tears down the TUN interface and foreground notification immediately upon
  *   complete credential capture, user stop, system revocation, or idle timeout.
  */
 class PortalCaptureVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val trafficFilter = TargetTrafficFilter(PortalCredentials.DEFAULT_HOST)
-    private val packetCaptureManager = PacketCaptureManager(PortalCredentials.DEFAULT_HOST)
+    private val sessionActive = AtomicBoolean(false)
+    private val completedThisSession = AtomicBoolean(false)
+
+    @Volatile private var trafficFilter = TargetTrafficFilter("")
+    @Volatile private var packetCaptureManager = PacketCaptureManager("")
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunForwarder: TunPacketForwarder? = null
@@ -125,21 +129,26 @@ class PortalCaptureVpnService : VpnService() {
             }
 
             else -> {
-                startVpnSession()
+                val rawHost = intent?.getStringExtra(EXTRA_TARGET_HOST).orEmpty()
+                val resolvedTarget = PortalCredentials.normalizeHost(rawHost).let { h ->
+                    if (PortalCredentials.isUsableHost(h)) h else PortalCredentials.DEFAULT_HOST
+                }
+                startVpnSession(resolvedTarget)
                 return START_NOT_STICKY
             }
         }
     }
 
-    private fun startVpnSession() {
-        if (vpnInterface != null) return
+    private fun startVpnSession(sessionTargetHost: String) {
+        if (!sessionActive.compareAndSet(false, true)) return
+        completedThisSession.set(false)
 
         VpnCaptureBridge.updateState {
             VpnCaptureState(
                 status = VpnCaptureStatus.Preparing,
                 statusText = "正在建立临时本地 VPN 隧道…",
                 isRunning = false,
-                captureProgress = CaptureProgressSnapshot(),
+                captureProgress = CaptureProgressSnapshot(detectedHost = sessionTargetHost),
                 errorHint = null
             )
         }
@@ -147,6 +156,7 @@ class PortalCaptureVpnService : VpnService() {
         try {
             startForegroundNotification()
         } catch (e: Exception) {
+            sessionActive.set(false)
             VpnCaptureBridge.updateState {
                 VpnCaptureState(
                     status = VpnCaptureStatus.Error,
@@ -160,12 +170,15 @@ class PortalCaptureVpnService : VpnService() {
         }
 
         serviceScope.launch {
-            packetCaptureManager.reset()
-            trafficFilter.refreshTargetIps()
+            val activeFilter = TargetTrafficFilter(sessionTargetHost)
+            val activeCaptureManager = PacketCaptureManager(sessionTargetHost)
+            trafficFilter = activeFilter
+            packetCaptureManager = activeCaptureManager
+            activeFilter.refreshTargetIps()
 
             // 1. Start loop-safe local HTTP proxy with protected upstream sockets (for API 29+ setHttpProxy)
             val httpProxy = LocalCaptureProxy(
-                targetHost = PortalCredentials.DEFAULT_HOST,
+                targetHost = sessionTargetHost,
                 port = 8899,
                 socketProtector = { sock -> protect(sock) }
             )
@@ -209,12 +222,14 @@ class PortalCaptureVpnService : VpnService() {
                 }
 
                 builder.establish()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
 
             if (pfd == null) {
                 httpProxy.stop()
+                localHttpProxy = null
+                sessionActive.set(false)
                 VpnCaptureBridge.updateState {
                     VpnCaptureState(
                         status = VpnCaptureStatus.Error,
@@ -237,18 +252,23 @@ class PortalCaptureVpnService : VpnService() {
                 tunOutput = tunOut,
                 protectSocket = { sock -> protect(sock) },
                 protectDatagram = { dg -> protect(dg) },
-                trafficFilter = trafficFilter,
+                trafficFilter = activeFilter,
                 onTargetPacketObserved = { rawPacket -> handleObservedPacket(rawPacket) }
             )
             tunForwarder = forwarder
             forwarder.start(serviceScope)
 
+            val runningPrompt = if (sessionTargetHost.isNotEmpty()) {
+                "临时 VPN 运行中（目标：$sessionTargetHost，其他流量正常放行），请在企业微信打开“校园门户 → 日程”"
+            } else {
+                "临时 VPN 运行中（自动识别校园门户，其他流量正常放行），请在企业微信打开“校园门户 → 日程”"
+            }
             VpnCaptureBridge.updateState {
                 VpnCaptureState(
                     status = VpnCaptureStatus.Running,
-                    statusText = "临时 VPN 运行中（其他流量正常放行），请在企业微信打开“校园门户 → 日程”",
+                    statusText = runningPrompt,
                     isRunning = true,
-                    captureProgress = CaptureProgressSnapshot(),
+                    captureProgress = CaptureProgressSnapshot(detectedHost = sessionTargetHost),
                     errorHint = null
                 )
             }
@@ -263,13 +283,14 @@ class PortalCaptureVpnService : VpnService() {
     }
 
     private fun handleObservedPacket(raw: PortalCredentials) {
+        if (completedThisSession.get()) return
         val filtered = packetCaptureManager.ingestProxyPacket(raw) ?: return
         val (normalized, isComplete) = filtered
         val snap = packetCaptureManager.snapshot.value
 
-        VpnCaptureBridge.emitCaptured(normalized, isComplete)
-
         if (isComplete) {
+            if (!completedThisSession.compareAndSet(false, true)) return
+            VpnCaptureBridge.emitCaptured(normalized, true)
             VpnCaptureBridge.updateState {
                 VpnCaptureState(
                     status = VpnCaptureStatus.Captured,
@@ -285,9 +306,11 @@ class PortalCaptureVpnService : VpnService() {
                 stopVpnSession(reason = null, preserveCapturedStatus = true)
             }
         } else {
+            VpnCaptureBridge.emitCaptured(normalized, false)
+            val hostLabel = snap.detectedHost.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
             val hint = when {
-                snap.cookieCount > 0 -> "已捕获会话 Cookie，请在企业微信打开“日程”以获取访问令牌"
-                snap.hasBearerToken -> "已捕获访问令牌，正在等待会话确认…"
+                snap.cookieCount > 0 -> "已捕获会话 Cookie$hostLabel，请在企业微信打开“日程”以获取访问令牌"
+                snap.hasBearerToken -> "已捕获访问令牌$hostLabel，正在等待会话确认…"
                 else -> "临时 VPN 运行中，请在企业微信打开“校园门户 → 日程”"
             }
             VpnCaptureBridge.updateState { cur ->
@@ -310,6 +333,7 @@ class PortalCaptureVpnService : VpnService() {
         localHttpProxy = null
         runCatching { vpnInterface?.close() }
         vpnInterface = null
+        sessionActive.set(false)
 
         if (!preserveCapturedStatus) {
             val snap = packetCaptureManager.snapshot.value
@@ -434,6 +458,7 @@ class PortalCaptureVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.zhixu.app.vpn.START"
         const val ACTION_STOP = "com.zhixu.app.vpn.STOP"
+        const val EXTRA_TARGET_HOST = "com.zhixu.app.vpn.EXTRA_TARGET_HOST"
 
         private const val TUN_IPV4_ADDRESS = "10.120.0.2"
         private const val VPN_MTU = 1500
@@ -441,9 +466,12 @@ class PortalCaptureVpnService : VpnService() {
         private const val NOTIFICATION_CHANNEL_ID = "zx_portal_vpn_capture"
         private const val NOTIFICATION_ID = 4102
 
-        fun start(context: Context) {
+        fun start(context: Context, targetHost: String = "") {
             val intent = Intent(context, PortalCaptureVpnService::class.java).apply {
                 action = ACTION_START
+                if (targetHost.isNotBlank()) {
+                    putExtra(EXTRA_TARGET_HOST, targetHost)
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

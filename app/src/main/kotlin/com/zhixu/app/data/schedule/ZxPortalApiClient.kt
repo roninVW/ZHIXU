@@ -49,7 +49,7 @@ sealed class PortalBatchFetchOutcome {
  * - Fail-fast immediately on confirmed SessionExpired (401 / 3xx / HTML login page).
  */
 class ZxPortalApiClient(
-    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val baseUrl: String = "",
     private val connectTimeoutMs: Int = 8_000,
     private val readTimeoutMs: Int = 12_000,
     private val interRequestDelayMs: Long = 300L
@@ -104,6 +104,9 @@ class ZxPortalApiClient(
         }
 
         val resolvedBase = resolveBaseUrl(credentials)
+        if (resolvedBase.isEmpty()) {
+            return PortalFetchOutcome.NetworkError("未配置有效的校园门户域名，请通过临时 VPN 自动捕获或在授权页填写门户域名")
+        }
         val endpoint = "$resolvedBase/api/Sch/GetMyEvents?year=${yearMonth.year}&month=${yearMonth.month}&showRejectEvent=false"
         var conn: HttpURLConnection? = null
         return try {
@@ -157,7 +160,8 @@ class ZxPortalApiClient(
                 }
             }
         } catch (_: UnknownHostException) {
-            PortalFetchOutcome.NetworkError("无法解析域名，请检查网络连接")
+            val hostHint = PortalCredentials.normalizeHost(credentials.host).ifBlank { "未配置" }
+            PortalFetchOutcome.NetworkError("无法解析门户域名（$hostHint），请检查网络连接或确认门户域名")
         } catch (_: SocketTimeoutException) {
             PortalFetchOutcome.NetworkError("请求超时")
         } catch (e: IOException) {
@@ -254,17 +258,36 @@ class ZxPortalApiClient(
     }
 
     private fun resolveBaseUrl(credentials: PortalCredentials): String {
-        if (baseUrl != DEFAULT_BASE_URL) return baseUrl.trimEnd('/')
-        val h = credentials.host.trim()
-        if (h.isNotEmpty()) {
-            return if (h.startsWith("http://") || h.startsWith("https://")) h.trimEnd('/') else "http://$h"
+        val explicitBase = baseUrl.trim().trimEnd('/')
+        if (explicitBase.isNotEmpty()) return explicitBase
+
+        val rawHost = credentials.host.trim()
+        if (rawHost.startsWith("https://", ignoreCase = true) || rawHost.startsWith("http://", ignoreCase = true)) {
+            val normalized = PortalCredentials.normalizeHost(rawHost)
+            if (!PortalCredentials.isUsableHost(normalized)) return ""
+            val scheme = if (rawHost.startsWith("https://", ignoreCase = true)) "https" else "http"
+            return "$scheme://$normalized"
         }
-        return DEFAULT_BASE_URL
+
+        val normalized = PortalCredentials.normalizeHost(rawHost)
+        if (PortalCredentials.isUsableHost(normalized)) {
+            return "http://$normalized"
+        }
+
+        val defaultHost = PortalCredentials.DEFAULT_HOST
+        if (PortalCredentials.isUsableHost(defaultHost)) {
+            return "http://$defaultHost"
+        }
+        return ""
     }
 
     companion object {
         val DEFAULT_BASE_URL: String
-            get() = "http://${PortalCredentials.DEFAULT_HOST}"
+            get() = if (PortalCredentials.DEFAULT_HOST.isNotBlank()) {
+                "http://${PortalCredentials.DEFAULT_HOST}"
+            } else {
+                ""
+            }
         const val DEFAULT_SYNC_MONTH_COUNT = 5
         const val ANDROID_WECOM_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.5304.110 Mobile Safari/537.36 wxwork/5.0.13 MicroMessenger/6.2 Language/zh"

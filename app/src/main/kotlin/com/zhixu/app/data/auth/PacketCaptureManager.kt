@@ -14,7 +14,8 @@ data class CaptureProgressSnapshot(
     val hasSessionId: Boolean = false,
     val hasBearerToken: Boolean = false,
     val isComplete: Boolean = false,
-    val isLocallyExpired: Boolean = false
+    val isLocallyExpired: Boolean = false,
+    val detectedHost: String = ""
 )
 
 /**
@@ -22,39 +23,61 @@ data class CaptureProgressSnapshot(
  *
  * Security & privacy boundaries:
  * - Extracts ONLY the minimal portal session cookies (`.ASPXAUTH`, `ASP.NET_SessionId`) and
- *   `Authorization: Bearer` token belonging to `portal.example.edu.cn`.
+ *   `Authorization: Bearer` token belonging to the configured or dynamically discovered portal host.
  * - Ignores passwords, form bodies, and unrelated third-party traffic.
  * - Never writes captured values to logs; exposes only redacted [CaptureProgressSnapshot] to UI.
  * - Strictly separates packet capture completeness from server-side credential validity.
  */
 class PacketCaptureManager(
-    private val targetHost: String = PortalCredentials.DEFAULT_HOST
+    targetHost: String = PortalCredentials.DEFAULT_HOST
 ) {
+    private val configuredHost: String = PortalCredentials.normalizeHost(targetHost)
+    private val configuredBareHost: String = configuredHost.substringBefore(":")
     private val allowedCookieNames = setOf(".ASPXAUTH", "ASP.NET_SessionId")
     private val capturedCookies = ConcurrentHashMap<String, String>()
+    @Volatile private var activeHost: String = configuredHost
     @Volatile private var capturedBearer: String = ""
     @Volatile private var capturedScheme: String = "Bearer"
     @Volatile private var capturedSeenOn: String = ""
 
-    private val _snapshot = MutableStateFlow(CaptureProgressSnapshot())
+    private val _snapshot = MutableStateFlow(CaptureProgressSnapshot(detectedHost = activeHost))
     val snapshot: StateFlow<CaptureProgressSnapshot> = _snapshot.asStateFlow()
 
-    fun reset() {
+    fun reset(overrideHost: String? = null) {
         capturedCookies.clear()
         capturedBearer = ""
         capturedScheme = "Bearer"
         capturedSeenOn = ""
-        _snapshot.value = CaptureProgressSnapshot()
+        activeHost = PortalCredentials.normalizeHost(overrideHost ?: configuredHost)
+        _snapshot.value = CaptureProgressSnapshot(detectedHost = activeHost)
     }
 
     /**
-     * Ingests a captured [PortalCredentials] packet update emitted by the temporary loopback proxy,
-     * filters strictly to minimal required portal cookies & bearer token, updates the redacted
-     * UI snapshot, and returns a normalized [PortalCredentials] plus completeness flag.
+     * Ingests a captured [PortalCredentials] packet update emitted by the temporary loopback proxy
+     * or TUN traffic filter, filters strictly to minimal required portal cookies & bearer token,
+     * preserves the real observed host, updates the redacted UI snapshot, and returns a normalized
+     * [PortalCredentials] plus completeness flag.
      */
     fun ingestProxyPacket(raw: PortalCredentials): Pair<PortalCredentials, Boolean>? {
-        if (!raw.host.equals(targetHost, ignoreCase = true) && raw.host.isNotBlank()) {
-            return null
+        val incomingHost = PortalCredentials.normalizeHost(raw.host)
+        if (configuredHost.isNotEmpty() && incomingHost.isNotEmpty()) {
+            val incomingBare = incomingHost.substringBefore(":")
+            val matchesConfigured = incomingHost.equals(configuredHost, ignoreCase = true) ||
+                incomingBare.equals(configuredBareHost, ignoreCase = true)
+            if (!matchesConfigured) {
+                return null
+            }
+        }
+
+        if (incomingHost.isNotEmpty()) {
+            if (activeHost.isEmpty()) {
+                activeHost = incomingHost
+            } else if (!incomingHost.equals(activeHost, ignoreCase = true) &&
+                !incomingHost.substringBefore(":").equals(activeHost.substringBefore(":"), ignoreCase = true)
+            ) {
+                // Once locked to a real campus portal host in this session, ignore unrelated hosts
+                return null
+            }
         }
 
         var changed = false
@@ -89,6 +112,7 @@ class PacketCaptureManager(
 
         if (!changed) return null
 
+        val resolvedHost = incomingHost.ifBlank { activeHost }
         val hasAspx = capturedCookies.keys.any { it.equals(".ASPXAUTH", ignoreCase = true) }
         val hasSess = capturedCookies.keys.any { it.equals("ASP.NET_SessionId", ignoreCase = true) }
         val hasBearer = capturedBearer.isNotBlank()
@@ -101,14 +125,15 @@ class PacketCaptureManager(
             hasSessionId = hasSess,
             hasBearerToken = hasBearer,
             isComplete = isComplete,
-            isLocallyExpired = jwtExpired
+            isLocallyExpired = jwtExpired,
+            detectedHost = resolvedHost
         )
 
         val filteredCookieHeader = capturedCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val normalized = PortalCredentials(
             cookieHeader = filteredCookieHeader,
             bearerToken = capturedBearer,
-            host = targetHost,
+            host = resolvedHost,
             authScheme = capturedScheme,
             authSeenOn = capturedSeenOn
         )
@@ -116,29 +141,36 @@ class PacketCaptureManager(
     }
 
     /**
-     * Parses a fallback `cookies.json` payload (from `zx-portal-auth` / manual import) without
-     * relying on the temporary proxy.
+     * Parses a fallback `cookies.json` payload without relying on the temporary proxy.
      */
-    fun parseImportedJson(rawJson: String): Result<PortalCredentials> =
-        PortalCredentials.parseFromJson(rawJson)
+    fun parseImportedJson(rawJson: String, fallbackHost: String = activeHost): Result<PortalCredentials> =
+        PortalCredentials.parseFromJson(rawJson, fallbackHost = fallbackHost)
 
     /**
-     * Builds a sanitized [PortalCredentials] from fallback manual Cookie + Bearer inputs.
+     * Builds a sanitized [PortalCredentials] from fallback manual host + Cookie + Bearer inputs.
      */
-    fun buildManualCredentials(cookieHeader: String, bearerToken: String): Result<PortalCredentials> =
+    fun buildManualCredentials(
+        cookieHeader: String,
+        bearerToken: String,
+        host: String = activeHost
+    ): Result<PortalCredentials> =
         runCatching {
             val cleanCookie = cookieHeader.trim()
             val cleanBearer = bearerToken.trim()
                 .removePrefix("Bearer ")
                 .removePrefix("bearer ")
                 .trim()
+            val cleanHost = PortalCredentials.normalizeHost(host).ifBlank { activeHost }
             require(cleanCookie.isNotEmpty() || cleanBearer.isNotEmpty()) {
                 "请至少填写 Bearer Token 与 Cookie"
+            }
+            require(PortalCredentials.isUsableHost(cleanHost)) {
+                "请填写有效的校园门户域名（不要使用示例占位域名）"
             }
             PortalCredentials(
                 cookieHeader = cleanCookie,
                 bearerToken = cleanBearer,
-                host = targetHost
+                host = cleanHost
             )
         }
 }

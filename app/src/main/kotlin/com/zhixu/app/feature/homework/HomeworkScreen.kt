@@ -58,9 +58,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.homework.CollectionAttachmentItem
 import com.zhixu.app.data.homework.HomeworkAttachment
+import com.zhixu.app.data.homework.HomeworkCollection
 import com.zhixu.app.data.homework.HomeworkTask
 import com.zhixu.app.data.homework.LocalFileOpener
+import com.zhixu.app.data.homework.ResolveOpenUrlOutcome
 import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
@@ -84,6 +87,7 @@ private val BoardTypeTabs = listOf("作业", "考试")
 @Composable
 fun HomeworkScreen(
     viewModel: HomeworkViewModel,
+    onOpenAttachmentDocumentReader: ((HomeworkCollection, CollectionAttachmentItem) -> Unit)? = null,
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
@@ -96,6 +100,7 @@ fun HomeworkScreen(
     val allTasks by viewModel.tasks.collectAsState()
     val uiState by viewModel.uiState.collectAsState()
     val localFiles by viewModel.localFiles.collectAsState()
+    val homeworkCollections by viewModel.homeworkCollections.collectAsState()
     val downloadStates by viewModel.downloadStates.collectAsState()
 
     // Reset filter to 「未完成」 strictly on every entry into the Homework page (never on recomposition/refresh)
@@ -126,6 +131,41 @@ fun HomeworkScreen(
     val hasActiveFilter = selectedStatus != null || selectedSubject != null
 
     var previewAttachmentPair by remember { mutableStateOf<Pair<HomeworkTask, HomeworkAttachment>?>(null) }
+    var openingTaskKey by remember { mutableStateOf<String?>(null) }
+    var openUrlFailureState by remember { mutableStateOf<Pair<HomeworkTask, String>?>(null) }
+
+    fun launchFreshHomeworkPage(task: HomeworkTask) {
+        if (openingTaskKey == task.key) return
+        openingTaskKey = task.key
+        openUrlFailureState = null
+        scope.launch {
+            try {
+                when (val outcome = viewModel.resolveOpenUrlResult(task.key)) {
+                    is ResolveOpenUrlOutcome.Ready -> {
+                        ChaoxingWebActivity.open(
+                            context = context,
+                            url = outcome.url,
+                            title = task.title,
+                            taskKey = task.key,
+                            taskTitle = task.title,
+                            courseId = task.courseId,
+                            courseName = task.courseName,
+                            subjectCode = task.subject.code
+                        )
+                    }
+                    is ResolveOpenUrlOutcome.AuthRequired -> {
+                        Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                        viewModel.setShowLoginSheet(true)
+                    }
+                    is ResolveOpenUrlOutcome.Incomplete -> {
+                        openUrlFailureState = task to outcome.message
+                    }
+                }
+            } finally {
+                openingTaskKey = null
+            }
+        }
+    }
 
     val workTasks = remember(allTasks) { allTasks.filter { it.task.type == TaskType.WORK } }
     val examTasks = remember(allTasks) { allTasks.filter { it.task.type == TaskType.EXAM } }
@@ -501,16 +541,22 @@ fun HomeworkScreen(
                                     viewModel.ensureTaskDetailsLoaded(key, forceRefresh = true)
                                 },
                                 onJumpChaoxing = {
-                                    scope.launch {
-                                        val openUrl = viewModel.resolveOpenUrl(key)
-                                        ChaoxingWebActivity.open(context, openUrl, entry.task.title)
-                                    }
+                                    launchFreshHomeworkPage(entry.task)
                                 },
                                 onAttachmentClick = { att ->
                                     previewAttachmentPair = entry.task to att
                                 },
                                 onPreviewAttachment = { att ->
-                                    ChaoxingWebActivity.open(context, att.url, att.name)
+                                    ChaoxingWebActivity.open(
+                                        context = context,
+                                        url = att.url,
+                                        title = att.name,
+                                        taskKey = entry.task.key,
+                                        taskTitle = entry.task.title,
+                                        courseId = entry.task.courseId,
+                                        courseName = entry.task.courseName,
+                                        subjectCode = entry.task.subject.code
+                                    )
                                 },
                                 onDownloadAttachment = { att ->
                                     viewModel.downloadAttachment(entry.task, att)
@@ -538,18 +584,23 @@ fun HomeworkScreen(
             }
         }
 
-        // Attachment Capsule Dialog (supports Open Local File / Save to Files / Online Preview)
+        // Attachment Capsule Dialog (supports Open Preview Image / Save Preview Image / Online Preview)
         val activePair = previewAttachmentPair
         val activeTask = activePair?.first
         val activeAttachment = activePair?.second
-        val savedMatch = activeAttachment?.let { viewModel.findMatchingSavedFile(it, localFiles) }
+        val savedPreviewFiles = activeAttachment?.let { viewModel.findMatchingPreviewFiles(it, localFiles) }.orEmpty()
+        val savedMatch = savedPreviewFiles.firstOrNull()
 
         OverlayDialog(
             title = activeAttachment?.name ?: "附件详情",
             summary = listOfNotNull(
                 activeAttachment?.fileType?.badge,
                 activeAttachment?.sizeText,
-                if (savedMatch != null) "已保存到文件" else null
+                when {
+                    savedPreviewFiles.size > 1 -> "已保存 ${savedPreviewFiles.size} 页预览图"
+                    savedMatch != null -> "已保存预览图"
+                    else -> null
+                }
             ).joinToString(" · ").ifBlank { "学习通作业附件" },
             show = activeAttachment != null,
             onDismissRequest = { previewAttachmentPair = null }
@@ -558,9 +609,9 @@ fun HomeworkScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (savedMatch != null) {
-                            "该附件已保存到本地「文件」中，可直接离线打开，也可在学习通中在线预览。"
+                            "该附件的预览图已保存到「文件」中（关联课程：${activeTask.courseName.ifBlank { "未分组" }}），可直接离线查看，也可在学习通中在线预览。"
                         } else {
-                            "可将附件主动解析并下载保存到应用「文件」管理页，或在应用内学习通页面在线预览。"
+                            "点击「保存预览图」将通过附件预览地址获取真实预览图片并保存至「文件」模块，自动关联当前课程与作业。"
                         },
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
@@ -576,38 +627,95 @@ fun HomeworkScreen(
                                 val u = activeAttachment.url
                                 val n = activeAttachment.name
                                 previewAttachmentPair = null
-                                ChaoxingWebActivity.open(context, u, n)
+                                ChaoxingWebActivity.open(
+                                    context = context,
+                                    url = u,
+                                    title = n,
+                                    taskKey = activeTask.key,
+                                    taskTitle = activeTask.title,
+                                    courseId = activeTask.courseId,
+                                    courseName = activeTask.courseName,
+                                    subjectCode = activeTask.subject.code
+                                )
                             },
                             modifier = Modifier.weight(1f)
                         )
                         if (savedMatch != null) {
                             TextButton(
-                                text = "打开本地文件",
+                                text = if (savedPreviewFiles.size > 1) "连续阅读 (${savedPreviewFiles.size} 页)" else "查看预览图",
                                 colors = ButtonDefaults.textButtonColorsPrimary(),
                                 onClick = {
                                     previewAttachmentPair = null
-                                    LocalFileOpener.open(context, savedMatch).onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            err.message ?: "未找到可打开此文件的应用",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
+                                    val matchingCol = homeworkCollections.firstOrNull { it.taskKey == activeTask.key }
+                                    val matchingColAtt = matchingCol?.attachments?.firstOrNull { colAtt ->
+                                        (!activeAttachment.objectId.isNullOrBlank() && colAtt.objectId == activeAttachment.objectId) ||
+                                            colAtt.attachmentId == activeAttachment.id
+                                    }
+                                    if (matchingCol != null && matchingColAtt != null && matchingColAtt.pages.isNotEmpty() && onOpenAttachmentDocumentReader != null) {
+                                        onOpenAttachmentDocumentReader(matchingCol, matchingColAtt)
+                                    } else {
+                                        LocalFileOpener.open(context, savedMatch).onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: "未找到可打开此预览图的应用",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
                                 },
                                 modifier = Modifier.weight(1f)
                             )
                         } else {
                             TextButton(
-                                text = "保存到文件",
+                                text = "保存预览图",
                                 colors = ButtonDefaults.textButtonColorsPrimary(),
                                 onClick = {
                                     previewAttachmentPair = null
                                     viewModel.downloadAttachment(activeTask, activeAttachment)
-                                    Toast.makeText(context, "开始解析并保存附件…", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "正在获取并保存附件预览图…", Toast.LENGTH_SHORT).show()
                                 },
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                    }
+                }
+            }
+        }
+        // URL Re-Fetch Failure & Retry Dialog (never silently fails or infinitely loops)
+        val failedOpen = openUrlFailureState
+        OverlayDialog(
+            title = "未能获取作业有效链接",
+            summary = failedOpen?.first?.title.orEmpty(),
+            show = failedOpen != null,
+            onDismissRequest = { openUrlFailureState = null }
+        ) {
+            if (failedOpen != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = failedOpen.second,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TextButton(
+                            text = "取消",
+                            onClick = { openUrlFailureState = null },
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            text = "重新获取并重试",
+                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            onClick = {
+                                val retryTask = failedOpen.first
+                                openUrlFailureState = null
+                                launchFreshHomeworkPage(retryTask)
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }

@@ -301,13 +301,64 @@ class UiTransitionUnitTest {
             PortalCredentials(
                 cookieHeader = ".ASPXAUTH=SECRET_A; TRACKER=999; ASP.NET_SessionId=SECRET_S",
                 bearerToken = "Bearer SECRET_BEARER_XYZ",
-                host = "portal.example.edu.cn"
+                host = "zx.campus-demo.test"
             )
         )
         assertNotNull(step1)
         val (cred, complete) = step1!!
         assertTrue(complete)
+        assertEquals("zx.campus-demo.test", cred.host)
+        assertEquals("zx.campus-demo.test", manager.snapshot.value.detectedHost)
         assertFalse(cred.cookieHeader.contains("TRACKER"))
         assertFalse(manager.snapshot.value.toString().contains("SECRET_A"))
+    }
+
+    @Test
+    fun vpnTargetTrafficFilter_autoDiscoveryMode_discoversPortalFromOAuthResponseAndApiRequest() {
+        val filter = TargetTrafficFilter("")
+        assertFalse("HTTPS port 443 must never be inspected in auto-discovery", filter.isCandidatePlaintextHttp("10.0.0.1", 443))
+        assertTrue("HTTP port 80 is candidate in auto-discovery", filter.isCandidatePlaintextHttp("10.0.0.1", 80))
+
+        // 1. Unrelated site with Authorization header must NOT match or lock host
+        val unrelated = "GET /v1/profile HTTP/1.1\r\nHost: api.other-service.test\r\nAuthorization: Bearer OTHER\r\n\r\n"
+            .toByteArray(Charsets.ISO_8859_1)
+        val unrelatedRes = filter.inspectHttpRequestDetailed(unrelated)
+        assertFalse(unrelatedRes.hostMatched)
+        assertNull(unrelatedRes.credentials)
+        assertEquals("", filter.currentMatchedHost())
+
+        // 2. Fresh OAuth callback response with Set-Cookie: .ASPXAUTH locks real portal host
+        val callbackReq = "GET /Login/WxCallback?code=abc HTTP/1.1\r\nHost: zx.campus-demo.test\r\n\r\n"
+            .toByteArray(Charsets.ISO_8859_1)
+        val callbackReqRes = filter.inspectHttpRequestDetailed(callbackReq)
+        assertEquals("zx.campus-demo.test", callbackReqRes.observedHost)
+
+        val callbackResp = (
+            "HTTP/1.1 302 Found\r\n" +
+                "Set-Cookie: .ASPXAUTH=FRESH_OAUTH_COOKIE; path=/; HttpOnly\r\n" +
+                "Set-Cookie: ASP.NET_SessionId=FRESH_SESS_ID; path=/\r\n\r\n"
+            ).toByteArray(Charsets.ISO_8859_1)
+        val respCred = filter.inspectHttpResponse(
+            payload = callbackResp,
+            sessionHost = callbackReqRes.observedHost,
+            alreadyConfirmedTarget = callbackReqRes.hostMatched
+        )
+        assertNotNull(respCred)
+        assertEquals("zx.campus-demo.test", respCred!!.host)
+        assertEquals("zx.campus-demo.test", filter.currentMatchedHost())
+        assertTrue(respCred.cookieHeader.contains(".ASPXAUTH=FRESH_OAUTH_COOKIE"))
+
+        // 3. Subsequent calendar API request to discovered host extracts Bearer token with real host
+        val apiReq = (
+            "GET /api/Sch/GetMyEvents?year=2026&month=12 HTTP/1.1\r\n" +
+                "Host: zx.campus-demo.test\r\n" +
+                "Authorization: Bearer PORTAL_JWT_999\r\n\r\n"
+            ).toByteArray(Charsets.ISO_8859_1)
+        val apiRes = filter.inspectHttpRequestDetailed(apiReq)
+        assertTrue(apiRes.hostMatched)
+        val apiCred = apiRes.credentials
+        assertNotNull(apiCred)
+        assertEquals("zx.campus-demo.test", apiCred!!.host)
+        assertEquals("PORTAL_JWT_999", apiCred.bearerToken)
     }
 }

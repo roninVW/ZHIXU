@@ -47,7 +47,7 @@ class ChaoxingHttp(
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Accept-Encoding", "identity")
             .header("Referer", referer)
-        if (cookie.isNotEmpty()) {
+        if (cookie.isNotEmpty() && ChaoxingCookieVault.isAllowedCookieTarget(url)) {
             builder.header("Cookie", cookie)
         }
         client.newCall(builder.build()).execute().use { resp ->
@@ -79,7 +79,7 @@ class ChaoxingHttp(
             .header("Accept", "*/*")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header("Referer", referer)
-        if (cookie.isNotEmpty()) {
+        if (cookie.isNotEmpty() && ChaoxingCookieVault.isAllowedCookieTarget(url)) {
             builder.header("Cookie", cookie)
         }
         return client.newCall(builder.build())
@@ -99,7 +99,9 @@ class ChaoxingHttp(
             .head()
             .header("User-Agent", DESKTOP_UA)
             .header("Referer", referer)
-        if (cookie.isNotEmpty()) headBuilder.header("Cookie", cookie)
+        if (cookie.isNotEmpty() && ChaoxingCookieVault.isAllowedCookieTarget(url)) {
+            headBuilder.header("Cookie", cookie)
+        }
         runCatching {
             client.newCall(headBuilder.build()).execute().use { resp ->
                 if (resp.code in 200..399) {
@@ -134,7 +136,7 @@ class ChaoxingHttp(
             .header("User-Agent", MOBILE_UA)
             .header("Accept", "image/*,*/*;q=0.8")
             .header("Referer", referer)
-        if (cookie.isNotEmpty()) {
+        if (cookie.isNotEmpty() && ChaoxingCookieVault.isAllowedCookieTarget(url)) {
             builder.header("Cookie", cookie)
         }
         runCatching {
@@ -163,6 +165,17 @@ class ChaoxingHttp(
             .callTimeout(40, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addNetworkInterceptor { chain ->
+                val req = chain.request()
+                val sanitized = if (req.header("Cookie") != null &&
+                    !ChaoxingCookieVault.isAllowedCookieTarget(req.url.toString())
+                ) {
+                    req.newBuilder().removeHeader("Cookie").build()
+                } else {
+                    req
+                }
+                chain.proceed(sanitized)
+            }
             .build()
     }
 }

@@ -1,6 +1,8 @@
 package com.zhixu.app.feature.homework
 
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -25,10 +27,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhixu.app.data.homework.ChaoxingHttp
+import com.zhixu.app.data.homework.LocalSavedFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Text
@@ -72,6 +76,43 @@ class ChaoxingImageLoader(private val http: ChaoxingHttp) {
             cache.put(key, decoded)
         }
         return decoded
+    }
+
+    suspend fun loadContentUri(context: Context, uriString: String, maxDimLimit: Int = 720): ImageBitmap? {
+        if (uriString.isBlank()) return null
+        val key = "uri:$uriString:$maxDimLimit"
+        cache.get(key)?.let { return it }
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val uri = Uri.parse(uriString)
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+                if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
+                val maxDim = maxOf(opts.outWidth, opts.outHeight)
+                var sample = 1
+                while (maxDim / sample > maxDimLimit) sample *= 2
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOpts)?.asImageBitmap()
+                }
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            cache.put(key, decoded)
+        }
+        return decoded
+    }
+
+    suspend fun loadSavedFile(context: Context, savedFile: LocalSavedFile, maxDimLimit: Int = 720): ImageBitmap? {
+        return if (savedFile.contentUri.isNotBlank()) {
+            loadContentUri(context, savedFile.contentUri, maxDimLimit)
+        } else if (savedFile.localPath.isNotBlank()) {
+            loadLocalFile(savedFile.localPath, maxDimLimit)
+        } else {
+            null
+        }
     }
 
     private suspend fun decodeSampledBitmap(bytes: ByteArray, maxDimLimit: Int): ImageBitmap? =
@@ -185,12 +226,18 @@ fun LocalFileImageThumbnail(
     localPath: String,
     loader: ChaoxingImageLoader,
     size: Dp = 40.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    contentUri: String = ""
 ) {
-    var bitmap by remember(localPath) { mutableStateOf<ImageBitmap?>(null) }
+    val context = LocalContext.current
+    var bitmap by remember(localPath, contentUri) { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(localPath) {
-        bitmap = loader.loadLocalFile(localPath, maxDimLimit = 360)
+    LaunchedEffect(localPath, contentUri) {
+        bitmap = if (contentUri.isNotBlank()) {
+            loader.loadContentUri(context, contentUri, maxDimLimit = 360)
+        } else {
+            loader.loadLocalFile(localPath, maxDimLimit = 360)
+        }
     }
 
     val loaded = bitmap

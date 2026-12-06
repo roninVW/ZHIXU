@@ -75,6 +75,8 @@ fun ScheduleScreen(
     onOpenCourseEditor: (CourseEditorDraft) -> Unit = {},
     onOpenTimeConfig: () -> Unit = {},
     onOpenTeachingWeekPicker: () -> Unit = {},
+    onOpenReminderSheet: () -> Unit = {},
+    onOpenSystemCalendarSheet: () -> Unit = {},
     onPersistTimeConfig: () -> Unit,
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
@@ -189,6 +191,8 @@ fun ScheduleScreen(
                     "设置当前教学周",
                     "课程时间配置",
                     "授权与课表同步",
+                    "课前上课提醒",
+                    "写入系统日历",
                     if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名"
                 )
                 OverlayListPopup(
@@ -201,7 +205,7 @@ fun ScheduleScreen(
                             val isSelected = when (idx) {
                                 0 -> appState.scheduleViewMode == ScheduleViewMode.WeeklyCalendar
                                 1 -> appState.scheduleViewMode == ScheduleViewMode.Traditional
-                                6 -> showTeacherOnCards
+                                8 -> showTeacherOnCards
                                 else -> false
                             }
                             DropdownImpl(
@@ -232,7 +236,9 @@ fun ScheduleScreen(
                                         3 -> onOpenTeachingWeekPicker()
                                         4 -> onOpenTimeConfig()
                                         5 -> onOpenAuthSheet()
-                                        6 -> showTeacherOnCards = !showTeacherOnCards
+                                        6 -> onOpenReminderSheet()
+                                        7 -> onOpenSystemCalendarSheet()
+                                        8 -> showTeacherOnCards = !showTeacherOnCards
                                     }
                                 }
                             )

@@ -1,19 +1,26 @@
 package com.zhixu.app.feature.homework
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.zhixu.app.data.homework.AttachmentDownloadOutcome
 import com.zhixu.app.data.homework.AttachmentDownloadProgress
 import com.zhixu.app.data.homework.AttachmentDownloadState
 import com.zhixu.app.data.homework.AttachmentFileType
-import com.zhixu.app.data.homework.ChaoxingAttachmentResolver
 import com.zhixu.app.data.homework.ChaoxingAuthExpiredException
 import com.zhixu.app.data.homework.ChaoxingCookieVault
 import com.zhixu.app.data.homework.ChaoxingHttp
+import com.zhixu.app.data.homework.ChaoxingPreviewImageSaver
 import com.zhixu.app.data.homework.ChaoxingSource
+import com.zhixu.app.data.homework.CollectionAttachmentItem
+import com.zhixu.app.data.homework.CollectionPreviewPage
+import com.zhixu.app.data.homework.CourseAssociationOption
 import com.zhixu.app.data.homework.HomeworkAttachment
-import com.zhixu.app.data.homework.HomeworkAttachmentDownloader
+import com.zhixu.app.data.homework.HomeworkCollection
 import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.homework.HomeworkQuestion
 import com.zhixu.app.data.homework.HomeworkSyncEngine
@@ -21,12 +28,17 @@ import com.zhixu.app.data.homework.HomeworkSyncScope
 import com.zhixu.app.data.homework.HomeworkTask
 import com.zhixu.app.data.homework.HomeworkTaskEntity
 import com.zhixu.app.data.homework.HomeworkTaskWithDetails
+import com.zhixu.app.data.homework.LocalFileOrigin
 import com.zhixu.app.data.homework.LocalSavedFile
+import com.zhixu.app.data.homework.PreviewImageSaveOutcome
 import com.zhixu.app.data.homework.QuestionOption
 import com.zhixu.app.data.homework.QuestionType
+import com.zhixu.app.data.homework.ResolveOpenUrlOutcome
 import com.zhixu.app.data.homework.Subject
+import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
+import com.zhixu.app.data.homework.normalizeCourseLinkKey
 import com.zhixu.app.data.homework.toDomain
 import com.zhixu.app.data.homework.toEntity
 import kotlinx.coroutines.CancellationException
@@ -44,6 +56,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 data class HomeworkBoardUiState(
@@ -78,12 +91,16 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
     private val http = ChaoxingHttp(cookieProvider = { vault.getCookie() })
     private val source = ChaoxingSource(http)
     private val syncEngine = HomeworkSyncEngine(source, dao)
-    private val attachmentResolver = ChaoxingAttachmentResolver(http)
-    private val attachmentDownloader = HomeworkAttachmentDownloader(
-        storageDir = HomeworkAttachmentDownloader.attachmentsDirectory(application),
+    private val previewImageSaver = ChaoxingPreviewImageSaver(
+        storageDir = ChaoxingPreviewImageSaver.previewImagesDirectory(application),
         http = http,
-        resolver = attachmentResolver,
-        dao = dao
+        dao = dao,
+        webViewFallback = ChaoxingPreviewImageSaver.createAndroidWebViewFallback(
+            context = application,
+            cookieProvider = { vault.getCookie() },
+            http = http
+        ),
+        bitmapValidator = ChaoxingPreviewImageSaver::defaultAndroidBitmapValidator
     )
 
     val imageLoader = ChaoxingImageLoader(http)
@@ -125,9 +142,50 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         initialValue = emptyList()
     )
 
-    /** Persistent downloaded homework attachments shown in both Homework Details and Files page. */
+    /** Persistent saved preview images & SAF local files shown in Files and Course Detail. */
     val localFiles: StateFlow<List<LocalSavedFile>> = dao.observeLocalFiles()
         .map { list -> list.map { it.toDomain() } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    /** Per-homework Collections grouping attachments & ordered preview pages. */
+    val homeworkCollections: StateFlow<List<HomeworkCollection>> = combine(
+        dao.observeHomeworkCollections(),
+        dao.observeAllCollectionAttachments(),
+        dao.observeAllCollectionPreviewPages()
+    ) { colEntities, attEntities, pageEntities ->
+        val pagesByAtt = pageEntities.groupBy { it.collectionAttachmentId }
+            .mapValues { (_, list) -> list.map { it.toDomain() }.sortedBy { it.pageIndex } }
+        val attsByCol = attEntities.groupBy { it.collectionId }
+            .mapValues { (_, list) ->
+                list.map { it.toDomain(pagesByAtt[it.collectionAttachmentId].orEmpty()) }
+                    .sortedWith(compareBy<CollectionAttachmentItem> { it.orderIndex }.thenBy { it.createdAt })
+            }
+        colEntities.map { col ->
+            col.toDomain(attsByCol[col.collectionId].orEmpty())
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyList()
+    )
+
+    /** Chaoxing courses available for file-to-course association (merged with Schedule courses in UI). */
+    val chaoxingCourseOptions: StateFlow<List<CourseAssociationOption>> = dao.observeCourses()
+        .map { list ->
+            list.filter { it.name.isNotBlank() }
+                .map {
+                    CourseAssociationOption(
+                        courseId = it.id,
+                        courseName = it.name,
+                        subjectCode = it.subject.ifBlank { SubjectClassifier.classify(it.name).code }
+                    )
+                }
+                .distinctBy { it.matchKey }
+        }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
@@ -355,6 +413,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 val parsed = source.fetchTaskFullDetails(current.task)
                 val existing = dao.getTask(taskKey)
                 if (existing != null) {
+                    val wp = parsed.workParams
                     val updated = existing.copy(
                         dueAt = parsed.dueAt ?: existing.dueAt,
                         startAt = parsed.startAt ?: existing.startAt,
@@ -364,7 +423,12 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                         requirementsSummary = parsed.requirementsSummary.ifBlank { existing.requirementsSummary },
                         questionCount = if (parsed.questions.isNotEmpty()) parsed.questions.size else existing.questionCount,
                         detailFetchedAt = System.currentTimeMillis(),
-                        updatedAt = System.currentTimeMillis()
+                        updatedAt = System.currentTimeMillis(),
+                        cpi = wp?.cpi?.ifBlank { null } ?: existing.cpi,
+                        workId = wp?.workId?.ifBlank { null } ?: existing.workId,
+                        workAnswerId = wp?.workAnswerId?.ifBlank { null } ?: existing.workAnswerId,
+                        oldWorkId = wp?.oldWorkId?.ifBlank { null } ?: existing.oldWorkId,
+                        workEnc = wp?.enc?.ifBlank { null } ?: existing.workEnc
                     )
                     dao.upsertTasks(listOf(updated))
                 }
@@ -388,8 +452,10 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Explicitly triggered by user tapping "保存到文件" on a single attachment.
-     * Never auto-downloads during sync and never fabricates download success for demo/preview-only links.
+     * Explicitly triggered by user tapping「保存预览图」on a single attachment.
+     * Fetches real preview images from `ananas/modules/pub/preview.html?objectid=...` (never
+     * downloading raw DOCX/PDF as preview images or saving HTML error pages), validates image
+     * bytes, deduplicates by objectId, and saves into Files with course & homework linkage.
      */
     fun downloadAttachment(task: HomeworkTask, attachment: HomeworkAttachment) {
         if (task.isPreviewDemo) {
@@ -397,7 +463,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 AttachmentDownloadProgress(
                     attachmentId = attachment.id,
                     state = AttachmentDownloadState.FAILED,
-                    message = "当前为离线示例，请先登录学习通后再下载真实附件"
+                    message = "当前为离线示例，请先登录学习通后再保存真实附件预览图"
                 )
             )
             return
@@ -408,7 +474,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 AttachmentDownloadProgress(
                     attachmentId = attachment.id,
                     state = AttachmentDownloadState.FAILED,
-                    message = "请先登录学习通后再下载附件"
+                    message = "请先登录学习通后再保存预览图"
                 )
             )
             return
@@ -419,40 +485,50 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
             AttachmentDownloadProgress(
                 attachmentId = attachment.id,
                 state = AttachmentDownloadState.QUEUED,
-                message = "等待解析附件地址…"
+                message = "正在准备获取附件预览图…"
             )
         )
 
         val job = viewModelScope.launch {
             try {
-                val outcome = attachmentDownloader.download(
+                val outcome = previewImageSaver.savePreviewImages(
                     task = task,
                     attachment = attachment,
-                    onProgress = { done, total ->
+                    onProgress = { stageText, donePages, totalPages ->
                         updateDownloadState(
                             AttachmentDownloadProgress(
                                 attachmentId = attachment.id,
                                 state = AttachmentDownloadState.DOWNLOADING,
-                                downloadedBytes = done,
-                                totalBytes = total
+                                downloadedBytes = donePages.toLong(),
+                                totalBytes = totalPages.toLong().coerceAtLeast(1L),
+                                message = stageText
                             )
                         )
                     }
                 )
                 when (outcome) {
-                    is AttachmentDownloadOutcome.Saved -> {
+                    is PreviewImageSaveOutcome.Saved -> {
+                        val firstFile = outcome.files.first()
+                        val pageCount = outcome.files.size
+                        val totalSize = outcome.files.sumOf { it.sizeBytes }
+                        val msg = when {
+                            outcome.alreadyExisted && pageCount > 1 -> "预览图已保存在「文件」（共 $pageCount 页）"
+                            outcome.alreadyExisted -> "预览图已保存在「文件」中"
+                            pageCount > 1 -> "已保存全部 $pageCount 页预览图到「文件」"
+                            else -> "已保存预览图到「文件」"
+                        }
                         updateDownloadState(
                             AttachmentDownloadProgress(
                                 attachmentId = attachment.id,
                                 state = if (outcome.alreadyExisted) AttachmentDownloadState.ALREADY_EXISTS else AttachmentDownloadState.COMPLETED,
-                                downloadedBytes = outcome.file.sizeBytes,
-                                totalBytes = outcome.file.sizeBytes,
-                                message = if (outcome.alreadyExisted) "文件已保存在「文件」中" else "已保存到「文件」",
-                                localFileId = outcome.file.localFileId
+                                downloadedBytes = totalSize,
+                                totalBytes = totalSize,
+                                message = msg,
+                                localFileId = firstFile.localFileId
                             )
                         )
                     }
-                    is AttachmentDownloadOutcome.AuthRequired -> {
+                    is PreviewImageSaveOutcome.AuthRequired -> {
                         _uiState.value = _uiState.value.copy(needLogin = true)
                         updateDownloadState(
                             AttachmentDownloadProgress(
@@ -462,7 +538,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                             )
                         )
                     }
-                    is AttachmentDownloadOutcome.Failed -> {
+                    is PreviewImageSaveOutcome.Failed -> {
                         updateDownloadState(
                             AttachmentDownloadProgress(
                                 attachmentId = attachment.id,
@@ -471,12 +547,12 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                             )
                         )
                     }
-                    AttachmentDownloadOutcome.Cancelled -> {
+                    PreviewImageSaveOutcome.Cancelled -> {
                         updateDownloadState(
                             AttachmentDownloadProgress(
                                 attachmentId = attachment.id,
                                 state = AttachmentDownloadState.IDLE,
-                                message = "已取消下载"
+                                message = "已取消保存预览图"
                             )
                         )
                     }
@@ -486,7 +562,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                     AttachmentDownloadProgress(
                         attachmentId = attachment.id,
                         state = AttachmentDownloadState.IDLE,
-                        message = "已取消下载"
+                        message = "已取消保存预览图"
                     )
                 )
             } finally {
@@ -496,7 +572,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         activeDownloadJobs[attachment.id] = job
     }
 
-    /** Saves all currently unsaved attachments of a homework task upon explicit user tap. */
+    /** Saves preview images for all currently unsaved attachments of a homework task. */
     fun downloadAllAttachments(task: HomeworkTask, attachments: List<HomeworkAttachment>) {
         val savedNow = localFiles.value
         attachments.forEach { att ->
@@ -508,7 +584,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                     AttachmentDownloadProgress(
                         attachmentId = att.id,
                         state = AttachmentDownloadState.ALREADY_EXISTS,
-                        message = "文件已存在"
+                        message = "预览图已存在"
                     )
                 )
             }
@@ -516,7 +592,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun cancelAttachmentDownload(attachmentId: String) {
-        attachmentDownloader.cancel(attachmentId)
+        previewImageSaver.cancel(attachmentId)
         activeDownloadJobs.remove(attachmentId)?.cancel()
         updateDownloadState(
             AttachmentDownloadProgress(
@@ -526,12 +602,335 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    /** Deletes a downloaded attachment from disk and Room — ONLY when explicitly requested in Files. */
+    /**
+     * Imports a user-selected device document via Storage Access Framework (`ACTION_OPEN_DOCUMENT`),
+     * persists URI read permission across restarts, deduplicates by URI, and stores course linkage.
+     */
+    suspend fun addLocalSafFile(
+        context: Context,
+        uri: Uri,
+        course: CourseAssociationOption?,
+        subjectCode: String = "",
+        homeworkTaskKey: String = "",
+        homeworkTaskTitle: String = ""
+    ): Result<Pair<LocalSavedFile, Boolean>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cr = context.applicationContext.contentResolver
+            runCatching {
+                cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val effectiveSubject = subjectCode.ifBlank {
+                course?.subjectCode.orEmpty().ifBlank {
+                    course?.courseName?.takeIf { it.isNotBlank() }?.let { SubjectClassifier.classify(it).code }.orEmpty()
+                }
+            }
+            val uriStr = uri.toString()
+            val existing = dao.findLocalFileByContentUri(uriStr)
+            if (existing != null) {
+                val targetCourseId = course?.courseId ?: existing.courseId
+                val targetCourseName = course?.courseName ?: existing.courseName
+                val targetKey = normalizeCourseLinkKey(targetCourseName)
+                val targetSubj = effectiveSubject.ifBlank { existing.subjectCode }
+                val targetTaskKey = homeworkTaskKey.ifBlank { existing.taskKey }
+                val targetTaskTitle = homeworkTaskTitle.ifBlank { existing.taskTitle }
+                dao.updateLocalFileAssociations(
+                    localFileId = existing.localFileId,
+                    courseId = targetCourseId,
+                    courseName = targetCourseName,
+                    linkedCourseKey = targetKey,
+                    subjectCode = targetSubj,
+                    taskKey = targetTaskKey,
+                    taskTitle = targetTaskTitle
+                )
+                val updated = existing.copy(
+                    courseId = targetCourseId,
+                    courseName = targetCourseName,
+                    linkedCourseKey = targetKey,
+                    subjectCode = targetSubj,
+                    taskKey = targetTaskKey,
+                    taskTitle = targetTaskTitle
+                )
+                return@runCatching updated.toDomain() to true
+            }
+
+            var displayName = ""
+            var sizeBytes = 0L
+            runCatching {
+                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) displayName = cursor.getString(nameIdx).orEmpty()
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+            val mimeType = cr.getType(uri).orEmpty().ifBlank { "application/octet-stream" }
+            if (displayName.isBlank()) {
+                displayName = uri.lastPathSegment?.substringAfterLast('/')?.trim().orEmpty().ifBlank { "本地文件" }
+            }
+            val fileType = AttachmentFileType.fromFileNameOrMime(displayName, mimeType)
+            val courseId = course?.courseId.orEmpty()
+            val courseName = course?.courseName.orEmpty()
+            val saved = LocalSavedFile(
+                localFileId = "saf_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+                attachmentId = "",
+                objectId = null,
+                sourceUrl = "",
+                resolvedDownloadUrl = "",
+                fileName = displayName,
+                localPath = "",
+                fileType = fileType,
+                mimeType = mimeType,
+                sizeBytes = sizeBytes.coerceAtLeast(0L),
+                sha256 = "",
+                taskKey = homeworkTaskKey,
+                taskTitle = homeworkTaskTitle,
+                courseId = courseId,
+                courseName = courseName,
+                savedAt = System.currentTimeMillis(),
+                downloadState = AttachmentDownloadState.COMPLETED,
+                contentUri = uriStr,
+                fileOrigin = LocalFileOrigin.LOCAL_SAF,
+                originalFileName = displayName,
+                originalFileType = fileType.wire,
+                previewPageIndex = 0,
+                previewPageCount = 0,
+                linkedCourseKey = normalizeCourseLinkKey(courseName),
+                subjectCode = effectiveSubject,
+                collectionId = ""
+            )
+            dao.upsertLocalFile(saved.toEntity())
+            saved to false
+        }
+    }
+
+    /** Updates course, subject, and optional homework linkage for a local file without duplicating files. */
+    fun updateLocalFileAssociations(
+        localFileId: String,
+        course: CourseAssociationOption?,
+        subjectCode: String = "",
+        homeworkTaskKey: String = "",
+        homeworkTaskTitle: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val courseId = course?.courseId.orEmpty()
+            val courseName = course?.courseName.orEmpty()
+            val linkedKey = normalizeCourseLinkKey(courseName)
+            val effectiveSubject = subjectCode.ifBlank {
+                course?.subjectCode.orEmpty().ifBlank {
+                    course?.courseName?.takeIf { it.isNotBlank() }?.let { SubjectClassifier.classify(it).code }.orEmpty()
+                }
+            }
+            dao.updateLocalFileAssociations(
+                localFileId = localFileId,
+                courseId = courseId,
+                courseName = courseName,
+                linkedCourseKey = linkedKey,
+                subjectCode = effectiveSubject,
+                taskKey = homeworkTaskKey,
+                taskTitle = homeworkTaskTitle
+            )
+        }
+    }
+
+    /** Updates or clears the course association of any file in Files (SAF local file or preview image). */
+    fun updateLocalFileCourseAssociation(localFileId: String, course: CourseAssociationOption?) {
+        updateLocalFileAssociations(localFileId = localFileId, course = course)
+    }
+
+    /**
+     * Deletes a single preview page from its attachment, clearly distinguishing between:
+     * - [deleteLocalDiskFile] = false: removes ONLY the in-app record.
+     * - [deleteLocalDiskFile] = true: deletes BOTH the local disk image file AND the in-app record.
+     */
+    fun deletePreviewPage(
+        page: CollectionPreviewPage,
+        deleteLocalDiskFile: Boolean,
+        onComplete: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (deleteLocalDiskFile && page.localPath.isNotBlank()) {
+                runCatching { File(page.localPath).takeIf { it.exists() }?.delete() }
+            }
+            dao.deleteCollectionPreviewPageById(page.pageId)
+            if (page.localFileId.isNotBlank()) {
+                dao.deleteLocalFileById(page.localFileId)
+            }
+            val remaining = dao.getPagesForCollectionAttachment(page.collectionAttachmentId)
+            if (remaining.isEmpty()) {
+                dao.deleteCollectionAttachmentById(page.collectionAttachmentId)
+                val remainingAtts = dao.getCollectionAttachments(page.collectionId)
+                if (remainingAtts.isEmpty()) {
+                    dao.deleteHomeworkCollectionById(page.collectionId)
+                }
+            } else {
+                // Re-index remaining pages cleanly 1..N
+                val reindexed = remaining.mapIndexed { idx, p -> p.copy(pageIndex = idx + 1) }
+                dao.upsertCollectionPreviewPages(reindexed)
+                dao.getCollectionAttachmentById(page.collectionAttachmentId)?.let { att ->
+                    dao.upsertCollectionAttachment(
+                        att.copy(pageCount = reindexed.size, updatedAt = System.currentTimeMillis())
+                    )
+                }
+            }
+            val msg = if (deleteLocalDiskFile) "已删除该预览图记录及本地图片文件" else "已仅移除该预览图的应用内记录"
+            withContext(Dispatchers.Main) { onComplete(msg) }
+        }
+    }
+
+    /**
+     * Deletes an entire attachment (and all its ordered preview pages) from a Collection.
+     */
+    fun deleteCollectionAttachment(
+        attachment: CollectionAttachmentItem,
+        deleteLocalDiskFiles: Boolean,
+        onComplete: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pages = dao.getPagesForCollectionAttachment(attachment.collectionAttachmentId)
+            if (deleteLocalDiskFiles) {
+                pages.forEach { p ->
+                    if (p.localPath.isNotBlank()) {
+                        runCatching { File(p.localPath).takeIf { it.exists() }?.delete() }
+                    }
+                }
+            }
+            val localIds = pages.mapNotNull { it.localFileId.takeIf(String::isNotBlank) }
+            if (localIds.isNotEmpty()) {
+                dao.deleteLocalFilesByIds(localIds)
+            }
+            dao.deleteCollectionPreviewPagesForAttachment(attachment.collectionAttachmentId)
+            dao.deleteCollectionAttachmentById(attachment.collectionAttachmentId)
+            val remainingAtts = dao.getCollectionAttachments(attachment.collectionId)
+            if (remainingAtts.isEmpty()) {
+                dao.deleteHomeworkCollectionById(attachment.collectionId)
+            }
+            val cur = _downloadStates.value
+            if (attachment.attachmentId in cur) {
+                _downloadStates.value = cur - attachment.attachmentId
+            }
+            val msg = if (deleteLocalDiskFiles) {
+                "已删除附件「${attachment.originalFileName}」及 ${pages.size} 张本地预览图"
+            } else {
+                "已仅移除附件「${attachment.originalFileName}」的应用内记录"
+            }
+            withContext(Dispatchers.Main) { onComplete(msg) }
+        }
+    }
+
+    /**
+     * Deletes an entire Homework Collection (all attachments & preview pages).
+     */
+    fun deleteHomeworkCollection(
+        collection: HomeworkCollection,
+        deleteLocalDiskFiles: Boolean,
+        onComplete: (String) -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val pages = dao.getPagesForCollection(collection.collectionId)
+            if (deleteLocalDiskFiles) {
+                pages.forEach { p ->
+                    if (p.localPath.isNotBlank()) {
+                        runCatching { File(p.localPath).takeIf { it.exists() }?.delete() }
+                    }
+                }
+            }
+            val localIds = pages.mapNotNull { it.localFileId.takeIf(String::isNotBlank) }
+            if (localIds.isNotEmpty()) {
+                dao.deleteLocalFilesByIds(localIds)
+            }
+            dao.deleteCollectionPreviewPagesForCollection(collection.collectionId)
+            dao.deleteCollectionAttachmentsForCollection(collection.collectionId)
+            dao.deleteHomeworkCollectionById(collection.collectionId)
+            val attIds = collection.attachments.map { it.attachmentId }.toSet()
+            if (attIds.isNotEmpty()) {
+                _downloadStates.value = _downloadStates.value - attIds
+            }
+            val msg = if (deleteLocalDiskFiles) {
+                "已删除合集「${collection.homeworkTitle}」及全部 ${pages.size} 张本地预览图"
+            } else {
+                "已仅移除合集「${collection.homeworkTitle}」的应用内记录（本地文件保留）"
+            }
+            withContext(Dispatchers.Main) { onComplete(msg) }
+        }
+    }
+
+    /**
+     * Removes ONLY the in-app record from Files without deleting the device's original file.
+     * Releases persistable SAF URI permission when no remaining record references it.
+     */
+    fun removeLocalFileRecordOnly(context: Context, localFile: LocalSavedFile) {
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.deleteLocalFileById(localFile.localFileId)
+            if (localFile.contentUri.isNotBlank()) {
+                val stillUsed = dao.findLocalFileByContentUri(localFile.contentUri) != null
+                if (!stillUsed) {
+                    runCatching {
+                        context.applicationContext.contentResolver.releasePersistableUriPermission(
+                            Uri.parse(localFile.contentUri),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
+            }
+            val cur = _downloadStates.value
+            if (localFile.attachmentId in cur) {
+                _downloadStates.value = cur - localFile.attachmentId
+            }
+        }
+    }
+
+    /**
+     * Explicitly deletes BOTH the in-app record AND the underlying file ONLY after user confirmation:
+     * - For app-internal preview images: deletes app-private file on disk + DB row.
+     * - For SAF external documents: deletes via `DocumentsContract.deleteDocument` ONLY when
+     *   explicitly confirmed by the user, then removes the DB row.
+     */
+    fun deleteLocalFileWithSource(
+        context: Context,
+        localFile: LocalSavedFile,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            var sourceDeleted = false
+            var message = "已删除文件记录"
+            if (localFile.contentUri.isNotBlank()) {
+                val deleted = runCatching {
+                    DocumentsContract.deleteDocument(
+                        context.applicationContext.contentResolver,
+                        Uri.parse(localFile.contentUri)
+                    )
+                }.getOrDefault(false)
+                sourceDeleted = deleted
+                message = if (deleted) "已删除设备原始文件及应用记录" else "设备文件系统未允许删除原文件，已移除应用内记录"
+            } else if (localFile.localPath.isNotBlank()) {
+                val deleted = runCatching {
+                    val f = File(localFile.localPath)
+                    !f.exists() || f.delete()
+                }.getOrDefault(false)
+                sourceDeleted = deleted
+                message = if (deleted) "已删除预览图缓存及记录" else "已移除应用内记录"
+            }
+            dao.deleteLocalFileById(localFile.localFileId)
+            val cur = _downloadStates.value
+            if (localFile.attachmentId in cur) {
+                _downloadStates.value = cur - localFile.attachmentId
+            }
+            withContext(Dispatchers.Main) {
+                onComplete(sourceDeleted, message)
+            }
+        }
+    }
+
+    /** Legacy wrapper preserved for compatibility (deletes app-internal file + record; never touches SAF source). */
     fun deleteLocalFile(localFile: LocalSavedFile) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val f = File(localFile.localPath)
-                if (f.exists()) f.delete()
+            if (localFile.contentUri.isBlank() && localFile.localPath.isNotBlank()) {
+                runCatching {
+                    val f = File(localFile.localPath)
+                    if (f.exists()) f.delete()
+                }
             }
             dao.deleteLocalFileById(localFile.localFileId)
             val cur = _downloadStates.value
@@ -541,22 +940,94 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun findMatchingPreviewFiles(
+        attachment: HomeworkAttachment,
+        savedList: List<LocalSavedFile> = localFiles.value
+    ): List<LocalSavedFile> {
+        val oid = attachment.objectId?.takeIf { it.isNotBlank() }
+        return savedList.filter { file ->
+            val idMatch = (oid != null && file.objectId == oid) ||
+                file.attachmentId == attachment.id ||
+                (file.sourceUrl.isNotBlank() && file.sourceUrl == attachment.url)
+            val isPreview = file.fileOrigin == LocalFileOrigin.HOMEWORK_PREVIEW
+            val exists = file.localPath.isNotBlank() && File(file.localPath).exists()
+            idMatch && isPreview && exists
+        }.sortedBy { it.previewPageIndex }
+    }
+
     fun findMatchingSavedFile(
         attachment: HomeworkAttachment,
         savedList: List<LocalSavedFile> = localFiles.value
     ): LocalSavedFile? {
-        val oid = attachment.objectId?.takeIf { it.isNotBlank() }
-        val match = (if (oid != null) savedList.firstOrNull { it.objectId == oid } else null)
-            ?: savedList.firstOrNull { it.attachmentId == attachment.id }
-            ?: savedList.firstOrNull { it.sourceUrl.isNotBlank() && it.sourceUrl == attachment.url }
-        return match?.takeIf { File(it.localPath).exists() }
+        return findMatchingPreviewFiles(attachment, savedList).firstOrNull()
+    }
+
+    fun filesLinkedToCourse(
+        courseName: String,
+        courseId: String = "",
+        savedList: List<LocalSavedFile> = localFiles.value
+    ): List<LocalSavedFile> {
+        val targetKey = normalizeCourseLinkKey(courseName)
+        if (targetKey.isEmpty() && courseId.isBlank()) return emptyList()
+        return savedList.filter { f ->
+            (targetKey.isNotEmpty() && f.effectiveCourseKey == targetKey) ||
+                (courseId.isNotBlank() && f.courseId == courseId)
+        }
+    }
+
+    suspend fun resolveOpenUrlResult(taskKey: String): ResolveOpenUrlOutcome {
+        val item = tasks.value.firstOrNull { it.task.key == taskKey }?.task
+            ?: return ResolveOpenUrlOutcome.Incomplete(listOf("task"), "未找到该作业记录")
+        if (item.isPreviewDemo) {
+            return ResolveOpenUrlOutcome.Incomplete(listOf("login"), "当前为离线示例，请先登录学习通后再打开真实作业")
+        }
+        return withContext(Dispatchers.IO) {
+            val outcome = source.resolveOpenUrlResult(item)
+            if (outcome is ResolveOpenUrlOutcome.AuthRequired) {
+                _uiState.value = _uiState.value.copy(needLogin = true)
+            }
+            if (outcome is ResolveOpenUrlOutcome.Ready) {
+                val p = outcome.resolvedParams
+                val refreshedUrl = outcome.refreshedEntryUrl?.takeIf { it.isNotBlank() }
+                runCatching {
+                    val existing = dao.getTask(item.key)
+                    if (existing != null) {
+                        dao.upsertTasks(
+                            listOf(
+                                existing.copy(
+                                    url = refreshedUrl ?: existing.url,
+                                    answerUrl = outcome.url,
+                                    cpi = p?.cpi?.ifBlank { null } ?: existing.cpi,
+                                    workId = p?.workId?.ifBlank { null } ?: existing.workId,
+                                    workAnswerId = p?.workAnswerId?.ifBlank { null } ?: existing.workAnswerId,
+                                    oldWorkId = p?.oldWorkId?.ifBlank { null } ?: existing.oldWorkId,
+                                    workEnc = p?.enc?.ifBlank { null } ?: existing.workEnc,
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
+                        )
+                    } else if (p != null) {
+                        dao.updateTaskWorkParams(
+                            key = item.key,
+                            cpi = p.cpi,
+                            workId = p.workId,
+                            workAnswerId = p.workAnswerId,
+                            oldWorkId = p.oldWorkId,
+                            workEnc = p.enc,
+                            answerUrl = outcome.url,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+            outcome
+        }
     }
 
     suspend fun resolveOpenUrl(taskKey: String): String {
-        val item = tasks.value.firstOrNull { it.task.key == taskKey }?.task ?: return "https://i.chaoxing.com"
-        if (item.isPreviewDemo) return "https://i.chaoxing.com"
-        return withContext(Dispatchers.IO) {
-            source.resolveOpenUrl(item)
+        return when (val outcome = resolveOpenUrlResult(taskKey)) {
+            is ResolveOpenUrlOutcome.Ready -> outcome.url
+            else -> ""
         }
     }
 

@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
@@ -270,13 +271,7 @@ class TunPacketForwarder(
                 if (seq == session.clientSeq) {
                     session.clientSeq = (session.clientSeq + payloadLen) and 0xFFFFFFFFL
                     if (session.candidateTargetHttp) {
-                        val (matchedHost, observed) = trafficFilter.inspectHttpRequest(payload, payload.size)
-                        if (matchedHost) {
-                            session.confirmedTargetPortal = true
-                        }
-                        if (observed != null) {
-                            onTargetPacketObserved(observed)
-                        }
+                        inspectOutboundHttpChunk(session, payload)
                     }
                     try {
                         session.socket?.getOutputStream()?.apply {
@@ -328,10 +323,8 @@ class TunPacketForwarder(
                 if (n <= 0) break
                 val chunk = buf.copyOf(n)
 
-                if (session.confirmedTargetPortal) {
-                    trafficFilter.inspectHttpResponse(chunk, n)?.let { observed ->
-                        onTargetPacketObserved(observed)
-                    }
+                if (session.candidateTargetHttp) {
+                    inspectInboundHttpChunk(session, chunk)
                 }
 
                 synchronized(session.lock) {
@@ -365,6 +358,108 @@ class TunPacketForwarder(
         } finally {
             tcpSessions.remove(session.key)?.closeQuietly()
         }
+    }
+
+    private fun inspectOutboundHttpChunk(session: TcpSession, payload: ByteArray) {
+        if (payload.isEmpty()) return
+
+        // If starting a fresh HTTP request on a keep-alive connection, reset header capture buffer
+        if (!session.collectingReqHeader) {
+            if (startsWithHttpMethod(payload)) {
+                session.reqHeaderBuf.reset()
+                session.collectingReqHeader = true
+            } else {
+                return
+            }
+        }
+
+        val remaining = MAX_INSPECT_HEADER_BYTES - session.reqHeaderBuf.size()
+        if (remaining > 0) {
+            session.reqHeaderBuf.write(payload, 0, payload.size.coerceAtMost(remaining))
+        }
+
+        val buffered = session.reqHeaderBuf.toByteArray()
+        val headerComplete = indexOfDoubleCrlf(buffered) >= 0 || buffered.size >= MAX_INSPECT_HEADER_BYTES
+        if (headerComplete) {
+            val inspection = trafficFilter.inspectHttpRequestDetailed(buffered, buffered.size)
+            if (inspection.observedHost.isNotEmpty()) {
+                session.observedHost = inspection.observedHost
+            }
+            if (inspection.hostMatched) {
+                session.confirmedTargetPortal = true
+            }
+            inspection.credentials?.let { onTargetPacketObserved(it) }
+            session.collectingReqHeader = false
+            session.reqHeaderBuf.reset()
+        }
+    }
+
+    private fun inspectInboundHttpChunk(session: TcpSession, payload: ByteArray) {
+        if (payload.isEmpty()) return
+        if (!session.confirmedTargetPortal && session.observedHost.isEmpty()) return
+
+        if (!session.collectingRespHeader) {
+            if (startsWithHttpResponse(payload)) {
+                session.respHeaderBuf.reset()
+                session.collectingRespHeader = true
+            } else {
+                return
+            }
+        }
+
+        val remaining = MAX_INSPECT_HEADER_BYTES - session.respHeaderBuf.size()
+        if (remaining > 0) {
+            session.respHeaderBuf.write(payload, 0, payload.size.coerceAtMost(remaining))
+        }
+
+        val buffered = session.respHeaderBuf.toByteArray()
+        val headerComplete = indexOfDoubleCrlf(buffered) >= 0 || buffered.size >= MAX_INSPECT_HEADER_BYTES
+        if (headerComplete) {
+            val observed = trafficFilter.inspectHttpResponse(
+                payload = buffered,
+                length = buffered.size,
+                sessionHost = session.observedHost,
+                alreadyConfirmedTarget = session.confirmedTargetPortal
+            )
+            if (observed != null) {
+                session.confirmedTargetPortal = true
+                onTargetPacketObserved(observed)
+            }
+            session.collectingRespHeader = false
+            session.respHeaderBuf.reset()
+        }
+    }
+
+    private fun startsWithHttpMethod(data: ByteArray): Boolean {
+        if (data.size < 4) return false
+        val prefix = String(data, 0, data.size.coerceAtMost(8), Charsets.ISO_8859_1)
+        return prefix.startsWith("GET ") ||
+            prefix.startsWith("POST ") ||
+            prefix.startsWith("PUT ") ||
+            prefix.startsWith("HEAD ") ||
+            prefix.startsWith("OPTIONS ") ||
+            prefix.startsWith("DELETE ") ||
+            prefix.startsWith("PATCH ")
+    }
+
+    private fun startsWithHttpResponse(data: ByteArray): Boolean {
+        if (data.size < 5) return false
+        return data[0] == 'H'.code.toByte() &&
+            data[1] == 'T'.code.toByte() &&
+            data[2] == 'T'.code.toByte() &&
+            data[3] == 'P'.code.toByte() &&
+            data[4] == '/'.code.toByte()
+    }
+
+    private fun indexOfDoubleCrlf(data: ByteArray): Int {
+        for (i in 0..(data.size - 4)) {
+            if (data[i] == 13.toByte() && data[i + 1] == 10.toByte() &&
+                data[i + 2] == 13.toByte() && data[i + 3] == 10.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
     }
 
     private fun sendTcpControl(session: TcpSession, flags: Int) {
@@ -425,7 +520,12 @@ class TunPacketForwarder(
     ) {
         val lock = Any()
         @Volatile var confirmedTargetPortal: Boolean = false
+        @Volatile var observedHost: String = ""
         @Volatile var socket: Socket? = null
+        val reqHeaderBuf = ByteArrayOutputStream(2048)
+        val respHeaderBuf = ByteArrayOutputStream(2048)
+        var collectingReqHeader: Boolean = false
+        var collectingRespHeader: Boolean = false
 
         fun closeQuietly() {
             runCatching { socket?.close() }
@@ -435,6 +535,7 @@ class TunPacketForwarder(
 
     companion object {
         private const val MAX_PACKET_SIZE = 32768
+        private const val MAX_INSPECT_HEADER_BYTES = 8192
         private const val TCP_MSS = 1360
         private const val TCP_CONNECT_TIMEOUT_MS = 8_000
         private const val TCP_READ_TIMEOUT_MS = 45_000

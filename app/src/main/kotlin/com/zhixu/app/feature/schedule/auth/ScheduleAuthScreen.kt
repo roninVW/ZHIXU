@@ -146,6 +146,7 @@ fun ScheduleAuthHalfSheet(
     val vpnState by viewModel.vpnState.collectAsState()
     val activeSchoolSource by viewModel.activeSchoolSource.collectAsState()
     val baseTeachingWeek by viewModel.baseTeachingWeek.collectAsState()
+    val portalHost by viewModel.portalHost.collectAsState()
 
     val isChaoxingMode = activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB
     val tabSources = remember { listOf(ScheduleSchoolSource.CHAOXING_KB, ScheduleSchoolSource.CAMPUS_PORTAL) }
@@ -165,8 +166,10 @@ fun ScheduleAuthHalfSheet(
         )
     }
     var pastedJsonInput by remember { mutableStateOf("") }
+    var manualHostInput by remember(portalHost) { mutableStateOf(portalHost) }
     var manualCookieInput by remember { mutableStateOf("") }
     var manualBearerInput by remember { mutableStateOf("") }
+    var portalHostDraft by remember(portalHost) { mutableStateOf(portalHost) }
     var localFeedback by remember { mutableStateOf<String?>(null) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
@@ -325,6 +328,16 @@ fun ScheduleAuthHalfSheet(
                         vpnColor = vpnColor,
                         captureSnap = captureSnap,
                         baseTeachingWeek = baseTeachingWeek,
+                        portalHostDraft = portalHostDraft,
+                        onPortalHostDraftChange = { portalHostDraft = it },
+                        onSavePortalHost = {
+                            viewModel.updatePortalHost(portalHostDraft)
+                            localFeedback = if (portalHostDraft.isBlank()) {
+                                "已切换为 VPN 自动识别校园门户域名"
+                            } else {
+                                "已保存校园门户域名配置"
+                            }
+                        },
                         showSecondaryOptions = showSecondaryOptions,
                         onToggleSecondaryOptions = { showSecondaryOptions = !showSecondaryOptions },
                         localFeedback = localFeedback,
@@ -410,7 +423,11 @@ fun ScheduleAuthHalfSheet(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (syncState.metadata != null) {
+                        val needsReauthOrCapture = vpnState.isRunning ||
+                            syncState.metadata == null ||
+                            syncState.authStatus == AuthStatus.Expired ||
+                            syncState.authStatus == AuthStatus.Unauthorized
+                        if (!needsReauthOrCapture) {
                             TextButton(
                                 text = if (syncState.isBusy) "同步中…" else "立即验证并同步",
                                 colors = ButtonDefaults.textButtonColorsPrimary(),
@@ -422,8 +439,13 @@ fun ScheduleAuthHalfSheet(
                                 modifier = Modifier.weight(1.25f)
                             )
                         } else {
+                            val vpnBtnLabel = when {
+                                vpnState.isRunning -> "停止临时 VPN"
+                                syncState.authStatus == AuthStatus.Expired -> "重新开启 VPN 授权"
+                                else -> "开启临时 VPN 捕获"
+                            }
                             TextButton(
-                                text = if (vpnState.isRunning) "停止临时 VPN" else "开启临时 VPN 捕获",
+                                text = vpnBtnLabel,
                                 colors = if (vpnState.isRunning) {
                                     ButtonDefaults.textButtonColors(
                                         color = MiuixTheme.colorScheme.errorContainer,
@@ -502,6 +524,12 @@ fun ScheduleAuthHalfSheet(
             HorizontalDivider()
 
             TextField(
+                value = manualHostInput,
+                onValueChange = { manualHostInput = it },
+                label = "校园门户域名（如 portal.example.edu.cn）",
+                singleLine = true
+            )
+            TextField(
                 value = manualCookieInput,
                 onValueChange = { manualCookieInput = it },
                 label = "Cookie（.ASPXAUTH=...; ASP.NET_SessionId=...）",
@@ -520,7 +548,7 @@ fun ScheduleAuthHalfSheet(
                 colors = ButtonDefaults.textButtonColorsPrimary(),
                 enabled = manualCookieInput.isNotBlank() || manualBearerInput.isNotBlank(),
                 onClick = {
-                    viewModel.saveManualCredentials(manualCookieInput, manualBearerInput)
+                    viewModel.saveManualCredentials(manualCookieInput, manualBearerInput, manualHostInput)
                         .onSuccess {
                             manualCookieInput = ""
                             manualBearerInput = ""
@@ -935,6 +963,9 @@ private fun PzhWeComScheduleContent(
     vpnColor: Color,
     captureSnap: com.zhixu.app.data.auth.CaptureProgressSnapshot,
     baseTeachingWeek: Int,
+    portalHostDraft: String,
+    onPortalHostDraftChange: (String) -> Unit,
+    onSavePortalHost: () -> Unit,
     showSecondaryOptions: Boolean,
     onToggleSecondaryOptions: () -> Unit,
     localFeedback: String?,
@@ -983,7 +1014,7 @@ private fun PzhWeComScheduleContent(
             if (meta != null) {
                 HorizontalDivider()
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    MetaInfoRow("门户站点", meta.host)
+                    MetaInfoRow("门户站点", meta.host.ifBlank { "待自动识别" })
                     MetaInfoRow("会话 Cookie", if (meta.hasCookie) "已加密 (${meta.cookieCount} 项)" else "未配置")
                     MetaInfoRow("访问令牌", if (meta.hasBearer) meta.remainingSummary ?: "已加密保存" else "缺失")
                     if (syncState.lastSyncTimeMillis > 0L) {
@@ -1070,6 +1101,14 @@ private fun PzhWeComScheduleContent(
                 style = MiuixTheme.textStyles.footnote1,
                 color = MiuixTheme.colorScheme.onSurfaceSecondary
             )
+
+            if (captureSnap.detectedHost.isNotBlank()) {
+                Text(
+                    text = "目标门户域名：${captureSnap.detectedHost}",
+                    style = MiuixTheme.textStyles.footnote1,
+                    color = MiuixTheme.colorScheme.primary
+                )
+            }
 
             if (vpnState.isRunning || captureSnap.cookieCount > 0 || captureSnap.hasBearerToken) {
                 Row(
@@ -1172,32 +1211,58 @@ private fun PzhWeComScheduleContent(
                 )
             }
             AnimatedVisibility(visible = showSecondaryOptions) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "调整教学周次（本地即时刷新）",
-                        style = MiuixTheme.textStyles.footnote1,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    )
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SmallStepPill("-") { onUpdateTeachingWeek((baseTeachingWeek - 1).coerceAtLeast(1)) }
                         Text(
-                            text = "第${baseTeachingWeek}周",
-                            style = MiuixTheme.textStyles.body2,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.primary
+                            text = "调整教学周次（本地即时刷新）",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                         )
-                        SmallStepPill("+") {
-                            onUpdateTeachingWeek((baseTeachingWeek + 1).coerceAtMost(ScheduleUiState.MAX_TEACHING_WEEK))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SmallStepPill("-") { onUpdateTeachingWeek((baseTeachingWeek - 1).coerceAtLeast(1)) }
+                            Text(
+                                text = "第${baseTeachingWeek}周",
+                                style = MiuixTheme.textStyles.body2,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.primary
+                            )
+                            SmallStepPill("+") {
+                                onUpdateTeachingWeek((baseTeachingWeek + 1).coerceAtMost(ScheduleUiState.MAX_TEACHING_WEEK))
+                            }
                         }
+                    }
+
+                    HorizontalDivider()
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "校园门户域名（留空则开启 VPN 后自动识别）",
+                            style = MiuixTheme.textStyles.footnote1,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                        TextField(
+                            value = portalHostDraft,
+                            onValueChange = onPortalHostDraftChange,
+                            label = "例如 zx.campus.edu.cn（可选）",
+                            singleLine = true
+                        )
+                        TextButton(
+                            text = "保存门户域名设置",
+                            onClick = onSavePortalHost,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             }

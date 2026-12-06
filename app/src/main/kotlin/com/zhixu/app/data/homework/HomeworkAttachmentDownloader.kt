@@ -392,19 +392,47 @@ class HomeworkAttachmentDownloader(
 }
 
 /**
- * Safely opens locally saved attachments via [FileProvider] + system viewer without relying on
- * online URLs or Chaoxing login state.
+ * Safely opens locally saved files (both SAF `content://` device documents and app-internal
+ * preview images/attachments via [FileProvider]) without relying on online URLs or login state.
  */
 object LocalFileOpener {
-    fun open(context: Context, savedFile: LocalSavedFile): Result<Unit> {
-        val f = File(savedFile.localPath)
-        if (!f.exists()) {
-            return Result.failure(IOException("本地文件不存在或已被移除"))
+    fun isAccessible(context: Context, savedFile: LocalSavedFile): Boolean {
+        if (savedFile.contentUri.isNotBlank()) {
+            return runCatching {
+                val uri = android.net.Uri.parse(savedFile.contentUri)
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
         }
-        return runCatching {
+        return savedFile.localPath.isNotBlank() && File(savedFile.localPath).exists()
+    }
+
+    fun open(context: Context, savedFile: LocalSavedFile): Result<Unit> {
+        val uri = if (savedFile.contentUri.isNotBlank()) {
+            val parsed = android.net.Uri.parse(savedFile.contentUri)
+            val readable = runCatching {
+                context.contentResolver.openFileDescriptor(parsed, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!readable) {
+                return Result.failure(IOException("本地文件访问权限已失效或原文件已被移动"))
+            }
+            parsed
+        } else {
+            val f = File(savedFile.localPath)
+            if (savedFile.localPath.isBlank() || !f.exists()) {
+                return Result.failure(IOException("本地文件不存在或已被移除"))
+            }
             val authority = "${context.packageName}.fileprovider"
-            val uri = FileProvider.getUriForFile(context, authority, f)
-            val mime = savedFile.mimeType.ifBlank { "*/*" }
+            FileProvider.getUriForFile(context, authority, f)
+        }
+
+        return runCatching {
+            val mime = savedFile.mimeType.ifBlank {
+                if (savedFile.contentUri.isNotBlank()) {
+                    context.contentResolver.getType(uri).orEmpty()
+                } else {
+                    ""
+                }
+            }.ifBlank { "*/*" }
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

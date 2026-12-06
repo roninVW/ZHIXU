@@ -7,6 +7,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
 
     <application
         android:allowBackup="false"
@@ -21,6 +25,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -57,5 +62,40 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Temporary local VPN capture tunnel forwarding traffic transparently and observing configured campus portal headers only" />
         </service>
+
+        <receiver
+            android:name=".feature.schedule.widget.ScheduleWidgetProvider"
+            android:exported="true"
+            android:label="@string/schedule_widget_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.zhixu.app.widget.ACTION_PREV_DAY" />
+                <action android:name="com.zhixu.app.widget.ACTION_NEXT_DAY" />
+                <action android:name="com.zhixu.app.widget.ACTION_SELECT_DAY" />
+                <action android:name="com.zhixu.app.widget.ACTION_PREV_WEEK" />
+                <action android:name="com.zhixu.app.widget.ACTION_NEXT_WEEK" />
+                <action android:name="com.zhixu.app.widget.ACTION_TOGGLE_WEEK" />
+                <action android:name="com.zhixu.app.widget.ACTION_REFRESH" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/schedule_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".data.schedule.reminder.CourseReminderReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".data.schedule.reminder.ScheduleSystemEventReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

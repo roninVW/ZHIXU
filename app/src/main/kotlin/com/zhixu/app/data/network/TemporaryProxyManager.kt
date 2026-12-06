@@ -63,11 +63,11 @@ data class TemporaryProxyState(
 class TemporaryProxyManager(
     context: Context,
     private val packetCaptureManager: PacketCaptureManager,
-    private val targetHost: String = PortalCredentials.DEFAULT_HOST,
-    private val portalProbeUrl: String = "http://$targetHost/"
+    targetHost: String = PortalCredentials.DEFAULT_HOST
 ) {
     private val appContext = context.applicationContext
-    private val captureProxy = LocalCaptureProxy(targetHost = targetHost, port = DEFAULT_PORT)
+    @Volatile private var activeTargetHost: String = PortalCredentials.normalizeHost(targetHost)
+    private var captureProxy = LocalCaptureProxy(targetHost = activeTargetHost, port = DEFAULT_PORT)
 
     private val _state = MutableStateFlow(TemporaryProxyState())
     val state: StateFlow<TemporaryProxyState> = _state.asStateFlow()
@@ -75,6 +75,14 @@ class TemporaryProxyManager(
     private var detectJob: Job? = null
     private var watcherJob: Job? = null
     private var collectorJob: Job? = null
+
+    fun updateTargetHost(host: String) {
+        val normalized = PortalCredentials.normalizeHost(host)
+        activeTargetHost = if (PortalCredentials.isUsableHost(normalized)) normalized else ""
+        if (!_state.value.isRunning) {
+            captureProxy = LocalCaptureProxy(targetHost = activeTargetHost, port = DEFAULT_PORT)
+        }
+    }
 
     fun detectEnvironment(scope: CoroutineScope) {
         if (_state.value.isRunning) return
@@ -100,7 +108,20 @@ class TemporaryProxyManager(
                 return@launch
             }
 
-            when (val probe = withContext(Dispatchers.IO) { probePortalReachability() }) {
+            val hostToProbe = activeTargetHost
+            if (!PortalCredentials.isUsableHost(hostToProbe)) {
+                _state.value = _state.value.copy(
+                    status = TemporaryProxyStatus.Ready,
+                    statusText = "${env.networkTypeLabel} · 网络正常，开启临时 VPN 后将自动识别校园门户",
+                    hasNetwork = true,
+                    networkLabel = env.networkTypeLabel,
+                    requiresUserAttention = false,
+                    attentionHint = null
+                )
+                return@launch
+            }
+
+            when (val probe = withContext(Dispatchers.IO) { probePortalReachability(hostToProbe) }) {
                 ProbeResult.Reachable -> {
                     val matched = env.isLoopbackProxyTo(captureProxy.state.value.port)
                     _state.value = _state.value.copy(
@@ -153,7 +174,8 @@ class TemporaryProxyManager(
         if (_state.value.isRunning) return
         detectJob?.cancel()
         watcherJob?.cancel()
-        packetCaptureManager.reset()
+        packetCaptureManager.reset(activeTargetHost)
+        captureProxy = LocalCaptureProxy(targetHost = activeTargetHost, port = DEFAULT_PORT)
 
         scope.launch {
             _state.value = _state.value.copy(
@@ -345,10 +367,11 @@ class TemporaryProxyManager(
         )
     }
 
-    private fun probePortalReachability(): ProbeResult {
+    private fun probePortalReachability(host: String): ProbeResult {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(portalProbeUrl).openConnection() as HttpURLConnection).apply {
+            val probeUrl = "http://$host/"
+            conn = (URL(probeUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
                 instanceFollowRedirects = false
                 connectTimeout = PROBE_TIMEOUT_MS

@@ -744,13 +744,13 @@ private fun HomeworkExpandedDetailPanel(
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Download,
-                                    contentDescription = "保存全部附件",
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = "保存全部预览图",
                                     tint = tokens.accent,
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
-                                    text = if (unsavedCount == item.attachments.size) "保存全部" else "保存剩余 ($unsavedCount)",
+                                    text = if (unsavedCount == item.attachments.size) "保存全部预览图" else "保存剩余 ($unsavedCount)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = tokens.accent
@@ -1263,7 +1263,7 @@ private fun AttachmentDetailItemRow(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = savedLocal?.fileName ?: attachment.name,
+                    text = attachment.name,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Medium,
                     color = tokens.ink
@@ -1271,16 +1271,14 @@ private fun AttachmentDetailItemRow(
                 val sizeLabel = savedLocal?.let { ChaoxingDetailParser.formatFileSize(it.sizeBytes) }
                     ?: attachment.sizeText?.takeIf { it.isNotBlank() }
                 val statusTag = when (state) {
-                    AttachmentDownloadState.QUEUED -> "等待下载"
-                    AttachmentDownloadState.DOWNLOADING -> {
-                        val pct = progress?.fraction?.let { " ${(it * 100).toInt()}%" }
-                            ?: progress?.downloadedBytes?.takeIf { it > 0L }?.let { " ${ChaoxingDetailParser.formatFileSize(it)}" }
-                            ?: ""
-                        "下载中$pct"
+                    AttachmentDownloadState.QUEUED -> progress?.message?.takeIf { it.isNotBlank() } ?: "准备获取预览图…"
+                    AttachmentDownloadState.DOWNLOADING -> progress?.message?.takeIf { it.isNotBlank() } ?: "正在保存预览图…"
+                    AttachmentDownloadState.COMPLETED -> {
+                        val pages = savedLocal?.previewPageCount ?: 0
+                        if (pages > 1) "已保存 $pages 页预览图" else "已保存预览图"
                     }
-                    AttachmentDownloadState.COMPLETED -> "已保存到文件"
-                    AttachmentDownloadState.ALREADY_EXISTS -> "文件已存在"
-                    AttachmentDownloadState.FAILED -> "下载失败"
+                    AttachmentDownloadState.ALREADY_EXISTS -> "预览图已存在"
+                    AttachmentDownloadState.FAILED -> "保存失败"
                     AttachmentDownloadState.IDLE -> null
                 }
                 val meta = listOfNotNull(attachment.fileType.badge, sizeLabel, statusTag).joinToString(" · ")
@@ -1385,13 +1383,13 @@ private fun AttachmentDetailItemRow(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
-                            contentDescription = "打开本地文件",
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = "查看预览图",
                             tint = tokens.statusGraded,
                             modifier = Modifier.size(12.dp)
                         )
                         Text(
-                            text = "打开本地文件",
+                            text = "查看预览图",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = tokens.statusGraded
@@ -1411,13 +1409,13 @@ private fun AttachmentDetailItemRow(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
-                            imageVector = if (isRetry) Icons.Rounded.Refresh else Icons.Rounded.Download,
-                            contentDescription = if (isRetry) "重试下载" else "保存到文件",
+                            imageVector = if (isRetry) Icons.Rounded.Refresh else Icons.Rounded.Image,
+                            contentDescription = if (isRetry) "重试保存预览图" else "保存预览图",
                             tint = tokens.accent,
                             modifier = Modifier.size(12.dp)
                         )
                         Text(
-                            text = if (isRetry) "重试下载" else "保存到文件",
+                            text = if (isRetry) "重试保存" else "保存预览图",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = tokens.accent
