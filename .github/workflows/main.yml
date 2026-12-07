@@ -34,7 +34,7 @@ jobs:
     steps:
       - name: 校验 Token 并解析 Gitee 仓库信息
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import json
           import os
           import sys
@@ -55,7 +55,7 @@ jobs:
               url = f"https://gitee.com/api/v5/user?access_token={urllib.parse.quote(token, safe='')}"
               req = urllib.request.Request(url, headers={"User-Agent": "github-to-gitee-release-sync"})
               try:
-                  with urllib.request.urlopen(req) as resp:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
                       user_info = json.loads(resp.read().decode("utf-8"))
               except urllib.error.HTTPError as e:
                   err_body = e.read().decode("utf-8", errors="replace")
@@ -89,7 +89,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import json
           import os
           import sys
@@ -132,7 +132,7 @@ jobs:
               },
           )
           try:
-              with urllib.request.urlopen(req) as resp:
+              with urllib.request.urlopen(req, timeout=30) as resp:
                   release_data = json.loads(resp.read().decode("utf-8"))
           except urllib.error.HTTPError as e:
               err_body = e.read().decode("utf-8", errors="replace")
@@ -169,7 +169,7 @@ jobs:
           TARGET_COMMITISH: ${{ steps.release_info.outputs.target_commitish }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
           import os
           import subprocess
           import sys
@@ -218,15 +218,19 @@ jobs:
           TAG_NAME: ${{ steps.release_info.outputs.tag_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          python3 - << 'PYEOF'
+          python3 -u - << 'PYEOF'
+          import http.client
           import json
           import os
+          import ssl
           import subprocess
           import sys
           import tempfile
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
+          import uuid
 
           mode = os.environ["SYNC_MODE"]
           tag_name = os.environ["TAG_NAME"]
@@ -252,7 +256,7 @@ jobs:
 
               req = urllib.request.Request(url, data=data, headers=headers, method=method)
               try:
-                  with urllib.request.urlopen(req) as resp:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
                       body = resp.read().decode("utf-8")
                       return resp.status, (json.loads(body) if body.strip() else None)
               except urllib.error.HTTPError as e:
@@ -261,6 +265,112 @@ jobs:
                       return 404, None
                   print(f"::error::Gitee API {method} {path} 失败 ({e.code}): {err_body}")
                   sys.exit(1)
+
+          def upload_attach_file(rel_id, local_path, asset_name, max_retries=3):
+              file_size = os.path.getsize(local_path)
+              safe_name = asset_name.replace('"', "_").replace("\r", "").replace("\n", "")
+              boundary = f"----GiteeSyncBoundary{uuid.uuid4().hex}"
+              part_token = (
+                  f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="access_token"\r\n\r\n'
+                  f"{gitee_token}\r\n"
+              ).encode("utf-8")
+              part_file_header = (
+                  f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+                  f"Content-Type: application/octet-stream\r\n\r\n"
+              ).encode("utf-8")
+              part_footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+              content_length = len(part_token) + len(part_file_header) + file_size + len(part_footer)
+
+              req_path = f"/api/v5/repos/{gitee_owner}/{gitee_repo}/releases/{rel_id}/attach_files"
+              ssl_ctx = ssl.create_default_context()
+
+              for attempt in range(1, max_retries + 1):
+                  print(
+                      f"[第 {attempt}/{max_retries} 次] 开始上传 {asset_name} "
+                      f"({file_size / (1024 * 1024):.2f} MB) 到 Gitee..."
+                  )
+                  conn = http.client.HTTPSConnection("gitee.com", 443, timeout=60, context=ssl_ctx)
+                  start_ts = time.monotonic()
+                  last_log_ts = start_ts
+                  sent = 0
+                  try:
+                      conn.putrequest("POST", req_path)
+                      conn.putheader("User-Agent", "github-to-gitee-release-sync")
+                      conn.putheader("Accept", "application/json")
+                      conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+                      conn.putheader("Content-Length", str(content_length))
+                      conn.putheader("Connection", "close")
+                      conn.endheaders()
+
+                      conn.send(part_token)
+                      conn.send(part_file_header)
+
+                      with open(local_path, "rb") as fp:
+                          while True:
+                              chunk = fp.read(65536)
+                              if not chunk:
+                                  break
+                              conn.send(chunk)
+                              sent += len(chunk)
+                              now = time.monotonic()
+                              if now - last_log_ts >= 5.0:
+                                  elapsed = max(now - start_ts, 0.001)
+                                  speed_kb = (sent / 1024.0) / elapsed
+                                  pct = (sent * 100.0 / file_size) if file_size else 100.0
+                                  print(
+                                      f"  上传进度 [{asset_name}]: "
+                                      f"{sent / (1024 * 1024):.2f} / {file_size / (1024 * 1024):.2f} MB "
+                                      f"({pct:.1f}%) | 速率: {speed_kb:.1f} KB/s | 已耗时: {int(elapsed)}s"
+                                  )
+                                  last_log_ts = now
+
+                      conn.send(part_footer)
+                      print(f"  数据发送完毕 ({asset_name})，等待 Gitee 服务器响应...")
+
+                      # 等待服务器落盘与返回（给予最长 180 秒响应窗口）
+                      if conn.sock is not None:
+                          conn.sock.settimeout(180)
+                      resp = conn.getresponse()
+                      resp_body = resp.read().decode("utf-8", errors="replace")
+                      elapsed = max(time.monotonic() - start_ts, 0.001)
+
+                      if 200 <= resp.status < 300:
+                          speed_kb = (file_size / 1024.0) / elapsed
+                          print(
+                              f"附件上传成功: {asset_name} "
+                              f"(HTTP {resp.status}, 总耗时 {elapsed:.1f}s, 平均 {speed_kb:.1f} KB/s)"
+                          )
+                          return
+
+                      print(
+                          f"::warning::上传 {asset_name} 返回异常 HTTP {resp.status} "
+                          f"(耗时 {elapsed:.1f}s): {resp_body[:500]}"
+                      )
+                      # 4xx（除 408/429 外）直接失败，不再无效重试
+                      if 400 <= resp.status < 500 and resp.status not in (408, 429):
+                          print(f"::error::Gitee 拒绝了附件 {asset_name} (HTTP {resp.status}): {resp_body}")
+                          sys.exit(1)
+                  except Exception as exc:
+                      elapsed = time.monotonic() - start_ts
+                      print(
+                          f"::warning::上传 {asset_name} 第 {attempt} 次异常 "
+                          f"(已发送 {sent / (1024 * 1024):.2f} MB, 耗时 {elapsed:.1f}s): {exc}"
+                      )
+                  finally:
+                      try:
+                          conn.close()
+                      except Exception:
+                          pass
+
+                  if attempt < max_retries:
+                      wait_sec = 5 * attempt
+                      print(f"  {wait_sec} 秒后重试上传 {asset_name}...")
+                      time.sleep(wait_sec)
+
+              print(f"::error::附件 {asset_name} 在连续 {max_retries} 次尝试后仍上传失败！")
+              sys.exit(1)
 
           encoded_tag = urllib.parse.quote(tag_name, safe="")
           status, existing_release = gitee_request("GET", f"/releases/tags/{encoded_tag}", allow_404=True)
@@ -315,18 +425,23 @@ jobs:
 
           print(f"Gitee Release 同步成功，ID: {rel_id}")
 
-          # 3. 同步 Release 附件
-          gh_assets = gh_release.get("assets", [])
+          # 3. 同步 Release 附件（按文件体积从小到大依次上传）
+          gh_assets = sorted(gh_release.get("assets", []), key=lambda a: a.get("size", 0))
           _, existing_files = gitee_request("GET", f"/releases/{rel_id}/attach_files")
           existing_files = existing_files or []
 
-          # 清理旧附件（同名覆盖或已从 GitHub 删除的附件）
+          gh_asset_names = {os.path.basename(a["name"]) for a in gh_assets}
+          existing_by_name = {}
           for old_file in existing_files:
               old_id = old_file.get("id")
               old_name = old_file.get("name")
-              if old_id is not None:
-                  print(f"清理 Gitee 旧附件: {old_name} (id={old_id})")
+              if old_id is None:
+                  continue
+              if old_name not in gh_asset_names:
+                  print(f"删除 Gitee 多余旧附件: {old_name} (id={old_id})")
                   gitee_request("DELETE", f"/releases/{rel_id}/attach_files/{old_id}")
+              else:
+                  existing_by_name.setdefault(old_name, []).append(old_id)
 
           if not gh_assets:
               print("该 Release 无附件需要上传。")
@@ -335,49 +450,38 @@ jobs:
           with tempfile.TemporaryDirectory() as tmpdir:
               for asset in gh_assets:
                   asset_name = os.path.basename(asset["name"])
+                  asset_size = asset.get("size", 0)
                   asset_api_url = asset["url"]
                   local_path = os.path.join(tmpdir, asset_name)
 
-                  print(f"下载 GitHub 附件: {asset_name} ...")
+                  print(f"下载 GitHub 附件: {asset_name} ({asset_size / (1024 * 1024):.2f} MB) ...")
                   dl_res = subprocess.run(
                       [
                           "curl",
                           "-fSL",
+                          "--retry", "3",
+                          "--connect-timeout", "30",
                           "-H", f"Authorization: Bearer {github_token}",
                           "-H", "Accept: application/octet-stream",
                           "-o", local_path,
                           asset_api_url,
                       ]
                   )
-                  if dl_res.returncode != 0:
+                  if dl_res.returncode != 0 or not os.path.exists(local_path):
                       print(f"::error::下载附件失败: {asset_name}")
                       sys.exit(1)
 
-                  print(f"上传附件到 Gitee: {asset_name} ...")
-                  upload_url = f"{api_base}/releases/{rel_id}/attach_files"
-                  escaped_path = local_path.replace("\\", "\\\\").replace('"', '\\"')
-                  ul_res = subprocess.run(
-                      [
-                          "curl",
-                          "-sS",
-                          "-w", "\n%{http_code}",
-                          "-X", "POST",
-                          "-F", f"access_token={gitee_token}",
-                          "-F", f'file=@"{escaped_path}"',
-                          upload_url,
-                      ],
-                      capture_output=True,
-                      text=True,
-                  )
-                  lines = ul_res.stdout.rsplit("\n", 1)
-                  resp_body = lines[0] if len(lines) > 1 else ""
-                  http_code = lines[-1].strip() if lines else ""
-
-                  if ul_res.returncode != 0 or not http_code.startswith("2"):
-                      print(f"::error::上传附件 {asset_name} 失败 (HTTP {http_code}): {resp_body} {ul_res.stderr}")
+                  actual_size = os.path.getsize(local_path)
+                  if asset_size and actual_size != asset_size:
+                      print(f"::error::附件大小校验失败: {asset_name} (预期 {asset_size}, 实际 {actual_size})")
                       sys.exit(1)
 
-                  print(f"附件上传成功: {asset_name}")
+                  # 上传前再移除同名旧附件，避免上传中断导致 Gitee 侧附件全部丢失
+                  for old_id in existing_by_name.get(asset_name, []):
+                      print(f"替换前清理 Gitee 同名旧附件: {asset_name} (id={old_id})")
+                      gitee_request("DELETE", f"/releases/{rel_id}/attach_files/{old_id}")
+
+                  upload_attach_file(rel_id, local_path, asset_name)
 
           print("全部 Release 内容与附件已同步完成！")
           PYEOF
