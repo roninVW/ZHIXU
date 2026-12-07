@@ -32,7 +32,6 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Water
@@ -51,6 +50,7 @@ import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.core.ScheduleViewMode
 import com.zhixu.app.core.ThemeMode
 import com.zhixu.app.data.hitokoto.HitokotoSettings
+import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import com.zhixu.app.data.homework.CourseReminderConfigEntity
 import com.zhixu.app.data.schedule.ZxPortalApiClient
 import com.zhixu.app.data.update.UpdateChannel
@@ -95,7 +95,7 @@ fun SettingsScreen(
     hitokotoSettings: HitokotoSettings = HitokotoSettings(),
     onHitokotoMasterChange: (Boolean) -> Unit = {},
     onHitokotoFloatingChange: (Boolean) -> Unit = {},
-    onHitokotoWaterTransitionChange: (Boolean) -> Unit = {},
+    onHitokotoTransitionModeChange: (Boolean, HitokotoTransitionStyle) -> Unit = { _, _ -> },
     onHitokotoIdleTakeoverChange: (Boolean) -> Unit = {},
     onHitokotoAutoRefreshChange: (Boolean) -> Unit = {},
     onOpenHitokotoAutoRefreshInterval: () -> Unit = {},
@@ -441,12 +441,35 @@ fun SettingsScreen(
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    SwitchPreference(
-                        title = "水面切换动画",
-                        summary = if (hitokotoSettings.enabled) "切换时水波沉浮，关闭为淡入淡出" else "需先开启「启用动态一言」",
-                        checked = hitokotoSettings.waterTransitionEnabled,
+                    val transitionLabels = listOf(
+                        HitokotoTransitionStyle.WATER_SURFACE.label,
+                        HitokotoTransitionStyle.SHATTER_REASSEMBLE.label,
+                        "简洁淡入淡出"
+                    )
+                    val selectedTransitionIndex = when {
+                        !hitokotoSettings.waterTransitionEnabled -> 2
+                        hitokotoSettings.transitionStyle == HitokotoTransitionStyle.SHATTER_REASSEMBLE -> 1
+                        else -> 0
+                    }
+                    OverlayDropdownPreference(
+                        title = "切换动效",
+                        summary = if (!hitokotoSettings.enabled) {
+                            "需先开启「启用动态一言」"
+                        } else when (selectedTransitionIndex) {
+                            0 -> "水波沉浮切换，柔和自然"
+                            1 -> "逐字随机倾落消散，模糊重组浮现"
+                            else -> "简洁淡入淡出，无附加特效"
+                        },
+                        items = transitionLabels,
+                        selectedIndex = selectedTransitionIndex,
                         enabled = hitokotoSettings.enabled,
-                        onCheckedChange = onHitokotoWaterTransitionChange,
+                        onSelectedIndexChange = { idx ->
+                            when (idx) {
+                                0 -> onHitokotoTransitionModeChange(true, HitokotoTransitionStyle.WATER_SURFACE)
+                                1 -> onHitokotoTransitionModeChange(true, HitokotoTransitionStyle.SHATTER_REASSEMBLE)
+                                else -> onHitokotoTransitionModeChange(false, hitokotoSettings.transitionStyle)
+                            }
+                        },
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.Water,
@@ -478,7 +501,7 @@ fun SettingsScreen(
                         summary = if (!hitokotoSettings.enabled) {
                             "需先开启「启用动态一言」"
                         } else if (hitokotoSettings.autoRefreshEnabled) {
-                            "每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟自动切换（后台暂停）"
+                            "每 ${hitokotoSettings.formatAutoRefreshInterval()}自动切换（后台暂停）"
                         } else {
                             "关闭后仅手动点击切换"
                         },
@@ -498,9 +521,9 @@ fun SettingsScreen(
                     ArrowPreference(
                         title = "自动更新间隔",
                         summary = if (hitokotoSettings.effectiveAutoRefresh) {
-                            "每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟 · 点击修改"
+                            "每 ${hitokotoSettings.formatAutoRefreshInterval()} · 点击修改"
                         } else {
-                            "${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟 · 需先开启自动更新"
+                            "${hitokotoSettings.formatAutoRefreshInterval()} · 需先开启自动更新"
                         },
                         enabled = hitokotoSettings.effectiveAutoRefresh,
                         startAction = {
@@ -574,13 +597,11 @@ fun SettingsScreen(
                     updateState.status is UpdateUiState.Verifying ||
                     updateState.status is UpdateUiState.Installing
                 val currentChannel = updateState.selectedChannel
-                val otherChannel = currentChannel.opposite()
                 val updateChannels = UpdateChannel.entries
                 val channelLabels = listOf("Gitee（默认）", "GitHub")
                 val statusLabel = summarizeUpdateStatus(updateState.status)
                 val lastCheckLabel = formatUpdateCheckTime(updateState.lastCheckedAt)
                 val hasUpdate = updateState.cachedAvailableUpdate != null || updateState.status is UpdateUiState.UpdateAvailable
-                val errorState = updateState.status as? UpdateUiState.Error
 
                 Card(modifier = Modifier.fillMaxWidth()) {
                     ArrowPreference(
@@ -653,68 +674,9 @@ fun SettingsScreen(
                         }
                     )
 
-                    if (errorState != null) {
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        ArrowPreference(
-                            title = "切换至 ${otherChannel.displayName} 渠道",
-                            summary = errorState.message,
-                            enabled = !isChecking && !isTransferBusy,
-                            startAction = {
-                                Icon(
-                                    imageVector = Icons.Rounded.SwapHoriz,
-                                    contentDescription = null,
-                                    tint = MiuixTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(end = 14.dp)
-                                )
-                            },
-                            onClick = { onSelectUpdateChannel(otherChannel, true) }
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        ArrowPreference(
-                            title = "前往 ${errorState.channel.displayName} Release",
-                            summary = errorState.channel.releasesPageUrl.removePrefix("https://"),
-                            startAction = {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                    contentDescription = null,
-                                    tint = MiuixTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(end = 14.dp)
-                                )
-                            },
-                            onClick = { openUrlInBrowser(context, errorState.releasePageUrl) }
-                        )
-                    } else if (hasUpdate) {
-                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        ArrowPreference(
-                            title = "重新检查版本",
-                            summary = "从 ${currentChannel.displayName} 重新拉取",
-                            enabled = !isChecking,
-                            startAction = {
-                                Icon(
-                                    imageVector = Icons.Rounded.RestartAlt,
-                                    contentDescription = null,
-                                    tint = MiuixTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(end = 14.dp)
-                                )
-                            },
-                            endActions = {
-                                if (isChecking) {
-                                    InfiniteProgressIndicator(
-                                        color = MiuixTheme.colorScheme.primary,
-                                        size = 16.dp,
-                                        strokeWidth = 2.dp,
-                                        orbitingDotSize = 3.dp,
-                                        modifier = Modifier.padding(end = 4.dp)
-                                    )
-                                }
-                            },
-                            onClick = onManualCheckUpdate
-                        )
-                    }
-
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "${currentChannel.displayName} 仓库",
+                        title = "打开仓库",
                         summary = currentChannel.repoPageUrl.removePrefix("https://"),
                         startAction = {
                             Icon(

@@ -35,7 +35,13 @@ data class WidgetHomeworkEntry(
     val isOverdue: Boolean,
     val isUrgent: Boolean,
     val statusLabel: String,
+    val countdownLabel: String,
     val formattedDueTime: String
+)
+
+internal data class HomeworkWidgetRefreshBoundaries(
+    val alarmBoundaryMillis: Long,
+    val countdownTickMillis: Long
 )
 
 /**
@@ -231,6 +237,7 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                         isOverdue = isOverdue,
                         isUrgent = isUrgent,
                         statusLabel = if (isOverdue) "已逾期" else "未完成",
+                        countdownLabel = formatCountdown(dueAt, isOverdue, nowMillis),
                         formattedDueTime = formatDueTime(dueAt, isOverdue, nowMillis, timeZone)
                     )
                 }
@@ -266,24 +273,54 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
         }
 
         /**
-         * Pure timezone-safe deadline formatter for compact widget display.
+         * Pure countdown formatter prioritizing concise remaining time / overdue duration:
+         * - Undated: "未设置" (or "已逾期" if server marked expired without timestamp).
+         * - Upcoming: "不足1分钟", "35分钟", "5时20分" / "4小时", "2天5时" / "3天".
+         * - Overdue unfinished: "已逾期 1分钟内", "已逾期 30分钟", "已逾期 2小时", "已逾期 2天".
+         * Strictly non-negative across timezone & cross-day boundaries because it operates on UTC epoch millis.
          */
-        fun formatDueTime(
+        fun formatCountdown(
             dueAt: Long?,
             isOverdue: Boolean,
-            nowMillis: Long,
-            timeZone: TimeZone = TimeZone.getDefault()
+            nowMillis: Long
         ): String {
-            if (dueAt == null) return "无截止时间"
+            if (dueAt == null) return if (isOverdue) "已逾期" else "未设置"
             if (isOverdue || dueAt <= nowMillis) {
                 val overdueMs = (nowMillis - dueAt).coerceAtLeast(0L)
                 return when {
-                    overdueMs < 60_000L -> "刚刚逾期"
+                    overdueMs < 60_000L -> "已逾期 1分钟内"
                     overdueMs < 3_600_000L -> "已逾期 ${overdueMs / 60_000L}分钟"
                     overdueMs < 86_400_000L -> "已逾期 ${overdueMs / 3_600_000L}小时"
                     else -> "已逾期 ${overdueMs / 86_400_000L}天"
                 }
             }
+            val remainingMs = dueAt - nowMillis
+            return when {
+                remainingMs < 60_000L -> "不足1分钟"
+                remainingMs < 3_600_000L -> "${remainingMs / 60_000L}分钟"
+                remainingMs < 86_400_000L -> {
+                    val hours = remainingMs / 3_600_000L
+                    val mins = (remainingMs % 3_600_000L) / 60_000L
+                    if (mins > 0L) "${hours}时${mins}分" else "${hours}小时"
+                }
+                else -> {
+                    val days = remainingMs / 86_400_000L
+                    val hours = (remainingMs % 86_400_000L) / 3_600_000L
+                    if (hours > 0L) "${days}天${hours}时" else "${days}天"
+                }
+            }
+        }
+
+        /**
+         * Pure timezone-safe deadline date/time formatter for secondary card metadata.
+         */
+        fun formatDueTime(
+            dueAt: Long?,
+            @Suppress("UNUSED_PARAMETER") isOverdue: Boolean,
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): String {
+            if (dueAt == null) return "未设置"
             val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMillis }
             val dueCal = Calendar.getInstance(timeZone).apply { timeInMillis = dueAt }
             val timePart = String.format(
@@ -297,10 +334,12 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                 clear()
                 set(nowCal.get(Calendar.YEAR), nowCal.get(Calendar.MONTH), nowCal.get(Calendar.DAY_OF_MONTH), 0, 0, 0)
             }
+            val yesterdayStart = (todayStart.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, -1) }
             val tomorrowStart = (todayStart.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, 1) }
             val dayAfterStart = (todayStart.clone() as Calendar).apply { add(Calendar.DAY_OF_MONTH, 2) }
 
             return when {
+                dueAt >= yesterdayStart.timeInMillis && dueAt < todayStart.timeInMillis -> "昨天 $timePart"
                 dueAt >= todayStart.timeInMillis && dueAt < tomorrowStart.timeInMillis -> "今天 $timePart"
                 dueAt >= tomorrowStart.timeInMillis && dueAt < dayAfterStart.timeInMillis -> "明天 $timePart"
                 else -> String.format(
@@ -380,16 +419,61 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
         }
 
         /**
+         * Pure computation of the earliest timestamp strictly after [nowMillis] when ANY homework
+         * countdown text actually changes (minute rollover for <24h upcoming or <1h overdue, hour
+         * rollover for >=24h upcoming or 1h..24h overdue, day rollover for >=24h overdue, plus
+         * state/date transitions). Used by screen-on `ACTION_TIME_TICK` to keep countdowns live
+         * without scheduling battery-draining 1-minute Doze alarms.
+         */
+        fun computeNextCountdownTickMillis(
+            tasks: List<HomeworkTask>,
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): Long {
+            var earliest = computeNextTransitionMillis(tasks, nowMillis, timeZone)
+            val nextWallMinute = ((nowMillis / 60_000L) + 1L) * 60_000L
+            for (task in tasks) {
+                if (task.type != TaskType.WORK) continue
+                val effective = TaskBuckets.effectiveStatus(task, nowMillis)
+                if (effective == TaskStatus.SUBMITTED || effective == TaskStatus.GRADED) continue
+                val dueAt = task.dueAt ?: continue
+                val candidate = if (dueAt > nowMillis) {
+                    val rem = dueAt - nowMillis
+                    when {
+                        rem < 60_000L -> dueAt
+                        rem < 86_400_000L -> minOf(dueAt, nextWallMinute)
+                        else -> {
+                            val wholeHours = rem / 3_600_000L
+                            val nextHours = if (rem % 3_600_000L == 0L) wholeHours - 1L else wholeHours
+                            dueAt - nextHours * 3_600_000L
+                        }
+                    }
+                } else {
+                    val overdue = nowMillis - dueAt
+                    when {
+                        overdue < 3_600_000L -> dueAt + ((overdue / 60_000L) + 1L) * 60_000L
+                        overdue < 86_400_000L -> dueAt + ((overdue / 3_600_000L) + 1L) * 3_600_000L
+                        else -> dueAt + ((overdue / 86_400_000L) + 1L) * 86_400_000L
+                    }
+                }
+                if (candidate in (nowMillis + 1L) until earliest) {
+                    earliest = candidate
+                }
+            }
+            return earliest
+        }
+
+        /**
          * Shared coordinated refresh entry invoked by [ScheduleWidgetRefreshCoordinator].
          * Reads Room `tasks` ONCE for all active homework widget instances (zero network calls)
-         * and returns the earliest future transition timestamp for shared alarm scheduling.
+         * and returns both the coarse AlarmManager boundary and the fine countdown display boundary.
          */
         internal suspend fun performCoordinatedRefresh(
             context: Context,
             appWidgetIds: IntArray,
             nowMillis: Long,
             @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason
-        ): Long {
+        ): HomeworkWidgetRefreshBoundaries {
             val appContext = context.applicationContext
             val timeZone = TimeZone.getDefault()
             val tasks = HomeworkDatabase.getInstance(appContext).dao().allTasks().map { it.toDomain() }
@@ -407,7 +491,10 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                     }
                 }
             }
-            return computeNextTransitionMillis(tasks, nowMillis, timeZone)
+            return HomeworkWidgetRefreshBoundaries(
+                alarmBoundaryMillis = computeNextTransitionMillis(tasks, nowMillis, timeZone),
+                countdownTickMillis = computeNextCountdownTickMillis(tasks, nowMillis, timeZone)
+            )
         }
 
         private fun renderSingleWidget(
@@ -478,9 +565,10 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                 val slot = SLOTS[i]
                 if (i < visibleCount) {
                     val entry = entries[i]
-                    val (bgColor, barColor, statusColor) = when {
+                    val (bgColor, barColor, countdownColor) = when {
                         entry.isOverdue -> Triple(overdueBg, overdueBar, overdueStatus)
                         entry.isUrgent -> Triple(urgentBg, urgentBar, urgentStatus)
+                        entry.task.dueAt == null -> Triple(todoBg, todoBar, secondaryText)
                         else -> Triple(todoBg, todoBar, todoStatus)
                     }
 
@@ -488,11 +576,15 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                     views.setInt(slot.bgId, "setColorFilter", bgColor)
                     views.setInt(slot.barId, "setColorFilter", barColor)
                     views.setTextViewText(slot.titleId, entry.task.title.ifBlank { "未命名作业" })
-                    views.setTextViewText(slot.statusId, entry.statusLabel)
-                    views.setTextColor(slot.statusId, statusColor)
+                    views.setTextViewText(slot.statusId, entry.countdownLabel)
+                    views.setTextColor(slot.statusId, countdownColor)
 
                     val courseLabel = entry.task.courseName.trim().ifBlank { entry.task.subject.label }
-                    val metaText = "$courseLabel · ${entry.formattedDueTime}"
+                    val metaText = if (entry.task.dueAt != null) {
+                        "$courseLabel · ${entry.formattedDueTime}"
+                    } else {
+                        "$courseLabel · ${entry.statusLabel}"
+                    }
                     views.setTextViewText(slot.metaId, metaText)
                     views.setTextColor(slot.metaId, if (entry.isOverdue) overdueStatus else secondaryText)
 

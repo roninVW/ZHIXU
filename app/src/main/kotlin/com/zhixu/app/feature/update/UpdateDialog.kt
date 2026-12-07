@@ -141,7 +141,7 @@ fun UpdateDialog(
                     }
                 }
 
-                // Meta strip: Release Name / Published Date / APK Size
+                // Meta strip: Channel / Published Date / APK Size
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -151,13 +151,11 @@ fun UpdateDialog(
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     UpdateMetaRow("更新渠道", update.channel.displayName)
-                    UpdateMetaRow("发布标题", update.release.name.ifBlank { update.release.tagName })
                     UpdateMetaRow("发布时间", formatIsoTimestamp(update.release.publishedAt))
                     UpdateMetaRow(
                         "安装包大小",
                         if (update.apkAsset.size > 0L) ChaoxingDetailParser.formatFileSize(update.apkAsset.size) else "以实际下载为准"
                     )
-                    UpdateMetaRow("安装包文件", update.apkAsset.name)
                 }
 
                 // 2. Markdown Changelog Card
@@ -176,7 +174,7 @@ fun UpdateDialog(
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
-                    val notes = update.release.body.ifBlank { "本次更新暂无详细说明，可前往 GitHub Release 页面查看。" }
+                    val notes = update.release.body.ifBlank { "本次更新暂无详细说明。" }
                     MarkdownReleaseNotes(markdown = notes)
                 }
 
@@ -370,22 +368,20 @@ fun UpdateDialog(
                     }
                 }
 
-                // Always keep an explicit link to the GitHub Release page (even during mandatory update / errors)
+                // Single repository entry opening the current channel's homepage
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.release.htmlUrl)))
-                            }
+                            openUrlInBrowser(context, update.channel.repoPageUrl)
                         }
                         .padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "在 ${update.channel.displayName} 查看完整 Release 页面",
+                        text = "打开仓库",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.primary
                     )
@@ -662,7 +658,7 @@ fun summarizeUpdateStatus(status: UpdateUiState): String = when (status) {
     is UpdateUiState.InstallFailed -> "安装未完成：${status.message}"
 }
 
-fun openUrlInBrowser(context: android.content.Context, url: String = UpdateChannel.DEFAULT.releasesPageUrl) {
+fun openUrlInBrowser(context: android.content.Context, url: String = UpdateChannel.DEFAULT.repoPageUrl) {
     runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }

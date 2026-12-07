@@ -106,6 +106,8 @@ object ScheduleWidgetRefreshCoordinator {
     @Volatile
     private var homeworkNextBoundaryMillis: Long = 0L
     @Volatile
+    private var homeworkNextCountdownTickMillis: Long = 0L
+    @Volatile
     private var nextScheduledBoundaryMillis: Long = 0L
 
     fun hasAnyActiveWidgets(context: Context): Boolean {
@@ -233,7 +235,10 @@ object ScheduleWidgetRefreshCoordinator {
         val hasSchedule = ScheduleWidgetProvider.getActiveWidgetIds(appContext).isNotEmpty()
         val hasHomework = HomeworkWidgetProvider.getActiveWidgetIds(appContext).isNotEmpty()
         if (!hasSchedule) scheduleNextBoundaryMillis = 0L
-        if (!hasHomework) homeworkNextBoundaryMillis = 0L
+        if (!hasHomework) {
+            homeworkNextBoundaryMillis = 0L
+            homeworkNextCountdownTickMillis = 0L
+        }
 
         if (!hasSchedule && !hasHomework) {
             unregisterRuntimeTriggers(appContext)
@@ -328,7 +333,7 @@ object ScheduleWidgetRefreshCoordinator {
         val todayIso = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis).isoDate
         val storeMod = ScheduleLocalStore(appContext).lastModifiedMillis()
         val nightMode = currentNightMode(appContext)
-        val shouldRefresh = shouldTriggerMinuteTickRefresh(
+        val shouldRefreshAll = shouldTriggerMinuteTickRefresh(
             nowMillis = nowMillis,
             currentTodayIso = todayIso,
             lastRenderedDateIso = lastRenderedDateIso,
@@ -340,8 +345,14 @@ object ScheduleWidgetRefreshCoordinator {
             currentHomeworkVersion = homeworkDataVersion.get(),
             lastRenderedHomeworkVersion = lastRenderedHomeworkVersion
         )
-        if (shouldRefresh) {
-            requestRefreshAsync(appContext, WidgetRefreshReason.MINUTE_TICK, force = true)
+        if (shouldRefreshAll) {
+            requestRefreshAsync(appContext, WidgetRefreshReason.MINUTE_TICK, force = true, target = WidgetRefreshTarget.ALL)
+            return
+        }
+        val homeworkCountdownDue = homeworkNextCountdownTickMillis in 1L..nowMillis &&
+            HomeworkWidgetProvider.getActiveWidgetIds(appContext).isNotEmpty()
+        if (homeworkCountdownDue) {
+            requestRefreshAsync(appContext, WidgetRefreshReason.MINUTE_TICK, force = true, target = WidgetRefreshTarget.HOMEWORK_ONLY)
         }
     }
 
@@ -425,7 +436,9 @@ object ScheduleWidgetRefreshCoordinator {
             val storeMod = ScheduleLocalStore(appContext).lastModifiedMillis()
             val hwVersion = homeworkDataVersion.get()
             val nightMode = currentNightMode(appContext)
-            val hasStateOrDataChange = shouldTriggerMinuteTickRefresh(
+            val homeworkCountdownDue = homeworkIds.isNotEmpty() &&
+                homeworkNextCountdownTickMillis in 1L..nowMillis
+            val hasStateOrDataChange = homeworkCountdownDue || shouldTriggerMinuteTickRefresh(
                 nowMillis = nowMillis,
                 currentTodayIso = todayIso,
                 lastRenderedDateIso = lastRenderedDateIso,
@@ -452,7 +465,10 @@ object ScheduleWidgetRefreshCoordinator {
                 (target == WidgetRefreshTarget.ALL || target == WidgetRefreshTarget.HOMEWORK_ONLY)
 
             if (!scheduleIds.isNotEmpty()) scheduleNextBoundaryMillis = 0L
-            if (!homeworkIds.isNotEmpty()) homeworkNextBoundaryMillis = 0L
+            if (!homeworkIds.isNotEmpty()) {
+                homeworkNextBoundaryMillis = 0L
+                homeworkNextCountdownTickMillis = 0L
+            }
 
             if (refreshSchedule) {
                 ScheduleWidgetProvider.performCoordinatedRefresh(
@@ -463,13 +479,14 @@ object ScheduleWidgetRefreshCoordinator {
                 )
             }
             if (refreshHomework) {
-                val hwNext = HomeworkWidgetProvider.performCoordinatedRefresh(
+                val hwBoundaries = HomeworkWidgetProvider.performCoordinatedRefresh(
                     context = appContext,
                     appWidgetIds = homeworkIds,
                     nowMillis = nowMillis,
                     reason = reason
                 )
-                homeworkNextBoundaryMillis = hwNext
+                homeworkNextBoundaryMillis = hwBoundaries.alarmBoundaryMillis
+                homeworkNextCountdownTickMillis = hwBoundaries.countdownTickMillis
                 lastRenderedHomeworkVersion = hwVersion
             }
 
@@ -535,6 +552,7 @@ object ScheduleWidgetRefreshCoordinator {
         val appContext = context.applicationContext
         val timeZone = TimeZone.getDefault()
         homeworkNextBoundaryMillis = HomeworkWidgetProvider.computeNextTransitionMillis(tasks, nowMillis, timeZone)
+        homeworkNextCountdownTickMillis = HomeworkWidgetProvider.computeNextCountdownTickMillis(tasks, nowMillis, timeZone)
         lastRefreshCompletedAtMillis = System.currentTimeMillis()
         lastRenderedDateIso = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone).isoDate
         lastRenderedHomeworkVersion = homeworkDataVersion.get()

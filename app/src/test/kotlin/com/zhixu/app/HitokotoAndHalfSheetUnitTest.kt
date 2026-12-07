@@ -4,6 +4,7 @@ import com.zhixu.app.data.hitokoto.HitokotoFetchResult
 import com.zhixu.app.data.hitokoto.HitokotoQuote
 import com.zhixu.app.data.hitokoto.HitokotoRepository
 import com.zhixu.app.data.hitokoto.HitokotoSettings
+import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import com.zhixu.app.feature.hitokoto.HitokotoMotionMath
 import com.zhixu.app.feature.hitokoto.HitokotoStateMachine
 import com.zhixu.app.feature.hitokoto.HitokotoTextSegmenter
@@ -422,5 +423,149 @@ class HitokotoAndHalfSheetUnitTest {
             "Author line must stay completely visible above effective bottom",
             longExpanded.contentTopDp + 136f <= effectiveBottom
         )
+    }
+
+    @Test
+    fun shatterProfiles_areDeterministicVariedAndMeetExitEnterBoundaryInvariants() {
+        val p1 = HitokotoMotionMath.generateShatterProfiles(seed = 4242L, count = 20)
+        val p1Again = HitokotoMotionMath.generateShatterProfiles(seed = 4242L, count = 20)
+        val p2 = HitokotoMotionMath.generateShatterProfiles(seed = 9898L, count = 20)
+
+        assertEquals(p1, p1Again)
+        assertNotEquals(p1, p2)
+
+        // Neighboring characters have distinct delays, varied drop distances, and both tilt signs
+        assertTrue(p1.any { it.exitTiltDeg > 0f } && p1.any { it.exitTiltDeg < 0f })
+        assertTrue(p1.map { (it.exitDropDp * 10).toInt() }.distinct().size >= 12)
+        assertTrue(p1.map { it.exitBlurBucket }.distinct().size == HitokotoMotionMath.SHATTER_BLUR_BUCKET_COUNT)
+
+        for (prof in p1) {
+            // Exit start = exact resting baseline
+            val exitStart = HitokotoMotionMath.evaluateShatterExit(prof, 0f)
+            assertEquals(0f, exitStart.offsetXDp, 1e-4f)
+            assertEquals(0f, exitStart.offsetYDp, 1e-4f)
+            assertEquals(0f, exitStart.rotationDeg, 1e-4f)
+            assertEquals(0f, exitStart.blurDp, 1e-4f)
+            assertEquals(1f, exitStart.alpha, 1e-4f)
+
+            // Exit mid = falling downward with tilt, blur, and reduced opacity
+            val exitMid = HitokotoMotionMath.evaluateShatterExit(prof, 0.65f)
+            assertTrue(exitMid.offsetYDp > 0f)
+            assertTrue(abs(exitMid.rotationDeg) > 0f)
+            assertTrue(exitMid.blurDp > 0f)
+            assertTrue(exitMid.alpha in 0f..0.99f)
+
+            // Exit end = fully dissolved (alpha == 0f)
+            val exitEnd = HitokotoMotionMath.evaluateShatterExit(prof, 1f)
+            assertEquals(0f, exitEnd.alpha, 1e-4f)
+            assertTrue(exitEnd.offsetYDp >= 20f)
+            assertTrue(exitEnd.blurDp >= 5.5f)
+
+            // Enter start = invisible, blurred, tilted, misaligned
+            val enterStart = HitokotoMotionMath.evaluateShatterEnter(prof, 0f)
+            assertEquals(0f, enterStart.alpha, 1e-4f)
+            assertTrue(enterStart.blurDp >= 5.5f)
+            assertTrue(abs(enterStart.rotationDeg) >= 5f)
+
+            // Enter early = soft low-opacity blurred emergence (no sudden pop-in)
+            val enterEarly = HitokotoMotionMath.evaluateShatterEnter(prof, 0.25f)
+            assertTrue(enterEarly.alpha in 0.05f..0.95f)
+            assertTrue(enterEarly.blurDp > 1f)
+
+            // Enter end = crystal-clear exact resting position (zero residual shift/tilt/blur)
+            val enterEnd = HitokotoMotionMath.evaluateShatterEnter(prof, 1f)
+            assertEquals(0f, enterEnd.offsetXDp, 1e-4f)
+            assertEquals(0f, enterEnd.offsetYDp, 1e-4f)
+            assertEquals(0f, enterEnd.rotationDeg, 1e-4f)
+            assertEquals(0f, enterEnd.blurDp, 1e-4f)
+            assertEquals(1f, enterEnd.alpha, 1e-4f)
+        }
+
+        // Bucket blur ramps up on exit and clarifies to 0 on enter
+        for (bucket in 0 until HitokotoMotionMath.SHATTER_BLUR_BUCKET_COUNT) {
+            assertEquals(0f, HitokotoMotionMath.evaluateShatterBucketBlurDp(bucket, isExiting = true, globalProgress = 0f), 1e-4f)
+            assertTrue(HitokotoMotionMath.evaluateShatterBucketBlurDp(bucket, isExiting = true, globalProgress = 1f) > 5f)
+            assertTrue(HitokotoMotionMath.evaluateShatterBucketBlurDp(bucket, isExiting = false, globalProgress = 0f) > 5f)
+            assertEquals(0f, HitokotoMotionMath.evaluateShatterBucketBlurDp(bucket, isExiting = false, globalProgress = 1f), 1e-4f)
+        }
+    }
+
+    @Test
+    fun hitokotoSettings_default30sRefreshAndTransitionStyleSwitchingDoesNotResetQuote() = runBlocking {
+        val defaults = HitokotoSettings()
+        assertTrue(defaults.autoRefreshEnabled)
+        assertEquals(30, defaults.autoRefreshIntervalSeconds)
+        assertEquals(30_000L, defaults.autoRefreshIntervalMillis)
+        assertEquals(HitokotoTransitionStyle.WATER_SURFACE, defaults.transitionStyle)
+        assertTrue(defaults.effectiveWaterTransition)
+        assertFalse(defaults.effectiveShatterTransition)
+
+        assertEquals("30 秒", HitokotoSettings.formatIntervalSeconds(30))
+        assertEquals("1 分钟", HitokotoSettings.formatIntervalSeconds(60))
+        assertEquals("1 分 30 秒", HitokotoSettings.formatIntervalSeconds(90))
+        assertEquals("5 分钟", HitokotoSettings.formatIntervalSeconds(300))
+
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val fetchCalls = AtomicInteger(0)
+            val initialQuote = HitokotoQuote(id = "q-init", text = "长风破浪会有时，直挂云帆济沧海。", from = "行路难", fromWho = "李白")
+            val machine = HitokotoStateMachine(
+                scope = testScope,
+                fetchInitialQuote = { initialQuote },
+                fetchSwitchQuote = {
+                    fetchCalls.incrementAndGet()
+                    HitokotoFetchResult.Success(HitokotoQuote(id = "q-new", text = "新句子"))
+                },
+                initialSettings = defaults,
+                initialCachedQuote = initialQuote,
+                clockElapsedMs = { System.currentTimeMillis() }
+            )
+
+            val beforeVersion = machine.uiState.value.quoteVersion
+            machine.updateSettings {
+                it.copy(
+                    waterTransitionEnabled = true,
+                    transitionStyle = HitokotoTransitionStyle.SHATTER_REASSEMBLE
+                )
+            }
+
+            // Switching transition style takes effect immediately without resetting quote or fetching network
+            assertTrue(machine.uiState.value.settings.effectiveShatterTransition)
+            assertEquals(initialQuote, machine.uiState.value.currentQuote)
+            assertEquals(beforeVersion, machine.uiState.value.quoteVersion)
+            assertEquals(HitokotoTransitionPhase.Visible, machine.uiState.value.phase)
+            assertEquals(0, fetchCalls.get())
+
+            // Custom second interval is clamped safely, never overwritten by derived minutes, and retained
+            machine.updateSettings {
+                it.copy(
+                    autoRefreshIntervalSeconds = 45,
+                    autoRefreshIntervalMinutes = 1,
+                    autoRefreshIntervalCustomized = true
+                )
+            }
+            assertEquals(45, machine.uiState.value.settings.safeAutoRefreshIntervalSeconds)
+            assertEquals(45_000L, machine.uiState.value.settings.autoRefreshIntervalMillis)
+            assertTrue(machine.uiState.value.settings.autoRefreshIntervalCustomized)
+
+            // Setting seconds equal to previous seconds while minutes differs MUST NOT overwrite seconds to minutes*60
+            machine.updateSettings {
+                it.copy(
+                    autoRefreshIntervalSeconds = 45,
+                    autoRefreshIntervalMinutes = 5,
+                    autoRefreshIntervalCustomized = true
+                )
+            }
+            assertEquals(45, machine.uiState.value.settings.safeAutoRefreshIntervalSeconds)
+
+            // Below minimum clamps cleanly to MIN_AUTO_REFRESH_SECONDS (5s)
+            machine.updateSettings {
+                it.copy(autoRefreshIntervalSeconds = 2, autoRefreshIntervalCustomized = true)
+            }
+            assertEquals(HitokotoSettings.MIN_AUTO_REFRESH_SECONDS, machine.uiState.value.settings.safeAutoRefreshIntervalSeconds)
+            assertEquals(5, HitokotoSettings.MIN_AUTO_REFRESH_SECONDS)
+        } finally {
+            testScope.cancel()
+        }
     }
 }

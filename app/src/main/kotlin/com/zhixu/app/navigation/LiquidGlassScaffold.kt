@@ -431,7 +431,9 @@ fun LiquidGlassScaffold(
                                 hitokotoSettings = hitokotoUiState.settings,
                                 onHitokotoMasterChange = { hitokotoViewModel.setMasterEnabled(it) },
                                 onHitokotoFloatingChange = { hitokotoViewModel.setFloatingEnabled(it) },
-                                onHitokotoWaterTransitionChange = { hitokotoViewModel.setWaterTransitionEnabled(it) },
+                                onHitokotoTransitionModeChange = { enabled, style ->
+                                    hitokotoViewModel.setTransitionMode(enabled, style)
+                                },
                                 onHitokotoIdleTakeoverChange = { hitokotoViewModel.setIdleTitleTakeoverEnabled(it) },
                                 onHitokotoAutoRefreshChange = { hitokotoViewModel.setAutoRefreshEnabled(it) },
                                 onOpenHitokotoAutoRefreshInterval = { showHitokotoIntervalSheet = true },
@@ -631,10 +633,10 @@ fun LiquidGlassScaffold(
                     // TIER 3A5: Hitokoto Auto-Refresh Interval Half-Sheet (above Dock)
                     HitokotoAutoRefreshSheet(
                         show = showHitokotoIntervalSheet,
-                        currentIntervalMinutes = hitokotoUiState.settings.safeAutoRefreshIntervalMinutes,
+                        currentIntervalSeconds = hitokotoUiState.settings.safeAutoRefreshIntervalSeconds,
                         onDismiss = { showHitokotoIntervalSheet = false },
-                        onConfirmInterval = { minutes ->
-                            hitokotoViewModel.setAutoRefreshIntervalMinutes(minutes)
+                        onConfirmIntervalSeconds = { seconds ->
+                            hitokotoViewModel.setAutoRefreshIntervalSeconds(seconds)
                         }
                     )
 

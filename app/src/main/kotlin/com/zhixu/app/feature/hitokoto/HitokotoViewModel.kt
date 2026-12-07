@@ -11,6 +11,7 @@ import com.zhixu.app.data.hitokoto.HitokotoQuote
 import com.zhixu.app.data.hitokoto.HitokotoRepository
 import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.data.hitokoto.HitokotoSettingsStore
+import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -260,9 +261,27 @@ class HitokotoStateMachine(
 
     fun updateSettings(transform: (HitokotoSettings) -> HitokotoSettings) {
         val prev = _uiState.value.settings
-        val next = transform(prev).let { s ->
-            s.copy(autoRefreshIntervalMinutes = s.safeAutoRefreshIntervalMinutes)
+        val rawNext = transform(prev)
+        val minutesChangedOnly = !rawNext.autoRefreshIntervalCustomized &&
+            rawNext.autoRefreshIntervalMinutes != prev.autoRefreshIntervalMinutes &&
+            rawNext.autoRefreshIntervalSeconds == prev.autoRefreshIntervalSeconds
+        val normalizedSeconds = if (minutesChangedOnly) {
+            rawNext.safeAutoRefreshIntervalMinutes * 60
+        } else {
+            rawNext.safeAutoRefreshIntervalSeconds
         }
+        val normalizedMinutes = if (minutesChangedOnly) {
+            rawNext.safeAutoRefreshIntervalMinutes
+        } else {
+            ((normalizedSeconds + 59) / 60).coerceIn(
+                HitokotoSettings.MIN_AUTO_REFRESH_MINUTES,
+                HitokotoSettings.MAX_AUTO_REFRESH_MINUTES
+            )
+        }
+        val next = rawNext.copy(
+            autoRefreshIntervalMinutes = normalizedMinutes,
+            autoRefreshIntervalSeconds = normalizedSeconds
+        )
         if (next == prev) return
         saveSettings(next)
 
@@ -289,7 +308,7 @@ class HitokotoStateMachine(
             return
         }
 
-        val intervalChanged = prev.safeAutoRefreshIntervalMinutes != next.safeAutoRefreshIntervalMinutes
+        val intervalChanged = prev.safeAutoRefreshIntervalSeconds != next.safeAutoRefreshIntervalSeconds
         val autoSwitchChanged = prev.effectiveAutoRefresh != next.effectiveAutoRefresh
         if (intervalChanged || autoSwitchChanged) {
             rescheduleAutoRefresh(resetFullInterval = true)
@@ -299,8 +318,13 @@ class HitokotoStateMachine(
     private fun armExitWatchdog(token: Long) {
         watchdogJob?.cancel()
         if (exitWatchdogMs <= 0L) return
+        val timeout = if (_uiState.value.settings.effectiveShatterTransition) {
+            maxOf(exitWatchdogMs, 1_100L)
+        } else {
+            exitWatchdogMs
+        }
         watchdogJob = scope.launch {
-            delay(exitWatchdogMs)
+            delay(timeout)
             if (token == activeRequestId && _uiState.value.phase == HitokotoTransitionPhase.Exiting) {
                 onExitAnimationCompleted(token)
             }
@@ -310,8 +334,13 @@ class HitokotoStateMachine(
     private fun armEnterWatchdog(token: Long) {
         watchdogJob?.cancel()
         if (enterWatchdogMs <= 0L) return
+        val timeout = if (_uiState.value.settings.effectiveShatterTransition) {
+            maxOf(enterWatchdogMs, 1_250L)
+        } else {
+            enterWatchdogMs
+        }
         watchdogJob = scope.launch {
-            delay(enterWatchdogMs)
+            delay(timeout)
             if (token == activeRequestId && _uiState.value.phase == HitokotoTransitionPhase.Entering) {
                 onEnterAnimationCompleted(token)
             }
@@ -416,6 +445,19 @@ class HitokotoViewModel(application: Application) : AndroidViewModel(application
         machine.updateSettings { it.copy(waterTransitionEnabled = enabled) }
     }
 
+    /**
+     * Switches transition effect style (`水面沉浮` / `击散重组` / `简洁淡入淡出`) immediately without
+     * resetting the displayed quote or triggering any network fetch.
+     */
+    fun setTransitionMode(enabled: Boolean, style: HitokotoTransitionStyle) {
+        machine.updateSettings {
+            it.copy(
+                waterTransitionEnabled = enabled,
+                transitionStyle = style
+            )
+        }
+    }
+
     fun setIdleTitleTakeoverEnabled(enabled: Boolean) {
         machine.updateSettings { it.copy(idleTitleTakeoverEnabled = enabled) }
     }
@@ -424,15 +466,30 @@ class HitokotoViewModel(application: Application) : AndroidViewModel(application
         machine.updateSettings { it.copy(autoRefreshEnabled = enabled) }
     }
 
-    fun setAutoRefreshIntervalMinutes(minutes: Int) {
+    fun setAutoRefreshIntervalSeconds(seconds: Int) {
+        val safeSec = seconds.coerceIn(
+            HitokotoSettings.MIN_AUTO_REFRESH_SECONDS,
+            HitokotoSettings.MAX_AUTO_REFRESH_SECONDS
+        )
+        val derivedMin = ((safeSec + 59) / 60).coerceIn(
+            HitokotoSettings.MIN_AUTO_REFRESH_MINUTES,
+            HitokotoSettings.MAX_AUTO_REFRESH_MINUTES
+        )
         machine.updateSettings {
             it.copy(
-                autoRefreshIntervalMinutes = minutes.coerceIn(
-                    HitokotoSettings.MIN_AUTO_REFRESH_MINUTES,
-                    HitokotoSettings.MAX_AUTO_REFRESH_MINUTES
-                )
+                autoRefreshIntervalSeconds = safeSec,
+                autoRefreshIntervalMinutes = derivedMin,
+                autoRefreshIntervalCustomized = true
             )
         }
+    }
+
+    fun setAutoRefreshIntervalMinutes(minutes: Int) {
+        val safeMin = minutes.coerceIn(
+            HitokotoSettings.MIN_AUTO_REFRESH_MINUTES,
+            HitokotoSettings.MAX_AUTO_REFRESH_MINUTES
+        )
+        setAutoRefreshIntervalSeconds(safeMin * 60)
     }
 
     override fun onCleared() {

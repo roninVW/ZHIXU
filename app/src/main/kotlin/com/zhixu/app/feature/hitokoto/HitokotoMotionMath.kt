@@ -43,10 +43,44 @@ data class CharacterMotionProfile(
 )
 
 /**
+ * Per-character randomized parameters for the 「击散重组」 (Shatter & Reassemble) transition.
+ * Generated deterministically per quote/transition so recompositions never re-roll mid-animation
+ * while adjacent characters receive visibly distinct stagger delays, tilt angles, and drop distances.
+ */
+@Immutable
+data class CharacterShatterProfile(
+    val exitDelayFraction: Float,   // 0.00..0.34 staggered onset during exit
+    val exitTiltDeg: Float,         // +-8..+-28 deg random impact tilt
+    val exitDropDp: Float,          // 20..46 dp downward fall distance
+    val exitDriftXDp: Float,        // -10..+10 dp subtle horizontal scatter
+    val exitPeakBlurDp: Float,      // 5.5..8.5 dp progressive exit blur
+    val exitBlurBucket: Int,        // 0..2 staggered GPU blur layer bucket
+    val enterDelayFraction: Float,  // 0.00..0.32 staggered onset during reassembly
+    val enterStartTiltDeg: Float,   // +-5..+-18 deg initial tilt before settling
+    val enterStartOffsetXDp: Float, // -6.5..+6.5 dp initial horizontal misalignment
+    val enterStartOffsetYDp: Float, // -10..+14 dp initial vertical misalignment
+    val enterStartBlurDp: Float,    // 5.5..8.0 dp initial enter blur
+    val enterBlurBucket: Int        // 0..2 staggered GPU blur layer bucket
+)
+
+/**
+ * Evaluated per-glyph transform for one frame of 「击散重组」.
+ */
+@Immutable
+data class GlyphShatterTransform(
+    val offsetXDp: Float,
+    val offsetYDp: Float,
+    val rotationDeg: Float,
+    val blurDp: Float,
+    val alpha: Float
+)
+
+/**
  * Pure, allocation-free motion math for Hitokoto (一言):
  * 1. Water-surface emerge & sink (`computeWaterSurfaceMotion`, with blur quantization)
- * 2. Independent per-character randomized floating (`generateCharacterProfiles` + `evaluateFloatXDp` / `evaluateFloatYDp`)
- * 3. 10-second idle title takeover coordination (`computeIdleTakeoverMotion`)
+ * 2. Shatter & reassemble per-character exit/enter (`generateShatterProfiles` + `evaluateShatterExit` / `evaluateShatterEnter`)
+ * 3. Independent per-character randomized floating (`generateCharacterProfiles` + `evaluateFloatXDp` / `evaluateFloatYDp`)
+ * 4. 10-second idle title takeover coordination (`computeIdleTakeoverMotion`)
  */
 object HitokotoMotionMath {
 
@@ -55,6 +89,15 @@ object HitokotoMotionMath {
 
     /** Smooth gentle acceleration curve for sinking beneath water. */
     val SinkEasing = CubicBezierEasing(0.42f, 0.0f, 0.58f, 1.0f)
+
+    /** Duration (ms) for 「击散重组」 old-quote shatter exit. */
+    const val SHATTER_EXIT_DURATION_MS = 620
+
+    /** Duration (ms) for 「击散重组」 new-quote blur-to-clear reassembly. */
+    const val SHATTER_ENTER_DURATION_MS = 680
+
+    /** Number of staggered GPU blur buckets used during shatter transitions (bounds RenderEffect cost). */
+    const val SHATTER_BLUR_BUCKET_COUNT = 3
 
     /** Idle wait threshold before Hitokoto expands to take over the page title (~10 seconds). */
     const val IDLE_TAKEOVER_DELAY_MS = 10_000L
@@ -113,6 +156,198 @@ object HitokotoMotionMath {
     fun quantizeBlurDp(blurDp: Float, stepDp: Float = 0.5f): Float {
         if (blurDp < stepDp) return 0f
         return (blurDp / stepDp).roundToInt() * stepDp
+    }
+
+    /**
+     * Generates [count] independent [CharacterShatterProfile]s seeded by [seed].
+     * Enforces anti-clustering against the immediate predecessor so neighboring glyphs never share
+     * synchronized timing or identical tilt/drop vectors.
+     */
+    fun generateShatterProfiles(seed: Long, count: Int): List<CharacterShatterProfile> {
+        if (count <= 0) return emptyList()
+        val rng = Random(seed * 2862933555777941757L + 3037000493L)
+        val out = ArrayList<CharacterShatterProfile>(count)
+        var prevExitDelay = -1f
+        var prevEnterDelay = -1f
+        var prevTiltSign = 0f
+
+        for (i in 0 until count) {
+            var exitDelay = rng.nextFloat() * 0.34f
+            if (prevExitDelay >= 0f && abs(exitDelay - prevExitDelay) < 0.085f) {
+                exitDelay = (exitDelay + 0.145f) % 0.34f
+            }
+            prevExitDelay = exitDelay
+
+            val tiltSign = when {
+                prevTiltSign == 0f -> if (rng.nextBoolean()) 1f else -1f
+                rng.nextFloat() < 0.72f -> -prevTiltSign
+                else -> prevTiltSign
+            }
+            prevTiltSign = tiltSign
+
+            val exitTiltDeg = tiltSign * (8f + rng.nextFloat() * 20f) // +-8..+-28 deg
+            val exitDropDp = 20f + rng.nextFloat() * 26f              // 20..46 dp
+            val driftSign = if (rng.nextFloat() < 0.65f) tiltSign else -tiltSign
+            val exitDriftXDp = driftSign * (1.8f + rng.nextFloat() * 8.2f)
+            val exitPeakBlurDp = 5.5f + rng.nextFloat() * 3.0f
+            val exitBucket = ((exitDelay / 0.34f) * SHATTER_BLUR_BUCKET_COUNT)
+                .toInt()
+                .coerceIn(0, SHATTER_BLUR_BUCKET_COUNT - 1)
+
+            var enterDelay = rng.nextFloat() * 0.32f
+            if (prevEnterDelay >= 0f && abs(enterDelay - prevEnterDelay) < 0.08f) {
+                enterDelay = (enterDelay + 0.135f) % 0.32f
+            }
+            prevEnterDelay = enterDelay
+
+            val enterTiltSign = if (rng.nextBoolean()) 1f else -1f
+            val enterStartTiltDeg = enterTiltSign * (5f + rng.nextFloat() * 13f) // +-5..+-18 deg
+            val enterStartOffsetXDp = (rng.nextFloat() * 2f - 1f) * 6.5f
+            val enterStartOffsetYDp = -10f + rng.nextFloat() * 24f // -10..+14 dp
+            val enterStartBlurDp = 5.5f + rng.nextFloat() * 2.5f
+            val enterBucket = ((enterDelay / 0.32f) * SHATTER_BLUR_BUCKET_COUNT)
+                .toInt()
+                .coerceIn(0, SHATTER_BLUR_BUCKET_COUNT - 1)
+
+            out.add(
+                CharacterShatterProfile(
+                    exitDelayFraction = exitDelay,
+                    exitTiltDeg = exitTiltDeg,
+                    exitDropDp = exitDropDp,
+                    exitDriftXDp = exitDriftXDp,
+                    exitPeakBlurDp = exitPeakBlurDp,
+                    exitBlurBucket = exitBucket,
+                    enterDelayFraction = enterDelay,
+                    enterStartTiltDeg = enterStartTiltDeg,
+                    enterStartOffsetXDp = enterStartOffsetXDp,
+                    enterStartOffsetYDp = enterStartOffsetYDp,
+                    enterStartBlurDp = enterStartBlurDp,
+                    enterBlurBucket = enterBucket
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Evaluates one character's shatter exit state for [globalProgress] in `0f..1f`:
+     * - `0f`: exact resting baseline (`0, 0, 0, 0, alpha=1f`).
+     * - `0f..1f`: staggered random impact tilt, gravity-accelerated downward fall, lateral scatter,
+     *   progressive blur, and opacity fade.
+     * - `1f`: completely dissolved (`alpha = 0f`).
+     */
+    fun evaluateShatterExit(
+        profile: CharacterShatterProfile,
+        globalProgress: Float,
+        distanceScale: Float = 1f
+    ): GlyphShatterTransform {
+        val g = globalProgress.coerceIn(0f, 1f)
+        if (g <= 0f) {
+            return GlyphShatterTransform(0f, 0f, 0f, 0f, 1f)
+        }
+        if (g >= 1f) {
+            return GlyphShatterTransform(
+                offsetXDp = profile.exitDriftXDp * distanceScale,
+                offsetYDp = profile.exitDropDp * distanceScale,
+                rotationDeg = profile.exitTiltDeg,
+                blurDp = profile.exitPeakBlurDp,
+                alpha = 0f
+            )
+        }
+        val denom = (1f - profile.exitDelayFraction).coerceAtLeast(0.05f)
+        val local = ((g - profile.exitDelayFraction) / denom).coerceIn(0f, 1f)
+        if (local <= 0f) {
+            return GlyphShatterTransform(0f, 0f, 0f, 0f, 1f)
+        }
+        val tiltCurve = 1f - (1f - local).pow(2.2f)
+        val fallCurve = local.pow(1.85f)
+        val driftCurve = local.pow(1.25f)
+        val blurDp = local.pow(1.15f) * profile.exitPeakBlurDp
+        val alpha = (1f - local.pow(1.45f)).coerceIn(0f, 1f)
+        return GlyphShatterTransform(
+            offsetXDp = profile.exitDriftXDp * distanceScale * driftCurve,
+            offsetYDp = profile.exitDropDp * distanceScale * fallCurve,
+            rotationDeg = profile.exitTiltDeg * tiltCurve,
+            blurDp = blurDp,
+            alpha = alpha
+        )
+    }
+
+    /**
+     * Evaluates one character's blur-to-clear reassembly state for [globalProgress] in `0f..1f`:
+     * - `0f`: invisible at start of enter phase (`alpha = 0f`, full initial tilt/offset/blur).
+     * - `0f..1f`: softly appears blurred at low opacity, then clarifies while easing from subtle
+     *   misalignment and random tilt back into its exact resting glyph position.
+     * - `1f`: crystal clear at exact resting baseline (`0, 0, 0, 0, alpha=1f`).
+     */
+    fun evaluateShatterEnter(
+        profile: CharacterShatterProfile,
+        globalProgress: Float,
+        distanceScale: Float = 1f
+    ): GlyphShatterTransform {
+        val g = globalProgress.coerceIn(0f, 1f)
+        if (g >= 1f) {
+            return GlyphShatterTransform(0f, 0f, 0f, 0f, 1f)
+        }
+        if (g <= 0f) {
+            return GlyphShatterTransform(
+                offsetXDp = profile.enterStartOffsetXDp * distanceScale,
+                offsetYDp = profile.enterStartOffsetYDp * distanceScale,
+                rotationDeg = profile.enterStartTiltDeg,
+                blurDp = profile.enterStartBlurDp,
+                alpha = 0f
+            )
+        }
+        val denom = (1f - profile.enterDelayFraction).coerceAtLeast(0.05f)
+        val local = ((g - profile.enterDelayFraction) / denom).coerceIn(0f, 1f)
+        val eased = EmergeEasing.transform(local)
+        val remain = 1f - eased
+
+        // Soft blurred low-opacity emergence before staggered focus snap-in (avoids sudden pop-in)
+        val preAlpha = (g / (profile.enterDelayFraction + 0.14f)).coerceIn(0f, 1f) * 0.28f
+        val alpha = lerp(preAlpha, 1f, eased).coerceIn(0f, 1f)
+        val blurDp = (1f - local).pow(1.1f) * profile.enterStartBlurDp
+
+        return GlyphShatterTransform(
+            offsetXDp = profile.enterStartOffsetXDp * distanceScale * remain,
+            offsetYDp = profile.enterStartOffsetYDp * distanceScale * remain,
+            rotationDeg = profile.enterStartTiltDeg * remain,
+            blurDp = blurDp,
+            alpha = alpha
+        )
+    }
+
+    /**
+     * Computes quantized-friendly Gaussian blur radius (dp) for one of the [SHATTER_BLUR_BUCKET_COUNT]
+     * staggered shatter layers so early/mid/late characters blur & clarify progressively without
+     * allocating a RenderEffect per individual character.
+     */
+    fun evaluateShatterBucketBlurDp(
+        bucket: Int,
+        isExiting: Boolean,
+        globalProgress: Float,
+        maxBlurDp: Float = 7.5f
+    ): Float {
+        val g = globalProgress.coerceIn(0f, 1f)
+        val delay = if (isExiting) {
+            when (bucket.coerceIn(0, SHATTER_BLUR_BUCKET_COUNT - 1)) {
+                0 -> 0.04f
+                1 -> 0.16f
+                else -> 0.28f
+            }
+        } else {
+            when (bucket.coerceIn(0, SHATTER_BLUR_BUCKET_COUNT - 1)) {
+                0 -> 0.04f
+                1 -> 0.15f
+                else -> 0.26f
+            }
+        }
+        val local = ((g - delay) / (1f - delay)).coerceIn(0f, 1f)
+        return if (isExiting) {
+            local.pow(1.15f) * maxBlurDp
+        } else {
+            (1f - local).pow(1.1f) * maxBlurDp
+        }
     }
 
     /**

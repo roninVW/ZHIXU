@@ -645,24 +645,29 @@ class ScheduleExtensionsUnitTest {
         assertFalse(selected[0].isOverdue)
         assertTrue(selected[0].isUrgent)
         assertEquals("未完成", selected[0].statusLabel)
+        assertEquals("4小时", selected[0].countdownLabel)
         assertEquals("今天 18:00", selected[0].formattedDueTime)
 
         assertFalse(selected[1].isOverdue)
         assertFalse(selected[1].isUrgent)
+        assertEquals("3天9时", selected[1].countdownLabel)
         assertEquals("9/10 23:59", selected[1].formattedDueTime)
 
         // Secondary expiration check promotes overdue TODO to EXPIRED & explicitly marks overdue
         assertTrue(selected[2].isOverdue)
         assertEquals(TaskStatus.EXPIRED, selected[2].effectiveStatus)
         assertEquals("已逾期", selected[2].statusLabel)
-        assertEquals("已逾期 2小时", selected[2].formattedDueTime)
+        assertEquals("已逾期 2小时", selected[2].countdownLabel)
+        assertEquals("今天 12:00", selected[2].formattedDueTime)
 
         assertTrue(selected[3].isOverdue)
         assertEquals("已逾期", selected[3].statusLabel)
+        assertEquals("已逾期 4天", selected[3].countdownLabel)
 
         assertFalse(selected[4].isOverdue)
         assertEquals("未完成", selected[4].statusLabel)
-        assertEquals("无截止时间", selected[4].formattedDueTime)
+        assertEquals("未设置", selected[4].countdownLabel)
+        assertEquals("未设置", selected[4].formattedDueTime)
 
         // All completed -> clean empty state list
         val allDone = HomeworkWidgetProvider.selectTasksForWidget(listOf(submitted, graded, exam), now, testTz)
@@ -673,13 +678,32 @@ class ScheduleExtensionsUnitTest {
     fun homeworkWidget_adaptsCapacityComputesTransitionsAndSharesCoordinatorCleanly() {
         val now = epochOf(2026, 9, 7, 14, 0)
 
-        // Due time formatting across relative & absolute windows
-        assertEquals("无截止时间", HomeworkWidgetProvider.formatDueTime(null, false, now, testTz))
+        // Countdown formatting: upcoming, imminent, cross-day, overdue, and undated
+        assertEquals("未设置", HomeworkWidgetProvider.formatCountdown(null, false, now))
+        assertEquals("不足1分钟", HomeworkWidgetProvider.formatCountdown(now + 30_000L, false, now))
+        assertEquals("35分钟", HomeworkWidgetProvider.formatCountdown(now + 35L * 60_000L, false, now))
+        assertEquals("4小时", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 7, 18, 0), false, now))
+        assertEquals("5时20分", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 7, 19, 20), false, now))
+        assertEquals("2天5时", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 9, 19, 0), false, now))
+        assertEquals("3天", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 10, 14, 0), false, now))
+        assertEquals("已逾期 1分钟内", HomeworkWidgetProvider.formatCountdown(now - 20_000L, true, now))
+        assertEquals("已逾期 30分钟", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 7, 13, 30), true, now))
+        assertEquals("已逾期 2小时", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 7, 12, 0), true, now))
+        assertEquals("已逾期 2天", HomeworkWidgetProvider.formatCountdown(epochOf(2026, 9, 5, 10, 0), true, now))
+
+        // Cross-midnight boundary: 23:45 -> next day 00:15 stays strictly positive ("30分钟"), never negative
+        val lateNight = epochOf(2026, 9, 7, 23, 45)
+        val afterMidnight = epochOf(2026, 9, 8, 0, 15)
+        assertEquals("30分钟", HomeworkWidgetProvider.formatCountdown(afterMidnight, false, lateNight))
+        assertEquals("明天 00:15", HomeworkWidgetProvider.formatDueTime(afterMidnight, false, lateNight, testTz))
+        assertEquals("已逾期 30分钟", HomeworkWidgetProvider.formatCountdown(lateNight, true, afterMidnight))
+        assertEquals("昨天 23:45", HomeworkWidgetProvider.formatDueTime(lateNight, true, afterMidnight, testTz))
+
+        // Due date/time formatting across relative & absolute windows
+        assertEquals("未设置", HomeworkWidgetProvider.formatDueTime(null, false, now, testTz))
         assertEquals("今天 23:59", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 7, 23, 59), false, now, testTz))
         assertEquals("明天 18:00", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 8, 18, 0), false, now, testTz))
         assertEquals("9/12 10:00", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 12, 10, 0), false, now, testTz))
-        assertEquals("已逾期 30分钟", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 7, 13, 30), true, now, testTz))
-        assertEquals("已逾期 2天", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 5, 10, 0), true, now, testTz))
 
         // Adaptive slot counts never overflow across compact to large widget heights
         assertEquals(0 to 0, HomeworkWidgetProvider.computeVisibleCapacity(0, 180))
@@ -707,11 +731,25 @@ class ScheduleExtensionsUnitTest {
             epochOf(2026, 9, 7, 16, 0),
             HomeworkWidgetProvider.computeNextTransitionMillis(listOf(dueAt1600), now, testTz)
         )
+        // Countdown tick for <24h upcoming aligns to next minute; >=24h upcoming aligns to next hour change
+        assertEquals(
+            now + 60_000L,
+            HomeworkWidgetProvider.computeNextCountdownTickMillis(listOf(dueAt1600), now, testTz)
+        )
         val dueIn2Days = dueAt1600.copy(key = "h_tr_2", dueAt = epochOf(2026, 9, 9, 10, 0))
         // Midnight (2026-09-08 00:00:02) comes before 2026-09-08 10:00 (24h before due)
         assertEquals(
             epochOf(2026, 9, 8, 0, 0) + 2_000L,
             HomeworkWidgetProvider.computeNextTransitionMillis(listOf(dueIn2Days), now, testTz)
+        )
+        assertEquals(
+            now + 3_600_000L,
+            HomeworkWidgetProvider.computeNextCountdownTickMillis(listOf(dueIn2Days), now, testTz)
+        )
+        val overdue2h = dueAt1600.copy(key = "h_tr_3", dueAt = epochOf(2026, 9, 7, 12, 0))
+        assertEquals(
+            epochOf(2026, 9, 7, 15, 0),
+            HomeworkWidgetProvider.computeNextCountdownTickMillis(listOf(overdue2h), now, testTz)
         )
 
         // Shared coordinator merges targets & picks earliest combined alarm boundary without duplication

@@ -161,10 +161,12 @@
                             android:id="@+id/hw_slot_0_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
@@ -241,10 +243,12 @@
                             android:id="@+id/hw_slot_1_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
@@ -321,10 +325,12 @@
                             android:id="@+id/hw_slot_2_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
@@ -401,10 +407,12 @@
                             android:id="@+id/hw_slot_3_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
@@ -481,10 +489,12 @@
                             android:id="@+id/hw_slot_4_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
@@ -561,10 +571,12 @@
                             android:id="@+id/hw_slot_5_status"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="6dp"
+                            android:ellipsize="end"
                             android:maxLines="1"
+                            android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
-                            android:textSize="9sp"
+                            android:textSize="9.5sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
