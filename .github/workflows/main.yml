@@ -25,7 +25,7 @@ jobs:
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-      GITEE_OWNER: roninVW
+      GITEE_OWNER: Okia114
       GITEE_REPO: ${{ secrets.GITEE_REPO || github.event.repository.name }}
       GITEE_USERNAME: ${{ secrets.GITEE_USERNAME || secrets.GITEE_OWNER }}
 
