@@ -1,0 +1,17 @@
+- name: sync-release-to-gitee
+  # You may pin to the exact commit or the version.
+  # uses: H-TWINKLE/sync-action@cd9e88d42f83b995d6838b10017bf2c3e71bde68
+  uses: H-TWINKLE/sync-action@v1.0
+  with:
+    # gitee 用户名, 项目URL中可获取
+    gitee_owner: Llokia
+    # gitee 项目名, 项目URL中可获取
+    gitee_repo: ZHIXU
+    # gitee api token
+    gitee_token: ${{ secrets.GITEE_TOKEN }}
+    # github 用户名, 项目URL中可获取
+    github_owner: roninVW
+    # github 项目名, 项目URL中可获取
+    github_repo: ZHIXU
+    # 上传附件失败后的尝试次数
+    gitee_upload_retry_times: # optional
