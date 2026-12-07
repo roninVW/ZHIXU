@@ -24,22 +24,60 @@ jobs:
 
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 仅需在仓库 Settings -> Secrets and variables -> Actions -> Repository secrets 中配置 gitee_token（不区分大小写）
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-      GITEE_OWNER: Okia114
-      GITEE_REPO: ${{ secrets.GITEE_REPO || github.event.repository.name }}
-      GITEE_USERNAME: ${{ secrets.GITEE_USERNAME || secrets.GITEE_OWNER }}
+      # 以下三项均可选：留空时自动通过 Gitee Token 获取当前账号名，仓库名默认与 GitHub 仓库同名
+      GITEE_OWNER: ""
+      GITEE_REPO: ${{ github.event.repository.name }}
+      GITEE_USERNAME: ""
 
     steps:
-      - name: 校验必需的 Secrets 配置
+      - name: 校验 Token 并解析 Gitee 仓库信息
         run: |
-          if [ -z "$GITEE_TOKEN" ]; then
-            echo "::error::未配置 Secrets: GITEE_TOKEN（Gitee 私人令牌）"
-            exit 1
-          fi
-          if [ -z "$GITEE_OWNER" ]; then
-            echo "::error::未配置 Secrets: GITEE_OWNER（Gitee 仓库所属空间地址/用户名）"
-            exit 1
-          fi
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ.get("GITEE_TOKEN", "").strip()
+          if not token:
+              print("::error::未配置 Repository Secret: gitee_token（GITEE_TOKEN）")
+              sys.exit(1)
+
+          owner = os.environ.get("GITEE_OWNER", "").strip()
+          username = os.environ.get("GITEE_USERNAME", "").strip()
+          repo = os.environ.get("GITEE_REPO", "").strip().removesuffix(".git")
+
+          if not owner or not username:
+              url = f"https://gitee.com/api/v5/user?access_token={urllib.parse.quote(token, safe='')}"
+              req = urllib.request.Request(url, headers={"User-Agent": "github-to-gitee-release-sync"})
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      user_info = json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  print(f"::error::通过 GITEE_TOKEN 获取 Gitee 用户信息失败 ({e.code}): {err_body}")
+                  print("::error::请确认 Token 有效且包含 user_info 权限，或在 main.yml 的 env 中手动填写 GITEE_OWNER 与 GITEE_USERNAME。")
+                  sys.exit(1)
+
+              login = (user_info.get("login") or "").strip()
+              if not login:
+                  print("::error::无法从 Gitee API 返回结果中解析用户名 (login)。")
+                  sys.exit(1)
+
+              owner = owner or login
+              username = username or login
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"GITEE_OWNER={owner}\n")
+              f.write(f"GITEE_USERNAME={username}\n")
+              f.write(f"GITEE_REPO={repo}\n")
+
+          print(f"已解析 Gitee 目标仓库: https://gitee.com/{owner}/{repo} (推送账号: {username})")
+          PYEOF
 
       - name: 获取 GitHub Release 信息
         id: release_info
