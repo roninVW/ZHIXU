@@ -1,17 +1,345 @@
-- name: sync-release-to-gitee
-  # You may pin to the exact commit or the version.
-  # uses: H-TWINKLE/sync-action@cd9e88d42f83b995d6838b10017bf2c3e71bde68
-  uses: H-TWINKLE/sync-action@v1.0
-  with:
-    # gitee 用户名, 项目URL中可获取
-    gitee_owner: Llokia
-    # gitee 项目名, 项目URL中可获取
-    gitee_repo: ZHIXU
-    # gitee api token
-    gitee_token: ${{ secrets.GITEE_TOKEN }}
-    # github 用户名, 项目URL中可获取
-    github_owner: roninVW
-    # github 项目名, 项目URL中可获取
-    github_repo: ZHIXU
-    # 上传附件失败后的尝试次数
-    gitee_upload_retry_times: # optional
+name: Sync GitHub Release to Gitee
+
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "指定要同步的 Release Tag（留空则同步最新 Release）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitee-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-release:
+    name: Sync Release to Gitee
+    runs-on: ubuntu-latest
+
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+      GITEE_OWNER: roninVW
+      GITEE_REPO: ${{ secrets.GITEE_REPO || github.event.repository.name }}
+      GITEE_USERNAME: ${{ secrets.GITEE_USERNAME || secrets.GITEE_OWNER }}
+
+    steps:
+      - name: 校验必需的 Secrets 配置
+        run: |
+          if [ -z "$GITEE_TOKEN" ]; then
+            echo "::error::未配置 Secrets: GITEE_TOKEN（Gitee 私人令牌）"
+            exit 1
+          fi
+          if [ -z "$GITEE_OWNER" ]; then
+            echo "::error::未配置 Secrets: GITEE_OWNER（Gitee 仓库所属空间地址/用户名）"
+            exit 1
+          fi
+
+      - name: 获取 GitHub Release 信息
+        id: release_info
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          event_name = os.environ["EVENT_NAME"]
+          event_action = os.environ.get("EVENT_ACTION", "")
+          event_tag = os.environ.get("EVENT_TAG", "")
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+          github_output = os.environ["GITHUB_OUTPUT"]
+
+          def set_output(k, v):
+              with open(github_output, "a", encoding="utf-8") as f:
+                  f.write(f"{k}={v}\n")
+
+          if event_name == "release" and event_action == "deleted":
+              print(f"检测到删除 Release 事件，Tag: {event_tag}")
+              set_output("mode", "delete")
+              set_output("tag_name", event_tag)
+              sys.exit(0)
+
+          target_tag = event_tag if event_name == "release" else input_tag
+          if target_tag:
+              encoded_tag = urllib.parse.quote(target_tag, safe="")
+              api_url = f"https://api.github.com/repos/{repo}/releases/tags/{encoded_tag}"
+          else:
+              api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+
+          req = urllib.request.Request(
+              api_url,
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "github-to-gitee-release-sync",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req) as resp:
+                  release_data = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as e:
+              err_body = e.read().decode("utf-8", errors="replace")
+              print(f"::error::获取 GitHub Release 失败 ({e.code}): {err_body}")
+              sys.exit(1)
+
+          if release_data.get("draft"):
+              print("当前 Release 为草稿状态，跳过同步。")
+              set_output("mode", "skip")
+              sys.exit(0)
+
+          with open("/tmp/github_release.json", "w", encoding="utf-8") as f:
+              json.dump(release_data, f, ensure_ascii=False)
+
+          tag_name = release_data["tag_name"]
+          target_commitish = release_data.get("target_commitish") or default_branch
+          print(f"待同步 Release: tag={tag_name}, title={release_data.get('name')}, assets={len(release_data.get('assets', []))}")
+
+          set_output("mode", "upsert")
+          set_output("tag_name", tag_name)
+          set_output("target_commitish", target_commitish)
+          PYEOF
+
+      - name: 检出仓库代码与标签
+        if: steps.release_info.outputs.mode == 'upsert'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 同步分支与 Tag 到 Gitee
+        if: steps.release_info.outputs.mode == 'upsert'
+        env:
+          TAG_NAME: ${{ steps.release_info.outputs.tag_name }}
+          TARGET_COMMITISH: ${{ steps.release_info.outputs.target_commitish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
+
+          user = urllib.parse.quote(os.environ["GITEE_USERNAME"], safe="")
+          token = urllib.parse.quote(os.environ["GITEE_TOKEN"], safe="")
+          owner = os.environ["GITEE_OWNER"]
+          repo = os.environ["GITEE_REPO"]
+          tag_name = os.environ["TAG_NAME"]
+          target_commitish = os.environ["TARGET_COMMITISH"]
+          default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+
+          gitee_url = f"https://{user}:{token}@gitee.com/{owner}/{repo}.git"
+
+          def run_git(*args):
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              if res.stdout:
+                  print(res.stdout.replace(token, "***"))
+              if res.stderr:
+                  print(res.stderr.replace(token, "***"), file=sys.stderr)
+              if res.returncode != 0:
+                  print(f"::error::git 命令执行失败 (exit {res.returncode})")
+                  sys.exit(res.returncode)
+
+          # 推送默认分支与目标分支（若存在），确保 Gitee 侧分支与提交完整
+          for branch in {default_branch, target_commitish}:
+              if not branch:
+                  continue
+              ref_check = subprocess.run(
+                  ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch}"]
+              )
+              if ref_check.returncode == 0:
+                  print(f"推送分支到 Gitee: {branch}")
+                  run_git("push", gitee_url, f"refs/remotes/origin/{branch}:refs/heads/{branch}", "--force")
+
+          # 推送目标 Tag
+          print(f"推送 Tag 到 Gitee: {tag_name}")
+          run_git("push", gitee_url, f"refs/tags/{tag_name}:refs/tags/{tag_name}", "--force")
+          PYEOF
+
+      - name: 同步 Release 及附件到 Gitee
+        if: steps.release_info.outputs.mode != 'skip'
+        env:
+          SYNC_MODE: ${{ steps.release_info.outputs.mode }}
+          TAG_NAME: ${{ steps.release_info.outputs.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          mode = os.environ["SYNC_MODE"]
+          tag_name = os.environ["TAG_NAME"]
+          gitee_token = os.environ["GITEE_TOKEN"]
+          gitee_owner = os.environ["GITEE_OWNER"]
+          gitee_repo = os.environ["GITEE_REPO"]
+          github_token = os.environ["GITHUB_TOKEN"]
+          default_branch = os.environ.get("DEFAULT_BRANCH", "main")
+
+          api_base = f"https://gitee.com/api/v5/repos/{gitee_owner}/{gitee_repo}"
+
+          def gitee_request(method, path, payload=None, allow_404=False):
+              headers = {"User-Agent": "github-to-gitee-release-sync"}
+              if payload is not None:
+                  url = f"{api_base}{path}"
+                  body_data = {"access_token": gitee_token, **payload}
+                  data = json.dumps(body_data).encode("utf-8")
+                  headers["Content-Type"] = "application/json;charset=UTF-8"
+              else:
+                  sep = "&" if "?" in path else "?"
+                  url = f"{api_base}{path}{sep}access_token={urllib.parse.quote(gitee_token, safe='')}"
+                  data = None
+
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      body = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(body) if body.strip() else None)
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  if allow_404 and e.code == 404:
+                      return 404, None
+                  print(f"::error::Gitee API {method} {path} 失败 ({e.code}): {err_body}")
+                  sys.exit(1)
+
+          encoded_tag = urllib.parse.quote(tag_name, safe="")
+          status, existing_release = gitee_request("GET", f"/releases/tags/{encoded_tag}", allow_404=True)
+
+          # 1. 处理删除事件
+          if mode == "delete":
+              if status == 200 and existing_release:
+                  rel_id = existing_release["id"]
+                  print(f"正在删除 Gitee Release (tag={tag_name}, id={rel_id})...")
+                  gitee_request("DELETE", f"/releases/{rel_id}")
+                  print("Gitee Release 已删除。")
+              else:
+                  print(f"Gitee 中不存在 Tag 为 {tag_name} 的 Release，无需删除。")
+              sys.exit(0)
+
+          # 2. 创建或更新 Gitee Release
+          with open("/tmp/github_release.json", "r", encoding="utf-8") as f:
+              gh_release = json.load(f)
+
+          release_name = (gh_release.get("name") or "").strip() or tag_name
+          release_body = (gh_release.get("body") or "").strip() or f"Release {tag_name}"
+          prerelease = bool(gh_release.get("prerelease", False))
+          target_commitish = gh_release.get("target_commitish") or default_branch
+
+          if status == 200 and existing_release:
+              rel_id = existing_release["id"]
+              print(f"Gitee Release 已存在 (id={rel_id})，正在更新...")
+              _, gitee_release = gitee_request(
+                  "PATCH",
+                  f"/releases/{rel_id}",
+                  payload={
+                      "tag_name": tag_name,
+                      "name": release_name,
+                      "body": release_body,
+                      "prerelease": prerelease,
+                  },
+              )
+          else:
+              print(f"正在创建 Gitee Release (tag={tag_name})...")
+              _, gitee_release = gitee_request(
+                  "POST",
+                  "/releases",
+                  payload={
+                      "tag_name": tag_name,
+                      "name": release_name,
+                      "body": release_body,
+                      "target_commitish": target_commitish,
+                      "prerelease": prerelease,
+                  },
+              )
+              rel_id = gitee_release["id"]
+
+          print(f"Gitee Release 同步成功，ID: {rel_id}")
+
+          # 3. 同步 Release 附件
+          gh_assets = gh_release.get("assets", [])
+          _, existing_files = gitee_request("GET", f"/releases/{rel_id}/attach_files")
+          existing_files = existing_files or []
+
+          # 清理旧附件（同名覆盖或已从 GitHub 删除的附件）
+          for old_file in existing_files:
+              old_id = old_file.get("id")
+              old_name = old_file.get("name")
+              if old_id is not None:
+                  print(f"清理 Gitee 旧附件: {old_name} (id={old_id})")
+                  gitee_request("DELETE", f"/releases/{rel_id}/attach_files/{old_id}")
+
+          if not gh_assets:
+              print("该 Release 无附件需要上传。")
+              sys.exit(0)
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              for asset in gh_assets:
+                  asset_name = os.path.basename(asset["name"])
+                  asset_api_url = asset["url"]
+                  local_path = os.path.join(tmpdir, asset_name)
+
+                  print(f"下载 GitHub 附件: {asset_name} ...")
+                  dl_res = subprocess.run(
+                      [
+                          "curl",
+                          "-fSL",
+                          "-H", f"Authorization: Bearer {github_token}",
+                          "-H", "Accept: application/octet-stream",
+                          "-o", local_path,
+                          asset_api_url,
+                      ]
+                  )
+                  if dl_res.returncode != 0:
+                      print(f"::error::下载附件失败: {asset_name}")
+                      sys.exit(1)
+
+                  print(f"上传附件到 Gitee: {asset_name} ...")
+                  upload_url = f"{api_base}/releases/{rel_id}/attach_files"
+                  escaped_path = local_path.replace("\\", "\\\\").replace('"', '\\"')
+                  ul_res = subprocess.run(
+                      [
+                          "curl",
+                          "-sS",
+                          "-w", "\n%{http_code}",
+                          "-X", "POST",
+                          "-F", f"access_token={gitee_token}",
+                          "-F", f'file=@"{escaped_path}"',
+                          upload_url,
+                      ],
+                      capture_output=True,
+                      text=True,
+                  )
+                  lines = ul_res.stdout.rsplit("\n", 1)
+                  resp_body = lines[0] if len(lines) > 1 else ""
+                  http_code = lines[-1].strip() if lines else ""
+
+                  if ul_res.returncode != 0 or not http_code.startswith("2"):
+                      print(f"::error::上传附件 {asset_name} 失败 (HTTP {http_code}): {resp_body} {ul_res.stderr}")
+                      sys.exit(1)
+
+                  print(f"附件上传成功: {asset_name}")
+
+          print("全部 Release 内容与附件已同步完成！")
+          PYEOF
