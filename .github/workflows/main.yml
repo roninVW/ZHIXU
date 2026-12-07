@@ -27,9 +27,9 @@ jobs:
       # 仅需在仓库 Settings -> Secrets and variables -> Actions -> Repository secrets 中配置 gitee_token（不区分大小写）
       GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
       # 以下三项均可选：留空时自动通过 Gitee Token 获取当前账号名，仓库名默认与 GitHub 仓库同名
-      GITEE_OWNER: ""
+      GITEE_OWNER: "Okia114"
       GITEE_REPO: ${{ github.event.repository.name }}
-      GITEE_USERNAME: ""
+      GITEE_USERNAME: "Okia114"
 
     steps:
       - name: 校验 Token 并解析 Gitee 仓库信息
