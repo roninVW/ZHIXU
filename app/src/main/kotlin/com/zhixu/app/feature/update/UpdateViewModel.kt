@@ -14,7 +14,10 @@ import com.zhixu.app.data.update.ApkInstaller
 import com.zhixu.app.data.update.ApkVerifier
 import com.zhixu.app.data.update.ApkVerifyResult
 import com.zhixu.app.data.update.GitHubReleaseService
+import com.zhixu.app.data.update.GiteeReleaseService
 import com.zhixu.app.data.update.SharedPrefsUpdateCacheStore
+import com.zhixu.app.data.update.SharedPrefsUpdateChannelStore
+import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateRepository
 import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.data.update.VerifiedUpdatePackage
@@ -30,6 +33,7 @@ import java.io.File
 data class UpdateScreenState(
     val currentVersionName: String = BuildConfig.VERSION_NAME,
     val currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    val selectedChannel: UpdateChannel = UpdateChannel.DEFAULT,
     val status: UpdateUiState = UpdateUiState.Idle,
     val lastCheckedAt: Long = 0L,
     val cachedAvailableUpdate: VerifiedUpdatePackage? = null,
@@ -38,27 +42,38 @@ data class UpdateScreenState(
 )
 
 /**
- * Activity-scoped ViewModel managing GitHub Release update checks, streaming APK downloads,
- * SHA-256 & package verification, and Android system installer handoff.
+ * Activity-scoped ViewModel managing dual-channel (Gitee default + GitHub optional) Release
+ * update checks, streaming APK downloads, SHA-256 & package verification, and Android system
+ * installer handoff. Each channel maintains strictly isolated ETag, cache, and request state.
  */
 class UpdateViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val cacheStore = SharedPrefsUpdateCacheStore(application)
-    private val service = GitHubReleaseService()
-    private val repository = UpdateRepository(
-        service = service,
-        cache = cacheStore,
-        localApplicationId = BuildConfig.APPLICATION_ID,
-        localVersionCode = BuildConfig.VERSION_CODE
+    private val channelStore = SharedPrefsUpdateChannelStore(application)
+    private val repositories: Map<UpdateChannel, UpdateRepository> = mapOf(
+        UpdateChannel.GITEE to UpdateRepository(
+            service = GiteeReleaseService(),
+            cache = SharedPrefsUpdateCacheStore(application, UpdateChannel.GITEE),
+            localApplicationId = BuildConfig.APPLICATION_ID,
+            localVersionCode = BuildConfig.VERSION_CODE
+        ),
+        UpdateChannel.GITHUB to UpdateRepository(
+            service = GitHubReleaseService(),
+            cache = SharedPrefsUpdateCacheStore(application, UpdateChannel.GITHUB),
+            localApplicationId = BuildConfig.APPLICATION_ID,
+            localVersionCode = BuildConfig.VERSION_CODE
+        )
     )
     private val downloader = ApkDownloader(ApkDownloader.updatesDirectory(application))
     private val verifier = ApkVerifier(AndroidApkArchiveInspector(application))
+
+    private val initialChannel: UpdateChannel = channelStore.getSelectedChannel()
 
     private val _state = MutableStateFlow(
         UpdateScreenState(
             currentVersionName = BuildConfig.VERSION_NAME,
             currentVersionCode = BuildConfig.VERSION_CODE,
-            lastCheckedAt = repository.lastCheckedAt()
+            selectedChannel = initialChannel,
+            lastCheckedAt = repositories.getValue(initialChannel).lastCheckedAt()
         )
     )
     val state: StateFlow<UpdateScreenState> = _state.asStateFlow()
@@ -68,82 +83,169 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     private var autoCheckStarted = false
 
     init {
-        // Hydrate cached evaluation offline (e.g. if user upgraded already, cached stale update clears cleanly)
-        val cached = repository.loadCachedEvaluation()
-        if (cached is UpdateUiState.UpdateAvailable) {
-            _state.value = _state.value.copy(
-                status = cached,
-                cachedAvailableUpdate = cached.update,
-                showSubtleUpdateBanner = true
-            )
-        } else if (cached is UpdateUiState.UpToDate) {
-            _state.value = _state.value.copy(status = cached)
-        }
+        hydrateCachedStateFor(initialChannel, showBannerIfAvailable = true)
         autoCheckIfDue()
     }
 
+    private fun activeRepository(channel: UpdateChannel = _state.value.selectedChannel): UpdateRepository =
+        repositories.getValue(channel)
+
+    private fun isTransferBusy(): Boolean = when (_state.value.status) {
+        is UpdateUiState.Downloading,
+        is UpdateUiState.Downloaded,
+        is UpdateUiState.Verifying,
+        is UpdateUiState.Installing -> true
+        else -> false
+    }
+
+    private fun hydrateCachedStateFor(channel: UpdateChannel, showBannerIfAvailable: Boolean) {
+        val repo = activeRepository(channel)
+        val cached = repo.loadCachedEvaluation()
+        val lastChecked = repo.lastCheckedAt()
+        when (cached) {
+            is UpdateUiState.UpdateAvailable -> {
+                _state.value = _state.value.copy(
+                    selectedChannel = channel,
+                    status = cached,
+                    lastCheckedAt = lastChecked,
+                    cachedAvailableUpdate = cached.update,
+                    showUpdateSheet = false,
+                    showSubtleUpdateBanner = showBannerIfAvailable
+                )
+            }
+            is UpdateUiState.UpToDate -> {
+                _state.value = _state.value.copy(
+                    selectedChannel = channel,
+                    status = cached,
+                    lastCheckedAt = lastChecked,
+                    cachedAvailableUpdate = null,
+                    showUpdateSheet = false,
+                    showSubtleUpdateBanner = false
+                )
+            }
+            else -> {
+                _state.value = _state.value.copy(
+                    selectedChannel = channel,
+                    status = UpdateUiState.Idle,
+                    lastCheckedAt = lastChecked,
+                    cachedAvailableUpdate = null,
+                    showUpdateSheet = false,
+                    showSubtleUpdateBanner = false
+                )
+            }
+        }
+    }
+
     /**
-     * Background startup auto-check respecting the 24-hour interval.
-     * Never pops up modal dialogs if up-to-date or on error; never repeats on recomposition.
+     * Manually switches the active update channel (persisted across launches).
+     * Never shares cache or errors across channels; optionally starts a fresh check immediately.
+     */
+    fun selectUpdateChannel(channel: UpdateChannel, checkImmediately: Boolean = false) {
+        if (isTransferBusy()) return
+        val changed = channel != _state.value.selectedChannel
+        if (changed) {
+            checkJob?.cancel()
+            channelStore.setSelectedChannel(channel)
+            hydrateCachedStateFor(channel, showBannerIfAvailable = false)
+        }
+        if (checkImmediately) {
+            manualCheckForUpdates()
+        }
+    }
+
+    /**
+     * Background startup auto-check respecting the 24-hour interval on the user's selected channel.
+     * Never pops up modal dialogs if up-to-date or on error; never silently switches channels.
      */
     fun autoCheckIfDue() {
         if (autoCheckStarted) return
         autoCheckStarted = true
-        if (!repository.shouldRunAutoCheck()) return
-        runCheck(isManual = false)
+        val channel = _state.value.selectedChannel
+        if (!activeRepository(channel).shouldRunAutoCheck()) return
+        runCheck(targetChannel = channel, isManual = false)
     }
 
     /** User-triggered manual check in Settings (ignores 24h interval, prevents duplicate in-flight checks). */
     fun manualCheckForUpdates() {
+        if (isTransferBusy()) return
         if (checkJob?.isActive == true || _state.value.status is UpdateUiState.Checking) return
-        runCheck(isManual = true)
+        runCheck(targetChannel = _state.value.selectedChannel, isManual = true)
     }
 
-    private fun runCheck(isManual: Boolean) {
+    private fun runCheck(targetChannel: UpdateChannel, isManual: Boolean) {
         checkJob?.cancel()
+        val repo = activeRepository(targetChannel)
         checkJob = viewModelScope.launch {
-            val prevStatus = _state.value.status
+            val prevStatus = _state.value.status.takeUnless { it is UpdateUiState.Checking } ?: UpdateUiState.Idle
             val prevAvailable = _state.value.cachedAvailableUpdate
             if (isManual) {
                 _state.value = _state.value.copy(status = UpdateUiState.Checking)
             }
-            val result = repository.checkForUpdates()
-            val checkedAt = repository.lastCheckedAt()
+            try {
+                val result = repo.checkForUpdates()
+                // Ignore stale result if the user switched channels while the request was in flight
+                if (_state.value.selectedChannel != targetChannel) return@launch
+                val checkedAt = repo.lastCheckedAt()
 
-            when (result) {
-                is UpdateUiState.UpdateAvailable -> {
-                    _state.value = _state.value.copy(
-                        status = result,
-                        lastCheckedAt = checkedAt,
-                        cachedAvailableUpdate = result.update,
-                        showUpdateSheet = isManual,
-                        showSubtleUpdateBanner = !isManual
-                    )
-                }
-
-                is UpdateUiState.UpToDate,
-                is UpdateUiState.NoRelease -> {
-                    _state.value = _state.value.copy(
-                        status = result,
-                        lastCheckedAt = checkedAt,
-                        cachedAvailableUpdate = null,
-                        showSubtleUpdateBanner = false
-                    )
-                }
-
-                is UpdateUiState.Error -> {
-                    // On background auto-check error, keep previous valid cached state quietly
-                    if (!isManual && prevAvailable != null) {
-                        _state.value = _state.value.copy(status = prevStatus)
-                    } else if (isManual) {
+                when (result) {
+                    is UpdateUiState.UpdateAvailable -> {
                         _state.value = _state.value.copy(
                             status = result,
-                            lastCheckedAt = checkedAt
+                            lastCheckedAt = checkedAt,
+                            cachedAvailableUpdate = result.update,
+                            showUpdateSheet = isManual,
+                            showSubtleUpdateBanner = !isManual
                         )
                     }
-                }
 
-                else -> Unit
+                    is UpdateUiState.UpToDate,
+                    is UpdateUiState.NoRelease -> {
+                        _state.value = _state.value.copy(
+                            status = result,
+                            lastCheckedAt = checkedAt,
+                            cachedAvailableUpdate = null,
+                            showSubtleUpdateBanner = false
+                        )
+                    }
+
+                    is UpdateUiState.Error -> {
+                        // On background auto-check error, keep previous valid cached state quietly
+                        if (!isManual && prevAvailable != null) {
+                            _state.value = _state.value.copy(status = prevStatus)
+                        } else if (isManual) {
+                            _state.value = _state.value.copy(
+                                status = result,
+                                lastCheckedAt = checkedAt
+                            )
+                        }
+                    }
+
+                    else -> {
+                        if (_state.value.status is UpdateUiState.Checking) {
+                            _state.value = _state.value.copy(status = prevStatus)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                if (_state.value.selectedChannel == targetChannel && _state.value.status is UpdateUiState.Checking) {
+                    _state.value = _state.value.copy(status = prevStatus)
+                }
+                throw e
+            } catch (e: Exception) {
+                if (_state.value.selectedChannel != targetChannel) return@launch
+                if (isManual) {
+                    _state.value = _state.value.copy(
+                        status = UpdateUiState.Error(
+                            kind = UpdateUiState.ErrorKind.NETWORK,
+                            message = e.message?.takeIf { it.isNotBlank() } ?: "${targetChannel.displayName} 检查更新失败，请稍后重试",
+                            releasePageUrl = targetChannel.releasesPageUrl,
+                            channel = targetChannel
+                        ),
+                        lastCheckedAt = repo.lastCheckedAt()
+                    )
+                } else if (_state.value.status is UpdateUiState.Checking) {
+                    _state.value = _state.value.copy(status = prevStatus)
+                }
             }
         }
     }

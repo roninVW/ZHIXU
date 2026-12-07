@@ -753,7 +753,10 @@ private fun HomeworkExpandedDetailPanel(
                                     text = if (unsavedCount == item.attachments.size) "保存全部预览图" else "保存剩余 ($unsavedCount)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = tokens.accent
+                                    color = tokens.accent,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -804,7 +807,10 @@ private fun HomeworkExpandedDetailPanel(
                         text = "打开学习通原页面",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (tokens.dark) glow.c2 else glow.c1
+                        color = if (tokens.dark) glow.c2 else glow.c1,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -1348,7 +1354,13 @@ private fun AttachmentDetailItemRow(
                     tint = tokens.ink2,
                     modifier = Modifier.size(12.dp)
                 )
-                Text(text = "在线预览", fontSize = 11.sp, color = tokens.ink2)
+                Text(
+                    text = "在线预览",
+                    fontSize = 11.sp,
+                    color = tokens.ink2,
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
 
             when {
@@ -1368,7 +1380,14 @@ private fun AttachmentDetailItemRow(
                             tint = tokens.statusExpired,
                             modifier = Modifier.size(12.dp)
                         )
-                        Text(text = "取消", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = tokens.statusExpired)
+                        Text(
+                            text = "取消",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = tokens.statusExpired,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
 
@@ -1392,7 +1411,9 @@ private fun AttachmentDetailItemRow(
                             text = "查看预览图",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = tokens.statusGraded
+                            color = tokens.statusGraded,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -1418,7 +1439,9 @@ private fun AttachmentDetailItemRow(
                             text = if (isRetry) "重试保存" else "保存预览图",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = tokens.accent
+                            color = tokens.accent,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }

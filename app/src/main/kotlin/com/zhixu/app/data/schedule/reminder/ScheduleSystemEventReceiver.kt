@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,7 +25,11 @@ class ScheduleSystemEventReceiver : BroadcastReceiver() {
         receiverScope.launch {
             try {
                 CourseReminderScheduler.rescheduleAll(appContext)
-                ScheduleWidgetProvider.refreshAllWidgets(appContext)
+                ScheduleWidgetProvider.refreshAllWidgetsSuspend(
+                    context = appContext,
+                    force = true,
+                    reason = WidgetRefreshReason.TIME_OR_DATE_CHANGED
+                )
             } finally {
                 pending.finish()
             }

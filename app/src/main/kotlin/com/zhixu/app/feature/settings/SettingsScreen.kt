@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarViewWeek
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.FormatQuote
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Water
@@ -39,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
@@ -49,7 +53,7 @@ import com.zhixu.app.core.ThemeMode
 import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.data.homework.CourseReminderConfigEntity
 import com.zhixu.app.data.schedule.ZxPortalApiClient
-import com.zhixu.app.data.update.GitHubReleaseService
+import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfig
@@ -67,6 +71,7 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -97,6 +102,7 @@ fun SettingsScreen(
     updateState: UpdateScreenState = UpdateScreenState(),
     onManualCheckUpdate: () -> Unit = {},
     onOpenUpdateDetails: () -> Unit = {},
+    onSelectUpdateChannel: (UpdateChannel, Boolean) -> Unit = { _, _ -> },
     activeSchoolSource: ScheduleSchoolSource = ScheduleSchoolSource.CAMPUS_PORTAL,
     onSchoolSourceChange: (ScheduleSchoolSource) -> Unit = {},
     chaoxingSyncState: ChaoxingScheduleSyncUiState = ChaoxingScheduleSyncUiState(),
@@ -171,7 +177,7 @@ fun SettingsScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     OverlayDropdownPreference(
                         title = "深浅色模式",
-                        summary = "统一驱动 MIUIX 界面与底部液态玻璃 Dock",
+                        summary = "切换浅色、深色或跟随系统",
                         items = themeModeEntries.map { it.label },
                         selectedIndex = themeModeEntries.indexOf(appState.themeMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -189,7 +195,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
                         title = "Monet 动态取色",
-                        summary = "启用 Android 壁纸动态配色方案",
+                        summary = "跟随系统壁纸动态配色",
                         checked = appState.useMonetColor,
                         onCheckedChange = { appState.useMonetColor = it },
                         startAction = {
@@ -204,7 +210,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     OverlayDropdownPreference(
                         title = "课表默认展示模式",
-                        summary = "记住传统课表或日历周视图偏好",
+                        summary = "默认打开传统课表或日历周视图",
                         items = viewModeEntries.map { it.label },
                         selectedIndex = viewModeEntries.indexOf(appState.scheduleViewMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -222,7 +228,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     OverlayDropdownPreference(
                         title = "课表获取方式",
-                        summary = "${activeSchoolSource.subtitle}（切换不会覆盖其他来源或手动课程）",
+                        summary = "${activeSchoolSource.shortName} · 切换保留已有课程",
                         items = schoolSourceEntries.map { it.displayName },
                         selectedIndex = schoolSourceEntries.indexOf(activeSchoolSource).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -240,13 +246,10 @@ fun SettingsScreen(
                     )
                     if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        val cxSummary = buildString {
-                            append(if (chaoxingSyncState.isLoggedIn) chaoxingSyncState.cookieSummary else "未登录学习通")
-                            if (chaoxingSyncState.totalSyncedCourses > 0) {
-                                append(" · 已同步 ${chaoxingSyncState.totalSyncedCourses} 节课程")
-                            } else {
-                                append(" · 点击获取整学期课表")
-                            }
+                        val cxSummary = when {
+                            !chaoxingSyncState.isLoggedIn -> "未登录 · 点击登录并同步课表"
+                            chaoxingSyncState.totalSyncedCourses > 0 -> "已登录 · 已同步 ${chaoxingSyncState.totalSyncedCourses} 节课程"
+                            else -> "已登录 · 点击同步整学期课表"
                         }
                         ArrowPreference(
                             title = "学习通课表同步",
@@ -265,7 +268,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "当前教学周",
-                        summary = "当前设定：第 $baseTeachingWeek 周（点击手动输入或选择，立即刷新课表）",
+                        summary = "第 $baseTeachingWeek 周 · 点击调整教学周",
                         startAction = {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.EventNote,
@@ -281,8 +284,11 @@ fun SettingsScreen(
                         title = "课程时间配置",
                         summary = buildString {
                             append("${activeSchoolSource.shortName} · ${timeConfig.sectionCount} 节")
-                            activeTimeConfigSnapshot?.let { append("（${it.origin.label}）") }
-                            if (hasPendingTimeConfigUpdate) append(" · 有新时间表可更新")
+                            if (hasPendingTimeConfigUpdate) {
+                                append(" · 有新时间表")
+                            } else {
+                                activeTimeConfigSnapshot?.let { append(" · ${it.origin.label}") }
+                            }
                         },
                         startAction = {
                             Icon(
@@ -298,11 +304,11 @@ fun SettingsScreen(
                     OverlayDropdownPreference(
                         title = "课表同步抓取范围",
                         summary = if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
-                            "仅适用于企业微信门户按月拉取模式；学习通模式自动按整学期周次同步"
+                            "仅门户模式生效，学习通按整学期同步"
                         } else if (syncRangeSummary.isNotBlank()) {
-                            "当前范围：$syncRangeSummary（修改后下次同步生效）"
+                            "$syncRangeSummary（下次同步生效）"
                         } else {
-                            "默认抓取本月前后各 2 个月，共 5 个自然月（修改后下次同步生效）"
+                            "前后各 2 个月（共 5 个月）"
                         },
                         items = syncMonthLabels,
                         selectedIndex = selectedSyncMonthIndex,
@@ -334,9 +340,9 @@ fun SettingsScreen(
                     SwitchPreference(
                         title = "课前上课提醒",
                         summary = if (reminderConfig.enabled) {
-                            "已开启 · 课前 ${reminderConfig.leadMinutes} 分钟按实际节次时间推送通知"
+                            "已开启 · 课前 ${reminderConfig.leadMinutes} 分钟提醒"
                         } else {
-                            "开启后将按当前课表时间配置在上课前准时发送提醒"
+                            "上课前按节次时间准时通知"
                         },
                         checked = reminderConfig.enabled,
                         onCheckedChange = onReminderToggleChange,
@@ -352,7 +358,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "提醒提前时间与权限",
-                        summary = "当前提前 ${reminderConfig.leadMinutes} 分钟 · 可自定义分钟数并检查通知与精确定时权限",
+                        summary = "提前 ${reminderConfig.leadMinutes} 分钟 · 设置时间与权限",
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.Alarm,
@@ -372,12 +378,12 @@ fun SettingsScreen(
                             ""
                         }
                         if (lastStr.isNotEmpty()) {
-                            "已写入 $exportedCalendarCount 条日程 · 最近同步 $lastStr · 支持重复去重与一键精准删除"
+                            "已写入 $exportedCalendarCount 条 · $lastStr"
                         } else {
-                            "已写入 $exportedCalendarCount 条日程 · 支持重复去重与一键精准删除"
+                            "已写入 $exportedCalendarCount 条日程 · 支持一键清除"
                         }
                     } else {
-                        "将当前课表按真实教学周批量写入系统日历，并支持一键精准清除"
+                        "按教学周批量同步至系统日历"
                     }
                     ArrowPreference(
                         title = "写入系统日历",
@@ -406,7 +412,7 @@ fun SettingsScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
                         title = "启用动态一言",
-                        summary = "在主页面顶栏上方显示一言语句，点击可切换下一条",
+                        summary = "顶栏显示一言，点击切换下一条",
                         checked = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoMasterChange,
                         startAction = {
@@ -421,7 +427,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
                         title = "文字随机漂浮",
-                        summary = if (hitokotoSettings.enabled) "每个字符独立随机方向、幅度与节奏轻微浮动，关闭后全部静止" else "需先开启「启用动态一言」",
+                        summary = if (hitokotoSettings.enabled) "字符轻缓浮动，关闭后静止" else "需先开启「启用动态一言」",
                         checked = hitokotoSettings.floatingEnabled,
                         enabled = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoFloatingChange,
@@ -437,7 +443,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
                         title = "水面切换动画",
-                        summary = if (hitokotoSettings.enabled) "切换时呈现先沉入水面、再获取新句后浮出效果，关闭则使用简洁淡入淡出" else "需先开启「启用动态一言」",
+                        summary = if (hitokotoSettings.enabled) "切换时水波沉浮，关闭为淡入淡出" else "需先开启「启用动态一言」",
                         checked = hitokotoSettings.waterTransitionEnabled,
                         enabled = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoWaterTransitionChange,
@@ -453,7 +459,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
                         title = "空闲标题替换",
-                        summary = if (hitokotoSettings.enabled) "页面静置约 10 秒后，一言自动居中放大接替页面标题位置" else "需先开启「启用动态一言」",
+                        summary = if (hitokotoSettings.enabled) "静置 10 秒后居中放大展示" else "需先开启「启用动态一言」",
                         checked = hitokotoSettings.idleTitleTakeoverEnabled,
                         enabled = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoIdleTakeoverChange,
@@ -472,9 +478,9 @@ fun SettingsScreen(
                         summary = if (!hitokotoSettings.enabled) {
                             "需先开启「启用动态一言」"
                         } else if (hitokotoSettings.autoRefreshEnabled) {
-                            "每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟自动切换一条新一言（退入后台自动暂停）"
+                            "每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟自动切换（后台暂停）"
                         } else {
-                            "关闭后仅支持手动点击切换，不执行定时请求"
+                            "关闭后仅手动点击切换"
                         },
                         checked = hitokotoSettings.autoRefreshEnabled,
                         enabled = hitokotoSettings.enabled,
@@ -492,9 +498,9 @@ fun SettingsScreen(
                     ArrowPreference(
                         title = "自动更新间隔",
                         summary = if (hitokotoSettings.effectiveAutoRefresh) {
-                            "当前间隔：每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟（点击输入或选择）"
+                            "每 ${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟 · 点击修改"
                         } else {
-                            "当前设定：${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟（需先开启「自动更新语句」）"
+                            "${hitokotoSettings.safeAutoRefreshIntervalMinutes} 分钟 · 需先开启自动更新"
                         },
                         enabled = hitokotoSettings.effectiveAutoRefresh,
                         startAction = {
@@ -521,7 +527,7 @@ fun SettingsScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
                         title = "指示器边缘光谱色散",
-                        summary = "拖拽或切换 Dock 时启用 7 色 AGSL 折射色散",
+                        summary = "切换 Dock 时启用光谱色散",
                         checked = appState.chromaticAberrationEnabled,
                         onCheckedChange = { appState.chromaticAberrationEnabled = it },
                         startAction = {
@@ -536,7 +542,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SliderPreference(
                         title = "Dock 透镜折射强度",
-                        summary = "控制底部液态玻璃边缘弯曲折射幅度",
+                        summary = "调节玻璃边缘折射强度",
                         value = appState.refractionScale,
                         onValueChange = { appState.refractionScale = it },
                         valueRange = 0.25f..1.6f,
@@ -545,7 +551,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SliderPreference(
                         title = "Dock 背景高斯模糊",
-                        summary = "控制底部液态玻璃对后方页面内容的模糊半径",
+                        summary = "调节玻璃背景模糊半径",
                         value = appState.blurScale,
                         onValueChange = { appState.blurScale = it },
                         valueRange = 0.2f..1.8f,
@@ -563,6 +569,14 @@ fun SettingsScreen(
 
             item(key = "about_card") {
                 val isChecking = updateState.status is UpdateUiState.Checking
+                val isTransferBusy = updateState.status is UpdateUiState.Downloading ||
+                    updateState.status is UpdateUiState.Downloaded ||
+                    updateState.status is UpdateUiState.Verifying ||
+                    updateState.status is UpdateUiState.Installing
+                val currentChannel = updateState.selectedChannel
+                val otherChannel = currentChannel.opposite()
+                val updateChannels = UpdateChannel.entries
+                val channelLabels = listOf("Gitee（默认）", "GitHub")
                 val statusLabel = summarizeUpdateStatus(updateState.status)
                 val lastCheckLabel = formatUpdateCheckTime(updateState.lastCheckedAt)
                 val hasUpdate = updateState.cachedAvailableUpdate != null || updateState.status is UpdateUiState.UpdateAvailable
@@ -571,7 +585,7 @@ fun SettingsScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     ArrowPreference(
                         title = "知序 ZHIXU · v${updateState.currentVersionName} (${updateState.currentVersionCode})",
-                        summary = "$statusLabel · 上次检查：$lastCheckLabel",
+                        summary = if (updateState.lastCheckedAt > 0L) "$statusLabel · $lastCheckLabel" else statusLabel,
                         enabled = !isChecking,
                         startAction = {
                             Icon(
@@ -582,50 +596,126 @@ fun SettingsScreen(
                             )
                         },
                         endActions = {
-                            Text(
-                                text = when {
-                                    isChecking -> "检查中…"
-                                    hasUpdate -> "查看更新"
-                                    else -> "检查更新"
-                                },
-                                style = MiuixTheme.textStyles.footnote1,
-                                color = MiuixTheme.colorScheme.primary,
-                                modifier = Modifier.padding(end = 4.dp)
-                            )
+                            if (isChecking) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(end = 4.dp)
+                                ) {
+                                    InfiniteProgressIndicator(
+                                        color = MiuixTheme.colorScheme.primary,
+                                        size = 16.dp,
+                                        strokeWidth = 2.dp,
+                                        orbitingDotSize = 3.dp
+                                    )
+                                    Text(
+                                        text = "检查中",
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        color = MiuixTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = if (hasUpdate) "查看更新" else "检查更新",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(end = 4.dp)
+                                )
+                            }
                         },
                         onClick = {
                             if (hasUpdate) onOpenUpdateDetails() else onManualCheckUpdate()
                         }
                     )
 
-                    if (hasUpdate || errorState != null) {
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    OverlayDropdownPreference(
+                        title = "更新渠道",
+                        summary = "当前：${currentChannel.displayName}",
+                        items = channelLabels,
+                        selectedIndex = updateChannels.indexOf(currentChannel).coerceAtLeast(0),
+                        enabled = !isChecking && !isTransferBusy,
+                        onSelectedIndexChange = { idx ->
+                            val chosen = updateChannels.getOrElse(idx) { UpdateChannel.DEFAULT }
+                            onSelectUpdateChannel(chosen, false)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+
+                    if (errorState != null) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         ArrowPreference(
-                            title = if (errorState != null) "前往 GitHub Release 页面" else "重新检查版本",
-                            summary = errorState?.message ?: "手动从 GitHub Releases 重新拉取最新正式版",
-                            enabled = !isChecking,
+                            title = "切换至 ${otherChannel.displayName} 渠道",
+                            summary = errorState.message,
+                            enabled = !isChecking && !isTransferBusy,
                             startAction = {
                                 Icon(
-                                    imageVector = if (errorState != null) Icons.AutoMirrored.Rounded.OpenInNew else Icons.Rounded.RestartAlt,
+                                    imageVector = Icons.Rounded.SwapHoriz,
                                     contentDescription = null,
                                     tint = MiuixTheme.colorScheme.primary,
                                     modifier = Modifier.padding(end = 14.dp)
                                 )
                             },
-                            onClick = {
-                                if (errorState != null) {
-                                    openUrlInBrowser(context, errorState.releasePageUrl)
-                                } else {
-                                    onManualCheckUpdate()
+                            onClick = { onSelectUpdateChannel(otherChannel, true) }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        ArrowPreference(
+                            title = "前往 ${errorState.channel.displayName} Release",
+                            summary = errorState.channel.releasesPageUrl.removePrefix("https://"),
+                            startAction = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    tint = MiuixTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(end = 14.dp)
+                                )
+                            },
+                            onClick = { openUrlInBrowser(context, errorState.releasePageUrl) }
+                        )
+                    } else if (hasUpdate) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        ArrowPreference(
+                            title = "重新检查版本",
+                            summary = "从 ${currentChannel.displayName} 重新拉取",
+                            enabled = !isChecking,
+                            startAction = {
+                                Icon(
+                                    imageVector = Icons.Rounded.RestartAlt,
+                                    contentDescription = null,
+                                    tint = MiuixTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(end = 14.dp)
+                                )
+                            },
+                            endActions = {
+                                if (isChecking) {
+                                    InfiniteProgressIndicator(
+                                        color = MiuixTheme.colorScheme.primary,
+                                        size = 16.dp,
+                                        strokeWidth = 2.dp,
+                                        orbitingDotSize = 3.dp,
+                                        modifier = Modifier.padding(end = 4.dp)
+                                    )
                                 }
-                            }
+                            },
+                            onClick = onManualCheckUpdate
                         )
                     }
 
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "GitHub 仓库（roninVW/ZHIXU）",
-                        summary = GitHubReleaseService.REPO_PAGE_URL,
+                        title = "${currentChannel.displayName} 仓库",
+                        summary = currentChannel.repoPageUrl.removePrefix("https://"),
                         startAction = {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
@@ -634,13 +724,13 @@ fun SettingsScreen(
                                 modifier = Modifier.padding(end = 14.dp)
                             )
                         },
-                        onClick = { openUrlInBrowser(context, GitHubReleaseService.REPO_PAGE_URL) }
+                        onClick = { openUrlInBrowser(context, currentChannel.repoPageUrl) }
                     )
 
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "恢复默认光学参数",
-                        summary = "将底部 Dock 折射与模糊恢复为 100%",
+                        summary = "折射与模糊恢复为 100%",
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.RestartAlt,
@@ -658,7 +748,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "关于混合 UI 架构",
-                        summary = "知序 ZHIXU · Liquid Glass Dock + MIUIX 0.9.4",
+                        summary = "Liquid Glass Dock + MIUIX 0.9.4",
                         holdDownState = showAboutDialog,
                         startAction = {
                             Icon(

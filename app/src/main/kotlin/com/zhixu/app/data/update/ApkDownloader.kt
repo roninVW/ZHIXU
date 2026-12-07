@@ -29,7 +29,8 @@ sealed class ApkDownloadOutcome {
  */
 class ApkDownloader(
     private val updatesDir: File,
-    private val client: OkHttpClient = defaultClient()
+    private val client: OkHttpClient = defaultClient(),
+    private val requireHttps: Boolean = true
 ) {
     private val activeCall = AtomicReference<Call?>(null)
 
@@ -64,10 +65,15 @@ class ApkDownloader(
             return@withContext ApkDownloadOutcome.Failed("设备存储空间不足，请清理空间后重试")
         }
 
+        val downloadUrl = update.apkAsset.browserDownloadUrl.trim()
+        if (requireHttps && !downloadUrl.startsWith("https://", ignoreCase = true)) {
+            return@withContext ApkDownloadOutcome.Failed("安装包下载地址非安全 HTTPS 链接，已禁止下载")
+        }
+
         val tmpDir = File(updatesDir, ".tmp").apply { mkdirs() }
         val tempFile = File(tmpDir, "${UUID.randomUUID()}.part")
         val req = Request.Builder()
-            .url(update.apkAsset.browserDownloadUrl)
+            .url(downloadUrl)
             .header("Accept", "application/octet-stream,*/*")
             .header("User-Agent", "ZHIXU-Android-Updater")
             .build()
@@ -76,6 +82,9 @@ class ApkDownloader(
 
         try {
             call.execute().use { resp ->
+                if (requireHttps && !resp.request.url.isHttps) {
+                    return@withContext ApkDownloadOutcome.Failed("下载重定向目标非安全 HTTPS 链接，已中止下载")
+                }
                 if (!resp.isSuccessful) {
                     return@withContext ApkDownloadOutcome.Failed("下载 APK 失败（HTTP ${resp.code}）")
                 }

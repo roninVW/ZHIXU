@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Assignment
 import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Category
@@ -74,6 +75,7 @@ import com.zhixu.app.feature.schedule.model.ScheduleUiState
 import com.zhixu.app.feature.schedule.model.WeekdayShortNames
 import com.zhixu.app.ui.components.MiuixHalfSheet
 import com.zhixu.app.ui.miuix.MiuixTagBadge
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
@@ -440,18 +442,54 @@ fun CourseDetailSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 if (onAddLocalFileForCourse != null) {
-                                    TextButton(
-                                        text = "添加本地文件",
+                                    Button(
                                         onClick = { onAddLocalFileForCourse(displayCourse) },
+                                        minHeight = 40.dp,
+                                        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
                                         modifier = Modifier.weight(1f)
-                                    )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = MiuixTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "添加文件",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                                 if (onViewAllLinkedFiles != null) {
-                                    TextButton(
-                                        text = "管理关联文件",
+                                    Button(
                                         onClick = { onViewAllLinkedFiles(displayCourse) },
+                                        minHeight = 40.dp,
+                                        insideMargin = PaddingValues(horizontal = 10.dp, vertical = 9.dp),
                                         modifier = Modifier.weight(1f)
-                                    )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            tint = MiuixTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "管理文件",
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }

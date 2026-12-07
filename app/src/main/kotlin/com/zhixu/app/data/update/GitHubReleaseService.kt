@@ -29,12 +29,18 @@ sealed class GitHubReleaseFetchResult {
  * - Runs strictly on [Dispatchers.IO] with bounded connect/read/call timeouts.
  */
 class GitHubReleaseService(
-    private val latestReleaseApiUrl: String = LATEST_RELEASE_API,
-    private val client: OkHttpClient = defaultClient()
-) {
+    private val latestReleaseApiUrl: String = UpdateChannel.GITHUB.latestReleaseApiUrl,
+    private val client: OkHttpClient = defaultClient(),
+    private val requireHttps: Boolean = true
+) : ReleaseFetchService {
 
-    suspend fun fetchLatestRelease(cachedEtag: String? = null): GitHubReleaseFetchResult =
+    override val channel: UpdateChannel = UpdateChannel.GITHUB
+
+    override suspend fun fetchLatestRelease(cachedEtag: String?): GitHubReleaseFetchResult =
         withContext(Dispatchers.IO) {
+            if (requireHttps && !latestReleaseApiUrl.startsWith("https://", ignoreCase = true)) {
+                return@withContext GitHubReleaseFetchResult.InvalidResponse("GitHub 更新地址必须使用 HTTPS")
+            }
             val reqBuilder = Request.Builder()
                 .url(latestReleaseApiUrl)
                 .header("Accept", "application/vnd.github+json")
@@ -80,16 +86,27 @@ class GitHubReleaseService(
             }
         }
 
-    suspend fun fetchTextAsset(downloadUrl: String): Result<String> = withContext(Dispatchers.IO) {
+    override suspend fun fetchTextAsset(downloadUrl: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
+            val cleanUrl = downloadUrl.trim()
+            if (requireHttps && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                throw IOException("GitHub 清单地址必须使用 HTTPS")
+            }
             val req = Request.Builder()
-                .url(downloadUrl)
+                .url(cleanUrl)
                 .header("Accept", "application/json,text/plain,*/*")
                 .header("User-Agent", "ZHIXU-Android-Updater")
                 .build()
             client.newCall(req).execute().use { resp ->
+                if (requireHttps && !resp.request.url.isHttps) {
+                    throw IOException("GitHub 清单重定向地址非 HTTPS，已拒绝访问")
+                }
                 if (!resp.isSuccessful) {
                     throw IOException("获取版本元数据失败（HTTP ${resp.code}）")
+                }
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if (contentType.contains("text/html")) {
+                    throw IOException("版本元数据地址返回了网页而非 JSON 文件")
                 }
                 val body = resp.body?.string().orEmpty()
                 if (body.isBlank()) throw IOException("版本元数据文件为空")
@@ -98,12 +115,14 @@ class GitHubReleaseService(
         }
     }
 
+    override fun parseCachedReleaseJson(rawJson: String): GitHubRelease? = parseReleaseJson(rawJson)
+
     companion object {
         const val OWNER = "roninVW"
         const val REPO = "ZHIXU"
-        const val REPO_PAGE_URL = "https://github.com/$OWNER/$REPO"
-        const val RELEASES_PAGE_URL = "https://github.com/$OWNER/$REPO/releases"
-        const val LATEST_RELEASE_API = "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
+        val REPO_PAGE_URL: String get() = UpdateChannel.GITHUB.repoPageUrl
+        val RELEASES_PAGE_URL: String get() = UpdateChannel.GITHUB.releasesPageUrl
+        val LATEST_RELEASE_API: String get() = UpdateChannel.GITHUB.latestReleaseApiUrl
 
         fun parseReleaseJson(rawJson: String): GitHubRelease? {
             val trimmed = rawJson.trim()

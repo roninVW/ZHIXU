@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 data class ScheduleDeepLink(
     val destination: String,
     val courseId: String?,
+    val taskKey: String? = null,
     val token: Long = System.nanoTime()
 )
 
@@ -78,11 +79,22 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val dest = intent.getStringExtra(EXTRA_OPEN_DESTINATION)?.trim()
         val courseId = intent.getStringExtra(EXTRA_OPEN_COURSE_ID)?.trim()?.takeIf { it.isNotEmpty() }
-        if (dest == DESTINATION_SCHEDULE || courseId != null) {
-            pendingDeepLink.value = ScheduleDeepLink(
-                destination = dest ?: DESTINATION_SCHEDULE,
-                courseId = courseId
-            )
+        val taskKey = intent.getStringExtra(EXTRA_OPEN_TASK_KEY)?.trim()?.takeIf { it.isNotEmpty() }
+        when {
+            dest == DESTINATION_HOMEWORK || taskKey != null -> {
+                pendingDeepLink.value = ScheduleDeepLink(
+                    destination = DESTINATION_HOMEWORK,
+                    courseId = null,
+                    taskKey = taskKey
+                )
+            }
+            dest == DESTINATION_SCHEDULE || courseId != null -> {
+                pendingDeepLink.value = ScheduleDeepLink(
+                    destination = DESTINATION_SCHEDULE,
+                    courseId = courseId,
+                    taskKey = null
+                )
+            }
         }
     }
 
@@ -108,8 +120,11 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val ACTION_OPEN_SCHEDULE_DEEP_LINK = "com.zhixu.app.action.OPEN_SCHEDULE_DEEP_LINK"
+        const val ACTION_OPEN_HOMEWORK_DEEP_LINK = "com.zhixu.app.action.OPEN_HOMEWORK_DEEP_LINK"
         const val EXTRA_OPEN_DESTINATION = "extra_open_destination"
         const val DESTINATION_SCHEDULE = "schedule"
+        const val DESTINATION_HOMEWORK = "homework"
         const val EXTRA_OPEN_COURSE_ID = "extra_open_course_id"
+        const val EXTRA_OPEN_TASK_KEY = "extra_open_task_key"
     }
 }

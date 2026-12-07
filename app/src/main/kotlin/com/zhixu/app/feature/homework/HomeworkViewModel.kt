@@ -41,6 +41,7 @@ import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.data.homework.normalizeCourseLinkKey
 import com.zhixu.app.data.homework.toDomain
 import com.zhixu.app.data.homework.toEntity
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -302,6 +303,9 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 examSyncError = if (trackExams) result.examSyncError else _uiState.value.examSyncError,
                 lastSyncedAt = if (!result.authExpired && result.courseCount > 0) System.currentTimeMillis() else _uiState.value.lastSyncedAt
             )
+            if (!result.authExpired && (result.courseCount > 0 || result.taskCount > 0)) {
+                ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
+            }
         }
     }
 
@@ -313,6 +317,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
             dao.deletePreviewDemoTasks()
             dao.pruneOrphanQuestions()
             dao.pruneOrphanAttachments()
+            ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
             _uiState.value = _uiState.value.copy(
                 isLoggedIn = stored.isNotBlank(),
                 authSummary = ChaoxingCookieVault.redactedSummary(stored),
@@ -331,6 +336,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
             vault.clear()
             // Clears remote homework cache ONLY — NEVER deletes user's saved files in `local_files`!
             dao.clearAllUserHomeworkData()
+            ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
             _uiState.value = HomeworkBoardUiState(
                 isLoggedIn = false,
                 authSummary = "未登录学习通",
@@ -374,15 +380,48 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
 
     /** Called when user taps "返回对应作业详情" from the Files page. */
     fun focusTaskFromFiles(taskKey: String) {
-        val targetType = tasks.value.firstOrNull { it.task.key == taskKey }?.task?.type
+        focusTaskFromDeepLink(taskKey)
+    }
+
+    /**
+     * Opens a specific homework/exam task detail directly from the desktop Homework Widget or Files.
+     * Cold-start safe: resolves the task from Room even if `tasks` StateFlow hasn't emitted yet.
+     */
+    fun focusTaskFromDeepLink(taskKey: String) {
+        val cached = tasks.value.firstOrNull { it.task.key == taskKey }?.task
         skipNextEntryFilterReset = true
         _uiState.value = _uiState.value.copy(
-            selectedTypeTab = if (targetType == TaskType.EXAM) 1 else 0,
+            selectedTypeTab = if (cached?.type == TaskType.EXAM) 1 else 0,
             selectedStatus = null,
             selectedSubject = null,
             expandedTaskKey = taskKey
         )
-        ensureTaskDetailsLoaded(taskKey, forceRefresh = false)
+        if (cached != null) {
+            ensureTaskDetailsLoaded(taskKey, forceRefresh = false)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                val entity = dao.getTask(taskKey) ?: return@launch
+                val domain = entity.toDomain()
+                _uiState.value = _uiState.value.copy(
+                    selectedTypeTab = if (domain.type == TaskType.EXAM) 1 else 0,
+                    selectedStatus = null,
+                    selectedSubject = null,
+                    expandedTaskKey = taskKey
+                )
+                ensureTaskDetailsLoaded(taskKey, forceRefresh = false, preloadedTask = domain)
+            }
+        }
+    }
+
+    /** Opens the Homework List page cleanly from a widget blank-area tap. */
+    fun openHomeworkListFromDeepLink() {
+        skipNextEntryFilterReset = true
+        _uiState.value = _uiState.value.copy(
+            selectedTypeTab = 0,
+            selectedStatus = TaskStatus.TODO,
+            selectedSubject = null,
+            expandedTaskKey = null
+        )
     }
 
     fun loadPreviewDemo() {
@@ -395,10 +434,15 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
      * Triggered when a user expands a card (or taps retry/refresh inside the detail panel).
      * Supports both [TaskType.WORK] and [TaskType.EXAM].
      */
-    fun ensureTaskDetailsLoaded(taskKey: String, forceRefresh: Boolean = false) {
-        val current = tasks.value.firstOrNull { it.task.key == taskKey } ?: return
-        if (current.task.isPreviewDemo) return
-        if (!forceRefresh && (current.questions.isNotEmpty() || (current.task.detailFetchedAt > 0L && current.task.requirementsSummary.isNotBlank()))) {
+    fun ensureTaskDetailsLoaded(
+        taskKey: String,
+        forceRefresh: Boolean = false,
+        preloadedTask: HomeworkTask? = null
+    ) {
+        val current = tasks.value.firstOrNull { it.task.key == taskKey }
+        val task = current?.task ?: preloadedTask ?: return
+        if (task.isPreviewDemo) return
+        if (!forceRefresh && current != null && (current.questions.isNotEmpty() || (task.detailFetchedAt > 0L && task.requirementsSummary.isNotBlank()))) {
             return
         }
         if (inflightDetails.containsKey(taskKey)) return
@@ -410,7 +454,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 if (!vault.hasCookie()) {
                     throw ChaoxingAuthExpiredException("请先登录学习通后再获取题目详情")
                 }
-                val parsed = source.fetchTaskFullDetails(current.task)
+                val parsed = source.fetchTaskFullDetails(task)
                 val existing = dao.getTask(taskKey)
                 if (existing != null) {
                     val wp = parsed.workParams
@@ -431,6 +475,7 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                         workEnc = wp?.enc?.ifBlank { null } ?: existing.workEnc
                     )
                     dao.upsertTasks(listOf(updated))
+                    ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
                 }
                 if (parsed.questions.isNotEmpty()) {
                     dao.replaceQuestionsIfNonEmpty(taskKey, parsed.questions.map { it.toEntity() })
@@ -1373,5 +1418,6 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
             dao.replaceQuestionsIfNonEmpty(k, list.map { it.toEntity() })
         }
         dao.mergeAttachmentsIfNonEmpty(demoAttachments.map { it.toEntity() })
+        ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
     }
 }

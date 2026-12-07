@@ -1,0 +1,71 @@
+package com.zhixu.app
+
+import android.app.Activity
+import android.app.Application
+import android.os.Bundle
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Standard Android Application entry point:
+ * - Restores desktop widget runtime triggers & timeline transition alarms whenever the process
+ *   starts (including cold start after system process reclamation).
+ * - Tracks app foreground/background transitions so exiting back to the home screen triggers a
+ *   fresh, debounced widget refresh from local storage without any network calls.
+ */
+class ZhixuApplication : Application() {
+
+    private val startedActivityCount = AtomicInteger(0)
+
+    override fun onCreate() {
+        super.onCreate()
+        val appContext = applicationContext
+
+        // Recover widget triggers & schedule fresh transition alarm if any schedule/homework widgets exist
+        if (ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
+            ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+            ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
+                context = appContext,
+                reason = WidgetRefreshReason.PROCESS_START,
+                force = false
+            )
+        }
+
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+            override fun onActivityStarted(activity: Activity) {
+                val count = startedActivityCount.incrementAndGet()
+                if (count == 1 && ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
+                    ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+                    ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
+                        context = appContext,
+                        reason = WidgetRefreshReason.APP_FOREGROUNDED,
+                        force = false
+                    )
+                }
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+
+            override fun onActivityStopped(activity: Activity) {
+                val remaining = startedActivityCount.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0 && !activity.isChangingConfigurations) {
+                    if (ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
+                        ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+                        ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
+                            context = appContext,
+                            reason = WidgetRefreshReason.APP_BACKGROUNDED,
+                            force = false
+                        )
+                    }
+                }
+            }
+
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
+    }
+}

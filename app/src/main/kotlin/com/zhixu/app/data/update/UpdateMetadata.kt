@@ -36,7 +36,8 @@ data class UpdateMetadata(
     val minSupportedVersionCode: Int,
     val apkAssetName: String,
     val sha256: String,
-    val forceUpdate: Boolean
+    val forceUpdate: Boolean,
+    val apkDownloadUrl: String? = null
 ) {
     companion object {
         const val METADATA_ASSET_NAME = "zhixu-update.json"
@@ -76,6 +77,9 @@ data class UpdateMetadata(
                 }
 
                 val forceUpdate = obj.optBoolean("forceUpdate", false)
+                val apkDownloadUrl = obj.optString("apkDownloadUrl", "").trim().takeIf {
+                    it.isNotEmpty() && !it.equals("null", ignoreCase = true)
+                }
 
                 UpdateMetadata(
                     schemaVersion = schemaVersion,
@@ -85,7 +89,8 @@ data class UpdateMetadata(
                     minSupportedVersionCode = minSupported,
                     apkAssetName = apkAssetName,
                     sha256 = sha256,
-                    forceUpdate = forceUpdate
+                    forceUpdate = forceUpdate,
+                    apkDownloadUrl = apkDownloadUrl
                 )
             }
         }
@@ -98,7 +103,8 @@ data class VerifiedUpdatePackage(
     val metadata: UpdateMetadata,
     val apkAsset: GitHubReleaseAsset,
     val isMandatory: Boolean,
-    val belowMinSupported: Boolean
+    val belowMinSupported: Boolean,
+    val channel: UpdateChannel = UpdateChannel.GITHUB
 )
 
 /**
@@ -122,7 +128,8 @@ sealed class UpdateUiState {
     data class Error(
         val kind: ErrorKind,
         val message: String,
-        val releasePageUrl: String = GitHubReleaseService.RELEASES_PAGE_URL
+        val releasePageUrl: String = UpdateChannel.DEFAULT.releasesPageUrl,
+        val channel: UpdateChannel = UpdateChannel.DEFAULT
     ) : UpdateUiState()
 
     data class Downloading(

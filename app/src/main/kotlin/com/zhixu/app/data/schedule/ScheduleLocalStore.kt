@@ -44,6 +44,8 @@ class ScheduleLocalStore(context: Context) {
     private val storeFile: File
         get() = File(appContext.filesDir, "schedule_local_store.json")
 
+    fun lastModifiedMillis(): Long = storeFile.takeIf { it.exists() }?.lastModified() ?: 0L
+
     @Synchronized
     fun load(): PersistedScheduleBundle? {
         val file = storeFile

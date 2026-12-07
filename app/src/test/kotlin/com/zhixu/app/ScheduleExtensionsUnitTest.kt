@@ -9,11 +9,15 @@ import com.zhixu.app.data.homework.HomeworkAttachmentEntity
 import com.zhixu.app.data.homework.HomeworkCollectionEntity
 import com.zhixu.app.data.homework.HomeworkDao
 import com.zhixu.app.data.homework.HomeworkQuestionEntity
+import com.zhixu.app.data.homework.HomeworkTask
 import com.zhixu.app.data.homework.HomeworkTaskEntity
 import com.zhixu.app.data.homework.LocalFileEntity
 import com.zhixu.app.data.homework.ScheduleWidgetStateEntity
 import com.zhixu.app.data.homework.ScheduledCourseAlarmEntity
 import com.zhixu.app.data.homework.StatusHistoryEntity
+import com.zhixu.app.data.homework.Subject
+import com.zhixu.app.data.homework.TaskStatus
+import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.data.homework.TriggeredCourseReminderEntity
 import com.zhixu.app.data.schedule.PersistedScheduleBundle
 import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
@@ -28,8 +32,11 @@ import com.zhixu.app.feature.schedule.model.CourseSource
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
 import com.zhixu.app.feature.schedule.model.SchoolTimeConfigSnapshot
 import com.zhixu.app.feature.schedule.model.SectionSlot
+import com.zhixu.app.feature.homework.widget.HomeworkWidgetProvider
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -335,33 +342,398 @@ class ScheduleExtensionsUnitTest {
     }
 
     @Test
-    fun widgetCourseStatusClassifier_distinguishesEndedOngoingNextAndLaterAcrossWeeks() {
+    fun widgetCourseStatusClassifier_onlyMarksSingleNearestImminentTodayCourse() {
         val c1 = CourseItem("w1", "早八课程", "A101", "", 1, 8 * 60, 9 * 60 + 40, 1, 2, false, 1, 16, source = CourseSource.MANUAL)
-        val c2 = CourseItem("w2", "进行中课程", "B202", "", 1, 10 * 60 + 10, 11 * 60 + 50, 3, 4, false, 1, 16, source = CourseSource.MANUAL)
-        val c3 = CourseItem("w3", "即将开始课程", "C303", "", 1, 14 * 60, 15 * 60 + 40, 5, 6, false, 1, 16, source = CourseSource.MANUAL)
+        val c2 = CourseItem("w2", "上午课程", "B202", "", 1, 10 * 60 + 10, 11 * 60 + 50, 3, 4, false, 1, 16, source = CourseSource.MANUAL)
+        val c3 = CourseItem("w3", "下午课程", "C303", "", 1, 14 * 60, 15 * 60 + 40, 5, 6, false, 1, 16, source = CourseSource.MANUAL)
         val c4 = CourseItem("w4", "晚间课程", "D404", "", 1, 19 * 60, 20 * 60 + 40, 9, 10, false, 1, 16, source = CourseSource.MANUAL)
 
-        val nowAt1030 = epochOf(2026, 9, 7, 10, 30)
+        val today = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
         val snap = ScheduleOccurrenceResolver.fromBundle(
             buildSampleBundle(courses = listOf(c1, c2, c3, c4)),
-            nowMillis = nowAt1030
+            nowMillis = epochOf(2026, 9, 7, 7, 0)
         )
-        val today = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
         val occs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, today, teachingWeek = 1, timeZone = testTz)
         assertEquals(4, occs.size)
 
-        val statuses = ScheduleWidgetProvider.classifyCourseStatuses(occs, nowAt1030)
-        assertEquals(WidgetCourseVisualStatus.ENDED, statuses[occs[0].instanceKey])
-        assertEquals(WidgetCourseVisualStatus.ONGOING, statuses[occs[1].instanceKey])
-        assertEquals(WidgetCourseVisualStatus.UPCOMING_NEXT, statuses[occs[2].instanceKey])
-        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, statuses[occs[3].instanceKey])
+        // 06:30 -> 08:00 is 90m away (> 60m window): NEVER blindly highlight first course
+        val at0630 = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 6, 30), testTz)
+        assertTrue(at0630.values.all { it == WidgetCourseVisualStatus.UPCOMING_LATER })
+
+        // 07:30 -> 08:00 is 30m away: ONLY c1 is UPCOMING_NEXT
+        val at0730 = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 7, 30), testTz)
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_NEXT, at0730[occs[0].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at0730[occs[1].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at0730[occs[2].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at0730[occs[3].instanceKey])
+
+        // 10:30 -> c1 ended, c2 ongoing, c3 is 3h30m away (too far -> UPCOMING_LATER, NOT UPCOMING_NEXT)
+        val at1030 = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 10, 30), testTz)
+        assertEquals(WidgetCourseVisualStatus.ENDED, at1030[occs[0].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.ONGOING, at1030[occs[1].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at1030[occs[2].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at1030[occs[3].instanceKey])
+
+        // 13:15 -> c1 & c2 ended, c3 is 45m away -> ONLY c3 is UPCOMING_NEXT, c4 remains UPCOMING_LATER
+        val at1315 = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 13, 15), testTz)
+        assertEquals(WidgetCourseVisualStatus.ENDED, at1315[occs[0].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.ENDED, at1315[occs[1].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_NEXT, at1315[occs[2].instanceKey])
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, at1315[occs[3].instanceKey])
+
+        // 21:00 -> all today's courses ended -> ZERO UPCOMING_NEXT
+        val at2100 = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 21, 0), testTz)
+        assertTrue(at2100.values.all { it == WidgetCourseVisualStatus.ENDED })
+
+        // Ongoing class + imminent next class + conflicting same-start class:
+        // Ongoing stays ONGOING; strictly ONLY ONE unstarted class gets UPCOMING_NEXT
+        val ongoingC = CourseItem("o1", "进行中", "A1", "", 1, 10 * 60, 11 * 60 + 40, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val nextA = CourseItem("n1", "实验A", "B1", "", 1, 12 * 60, 13 * 60, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val nextB = CourseItem("n2", "实验B", "B2", "", 1, 12 * 60, 13 * 60, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val nextC = CourseItem("n3", "实验C", "B3", "", 1, 12 * 60 + 20, 13 * 60 + 20, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val conflictSnap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(ongoingC, nextA, nextB, nextC)),
+            nowMillis = epochOf(2026, 9, 7, 11, 30)
+        )
+        val conflictOccs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(conflictSnap, today, teachingWeek = 1, timeZone = testTz)
+        val conflictStatuses = ScheduleWidgetProvider.classifyCourseStatuses(conflictOccs, epochOf(2026, 9, 7, 11, 30), testTz)
+        assertEquals(WidgetCourseVisualStatus.ONGOING, conflictStatuses[conflictOccs.first { it.course.id == "o1" }.instanceKey])
+        assertEquals(1, conflictStatuses.values.count { it == WidgetCourseVisualStatus.UPCOMING_NEXT })
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, conflictStatuses[conflictOccs.first { it.course.id == "n3" }.instanceKey])
 
         // Verify next week (weekOffset = 1) date calculation advances exactly +7 days cleanly
-        val curWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowAt1030, weekOffset = 0)
-        val nextWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowAt1030, weekOffset = 1)
+        val curWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(epochOf(2026, 9, 7, 10, 30), weekOffset = 0, timeZone = testTz)
+        val nextWeek = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(epochOf(2026, 9, 7, 10, 30), weekOffset = 1, timeZone = testTz)
         assertEquals("2026-09-07", curWeek.first().isoDate)
         assertEquals("2026-09-14", nextWeek.first().isoDate)
         assertEquals("2026-09-20", nextWeek.last().isoDate)
+    }
+
+    @Test
+    fun widgetCourseStatusClassifier_neverHighlightsFutureDaysOrCrossDayNextClass() {
+        val tueEarly = CourseItem("t1", "周二凌晨实验", "E101", "", 2, 0 * 60 + 15, 1 * 60 + 15, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val tueMorning = CourseItem("t2", "周二早八", "E102", "", 2, 8 * 60, 9 * 60 + 40, 1, 2, false, 1, 16, source = CourseSource.MANUAL)
+        val nextMon = CourseItem("nm1", "下周一早八", "F101", "", 1, 8 * 60, 9 * 60 + 40, 1, 2, false, 2, 16, source = CourseSource.MANUAL)
+
+        val mondayNight2330 = epochOf(2026, 9, 7, 23, 30)
+        val snap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(tueEarly, tueMorning, nextMon)),
+            nowMillis = mondayNight2330
+        )
+
+        // Even at Monday 23:30 (only 45 min before Tuesday 00:15!), Tuesday's class MUST NOT be UPCOMING_NEXT
+        val tuesday = CalendarDayInfo(2026, 9, 8, dayOfWeek = 2, isToday = false)
+        val tueOccs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, tuesday, teachingWeek = 1, timeZone = testTz)
+        assertEquals(2, tueOccs.size)
+        val tueStatuses = ScheduleWidgetProvider.classifyCourseStatuses(tueOccs, mondayNight2330, testTz)
+        assertTrue(tueStatuses.values.none { it == WidgetCourseVisualStatus.UPCOMING_NEXT })
+        assertTrue(tueStatuses.values.all { it == WidgetCourseVisualStatus.UPCOMING_LATER })
+
+        // Next week Monday viewed on current week Monday -> ZERO UPCOMING_NEXT
+        val nextWeekMon = CalendarDayInfo(2026, 9, 14, dayOfWeek = 1, isToday = false)
+        val nextMonOccs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, nextWeekMon, teachingWeek = 2, timeZone = testTz)
+        assertEquals(1, nextMonOccs.size)
+        val nextMonStatuses = ScheduleWidgetProvider.classifyCourseStatuses(nextMonOccs, mondayNight2330, testTz)
+        assertEquals(WidgetCourseVisualStatus.UPCOMING_LATER, nextMonStatuses[nextMonOccs.first().instanceKey])
+    }
+
+    @Test
+    fun widgetBaseSelection_rollsOverAcrossDayAndWeekWhilePreservingSameDaySelection() {
+        val monMorning = epochOf(2026, 9, 7, 9, 0)
+        val monAfternoon = epochOf(2026, 9, 7, 15, 0)
+        val tueMorning = epochOf(2026, 9, 8, 8, 0)
+        val nextMonMorning = epochOf(2026, 9, 14, 8, 0)
+
+        // User manually selected Wednesday on Monday morning
+        val stateFromMon = ScheduleWidgetStateEntity(
+            appWidgetId = 7,
+            selectedDayOfWeek = 3,
+            anchoredWeekMondayIso = "2026-09-07",
+            lastDirection = 1,
+            weekOffset = 0,
+            updatedAt = monMorning
+        )
+
+        // Same day refresh -> preserves Wednesday
+        val sameDay = ScheduleWidgetProvider.resolveBaseSelection(
+            prevState = stateFromMon,
+            currentMondayIso = "2026-09-07",
+            todayInfo = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true),
+            nowMillis = monAfternoon,
+            timeZone = testTz
+        )
+        assertEquals(0, sameDay.weekOffset)
+        assertEquals(3, sameDay.dayOfWeek)
+        assertFalse(sameDay.didAutoRollover)
+
+        // Cross-day within the SAME week (Tuesday arrives) -> rolls over to Today (Tuesday)
+        val crossDay = ScheduleWidgetProvider.resolveBaseSelection(
+            prevState = stateFromMon,
+            currentMondayIso = "2026-09-07",
+            todayInfo = CalendarDayInfo(2026, 9, 8, dayOfWeek = 2, isToday = true),
+            nowMillis = tueMorning,
+            timeZone = testTz
+        )
+        assertEquals(0, crossDay.weekOffset)
+        assertEquals(2, crossDay.dayOfWeek)
+        assertTrue(crossDay.didAutoRollover)
+
+        // Cross-week (next Monday arrives) -> rolls over to Current Week + Monday
+        val stateViewingNextWeek = stateFromMon.copy(weekOffset = 1, selectedDayOfWeek = 5)
+        val crossWeek = ScheduleWidgetProvider.resolveBaseSelection(
+            prevState = stateViewingNextWeek,
+            currentMondayIso = "2026-09-14",
+            todayInfo = CalendarDayInfo(2026, 9, 14, dayOfWeek = 1, isToday = true),
+            nowMillis = nextMonMorning,
+            timeZone = testTz
+        )
+        assertEquals(0, crossWeek.weekOffset)
+        assertEquals(1, crossWeek.dayOfWeek)
+        assertTrue(crossWeek.didAutoRollover)
+    }
+
+    @Test
+    fun widgetRefreshCoordinator_computesExactTransitionsAndDebouncesRedundantBursts() {
+        val c1 = CourseItem("t_c1", "早八", "A1", "", 1, 8 * 60, 9 * 60 + 40, 1, 2, false, 1, 16, source = CourseSource.MANUAL)
+        val tueVeryEarly = CourseItem("t_c2", "周二零点半", "A2", "", 2, 0 * 60 + 30, 1 * 60 + 30, null, null, true, 1, 16, source = CourseSource.MANUAL)
+        val snap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(c1, tueVeryEarly)),
+            nowMillis = epochOf(2026, 9, 7, 6, 30)
+        )
+        val mon = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
+        val tue = CalendarDayInfo(2026, 9, 8, dayOfWeek = 2, isToday = false)
+        val monOccs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, mon, teachingWeek = 1, timeZone = testTz)
+        val tueOccs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, tue, teachingWeek = 1, timeZone = testTz)
+
+        // 06:30 -> imminent window starts at 07:00
+        assertEquals(
+            epochOf(2026, 9, 7, 7, 0),
+            ScheduleWidgetRefreshCoordinator.computeNextTransitionMillis(monOccs, tueOccs, epochOf(2026, 9, 7, 6, 30), testTz)
+        )
+        // 07:30 -> class starts at 08:00
+        assertEquals(
+            epochOf(2026, 9, 7, 8, 0),
+            ScheduleWidgetRefreshCoordinator.computeNextTransitionMillis(monOccs, tueOccs, epochOf(2026, 9, 7, 7, 30), testTz)
+        )
+        // 08:30 -> class ends at 09:40
+        assertEquals(
+            epochOf(2026, 9, 7, 9, 40),
+            ScheduleWidgetRefreshCoordinator.computeNextTransitionMillis(monOccs, tueOccs, epochOf(2026, 9, 7, 8, 30), testTz)
+        )
+        // 23:20 with a 00:30 class tomorrow -> clamped to tomorrow 00:00:00 (NOT 23:30 today!)
+        assertEquals(
+            epochOf(2026, 9, 8, 0, 0),
+            ScheduleWidgetRefreshCoordinator.computeNextTransitionMillis(monOccs, tueOccs, epochOf(2026, 9, 7, 23, 20), testTz)
+        )
+
+        // Minute-tick guard: idle minute returns false; crossing boundary or changing date/store/theme returns true
+        assertFalse(
+            ScheduleWidgetRefreshCoordinator.shouldTriggerMinuteTickRefresh(
+                nowMillis = 10_000L,
+                currentTodayIso = "2026-09-07",
+                lastRenderedDateIso = "2026-09-07",
+                currentStoreModifiedMillis = 5_000L,
+                lastRenderedStoreModifiedMillis = 5_000L,
+                nextScheduledBoundaryMillis = 20_000L,
+                currentNightMode = 16,
+                lastRenderedNightMode = 16
+            )
+        )
+        assertTrue(
+            ScheduleWidgetRefreshCoordinator.shouldTriggerMinuteTickRefresh(
+                nowMillis = 20_000L,
+                currentTodayIso = "2026-09-07",
+                lastRenderedDateIso = "2026-09-07",
+                currentStoreModifiedMillis = 5_000L,
+                lastRenderedStoreModifiedMillis = 5_000L,
+                nextScheduledBoundaryMillis = 20_000L,
+                currentNightMode = 16,
+                lastRenderedNightMode = 16
+            )
+        )
+        assertTrue(
+            ScheduleWidgetRefreshCoordinator.shouldTriggerMinuteTickRefresh(
+                nowMillis = 10_000L,
+                currentTodayIso = "2026-09-07",
+                lastRenderedDateIso = "2026-09-07",
+                currentStoreModifiedMillis = 9_999L,
+                lastRenderedStoreModifiedMillis = 5_000L,
+                nextScheduledBoundaryMillis = 20_000L,
+                currentNightMode = 16,
+                lastRenderedNightMode = 16
+            )
+        )
+
+        // Debounce: suppresses duplicate non-forced burst within 1200ms, never suppresses forced or changed state
+        assertTrue(
+            ScheduleWidgetRefreshCoordinator.shouldSkipDebouncedRefresh(
+                force = false,
+                nowMillis = 10_500L,
+                lastRefreshCompletedAtMillis = 10_000L,
+                hasStateOrDataChange = false
+            )
+        )
+        assertFalse(
+            ScheduleWidgetRefreshCoordinator.shouldSkipDebouncedRefresh(
+                force = true,
+                nowMillis = 10_500L,
+                lastRefreshCompletedAtMillis = 10_000L,
+                hasStateOrDataChange = false
+            )
+        )
+        assertFalse(
+            ScheduleWidgetRefreshCoordinator.shouldSkipDebouncedRefresh(
+                force = false,
+                nowMillis = 10_500L,
+                lastRefreshCompletedAtMillis = 10_000L,
+                hasStateOrDataChange = true
+            )
+        )
+        assertFalse(
+            ScheduleWidgetRefreshCoordinator.shouldSkipDebouncedRefresh(
+                force = false,
+                nowMillis = 11_300L,
+                lastRefreshCompletedAtMillis = 10_000L,
+                hasStateOrDataChange = false
+            )
+        )
+    }
+
+    @Test
+    fun homeworkWidget_filtersCompletedExamsRetainsOverdueAndSortsByDueTimeWithUndatedLast() {
+        val now = epochOf(2026, 9, 7, 14, 0)
+        fun mkTask(
+            key: String,
+            title: String,
+            courseName: String = "数据结构",
+            type: TaskType = TaskType.WORK,
+            status: TaskStatus = TaskStatus.TODO,
+            dueAt: Long? = null
+        ) = HomeworkTask(
+            key = key,
+            courseId = "cid_$key",
+            courseName = courseName,
+            clazzId = "clz_1",
+            subject = Subject.CS,
+            type = type,
+            title = title,
+            status = status,
+            statusText = status.label,
+            dueAt = dueAt
+        )
+
+        val soon = mkTask("k_soon", "第2章栈与队列作业", dueAt = epochOf(2026, 9, 7, 18, 0))
+        val later = mkTask("k_later", "第3章二叉树实验", dueAt = epochOf(2026, 9, 10, 23, 59))
+        val undated = mkTask("k_undated", "开放思考题", dueAt = null)
+        val justOverdueTodo = mkTask("k_overdue_recent", "第1章链表作业", status = TaskStatus.TODO, dueAt = epochOf(2026, 9, 7, 12, 0))
+        val oldOverdue = mkTask("k_overdue_old", "导论预习作业", status = TaskStatus.EXPIRED, dueAt = epochOf(2026, 9, 2, 23, 59))
+        val submitted = mkTask("k_sub", "已提交作业", status = TaskStatus.SUBMITTED, dueAt = epochOf(2026, 9, 7, 16, 0))
+        val graded = mkTask("k_grad", "已批改作业", status = TaskStatus.GRADED, dueAt = epochOf(2026, 9, 6, 16, 0))
+        val exam = mkTask("k_exam", "期中考试", type = TaskType.EXAM, status = TaskStatus.TODO, dueAt = epochOf(2026, 9, 7, 15, 0))
+
+        val selected = HomeworkWidgetProvider.selectTasksForWidget(
+            tasks = listOf(undated, oldOverdue, submitted, later, exam, graded, justOverdueTodo, soon),
+            nowMillis = now,
+            timeZone = testTz
+        )
+
+        // Completed works & exams removed; active nearest-first -> overdue recent-first -> undated last
+        assertEquals(
+            listOf("k_soon", "k_later", "k_overdue_recent", "k_overdue_old", "k_undated"),
+            selected.map { it.task.key }
+        )
+        assertFalse(selected[0].isOverdue)
+        assertTrue(selected[0].isUrgent)
+        assertEquals("未完成", selected[0].statusLabel)
+        assertEquals("今天 18:00", selected[0].formattedDueTime)
+
+        assertFalse(selected[1].isOverdue)
+        assertFalse(selected[1].isUrgent)
+        assertEquals("9/10 23:59", selected[1].formattedDueTime)
+
+        // Secondary expiration check promotes overdue TODO to EXPIRED & explicitly marks overdue
+        assertTrue(selected[2].isOverdue)
+        assertEquals(TaskStatus.EXPIRED, selected[2].effectiveStatus)
+        assertEquals("已逾期", selected[2].statusLabel)
+        assertEquals("已逾期 2小时", selected[2].formattedDueTime)
+
+        assertTrue(selected[3].isOverdue)
+        assertEquals("已逾期", selected[3].statusLabel)
+
+        assertFalse(selected[4].isOverdue)
+        assertEquals("未完成", selected[4].statusLabel)
+        assertEquals("无截止时间", selected[4].formattedDueTime)
+
+        // All completed -> clean empty state list
+        val allDone = HomeworkWidgetProvider.selectTasksForWidget(listOf(submitted, graded, exam), now, testTz)
+        assertTrue(allDone.isEmpty())
+    }
+
+    @Test
+    fun homeworkWidget_adaptsCapacityComputesTransitionsAndSharesCoordinatorCleanly() {
+        val now = epochOf(2026, 9, 7, 14, 0)
+
+        // Due time formatting across relative & absolute windows
+        assertEquals("无截止时间", HomeworkWidgetProvider.formatDueTime(null, false, now, testTz))
+        assertEquals("今天 23:59", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 7, 23, 59), false, now, testTz))
+        assertEquals("明天 18:00", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 8, 18, 0), false, now, testTz))
+        assertEquals("9/12 10:00", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 12, 10, 0), false, now, testTz))
+        assertEquals("已逾期 30分钟", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 7, 13, 30), true, now, testTz))
+        assertEquals("已逾期 2天", HomeworkWidgetProvider.formatDueTime(epochOf(2026, 9, 5, 10, 0), true, now, testTz))
+
+        // Adaptive slot counts never overflow across compact to large widget heights
+        assertEquals(0 to 0, HomeworkWidgetProvider.computeVisibleCapacity(0, 180))
+        assertEquals(1 to 0, HomeworkWidgetProvider.computeVisibleCapacity(1, 110))
+        assertEquals(1 to 3, HomeworkWidgetProvider.computeVisibleCapacity(4, 110))
+        assertEquals(3 to 0, HomeworkWidgetProvider.computeVisibleCapacity(3, 180))
+        assertEquals(2 to 3, HomeworkWidgetProvider.computeVisibleCapacity(5, 180))
+        assertEquals(6 to 0, HomeworkWidgetProvider.computeVisibleCapacity(6, 320))
+        assertEquals(5 to 3, HomeworkWidgetProvider.computeVisibleCapacity(8, 320))
+
+        // Timeline transition picks nearest overdue/urgent boundary or midnight rollover
+        val dueAt1600 = HomeworkTask(
+            key = "h_tr_1",
+            courseId = "c1",
+            courseName = "高数",
+            clazzId = "cl1",
+            subject = Subject.MATH,
+            type = TaskType.WORK,
+            title = "积分练习",
+            status = TaskStatus.TODO,
+            statusText = "未交",
+            dueAt = epochOf(2026, 9, 7, 16, 0)
+        )
+        assertEquals(
+            epochOf(2026, 9, 7, 16, 0),
+            HomeworkWidgetProvider.computeNextTransitionMillis(listOf(dueAt1600), now, testTz)
+        )
+        val dueIn2Days = dueAt1600.copy(key = "h_tr_2", dueAt = epochOf(2026, 9, 9, 10, 0))
+        // Midnight (2026-09-08 00:00:02) comes before 2026-09-08 10:00 (24h before due)
+        assertEquals(
+            epochOf(2026, 9, 8, 0, 0) + 2_000L,
+            HomeworkWidgetProvider.computeNextTransitionMillis(listOf(dueIn2Days), now, testTz)
+        )
+
+        // Shared coordinator merges targets & picks earliest combined alarm boundary without duplication
+        assertEquals(WidgetRefreshTarget.ALL, WidgetRefreshTarget.SCHEDULE_ONLY.merge(WidgetRefreshTarget.HOMEWORK_ONLY))
+        assertEquals(WidgetRefreshTarget.HOMEWORK_ONLY, WidgetRefreshTarget.HOMEWORK_ONLY.merge(WidgetRefreshTarget.HOMEWORK_ONLY))
+        assertEquals(15_000L, ScheduleWidgetRefreshCoordinator.combineNextBoundaries(20_000L, 15_000L))
+        assertEquals(20_000L, ScheduleWidgetRefreshCoordinator.combineNextBoundaries(20_000L, 0L))
+        assertEquals(15_000L, ScheduleWidgetRefreshCoordinator.combineNextBoundaries(0L, 15_000L))
+        assertTrue(
+            ScheduleWidgetRefreshCoordinator.shouldTriggerMinuteTickRefresh(
+                nowMillis = 10_000L,
+                currentTodayIso = "2026-09-07",
+                lastRenderedDateIso = "2026-09-07",
+                currentStoreModifiedMillis = 5_000L,
+                lastRenderedStoreModifiedMillis = 5_000L,
+                nextScheduledBoundaryMillis = 20_000L,
+                currentNightMode = 16,
+                lastRenderedNightMode = 16,
+                currentHomeworkVersion = 2L,
+                lastRenderedHomeworkVersion = 1L
+            )
+        )
     }
 
     private class FakeCalendarGateway : SystemCalendarGateway {

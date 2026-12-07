@@ -13,4 +13,15 @@
     <color name="widget_course_ended_bar">#B6C0CE</color>
     <color name="widget_course_ended_title">#6B7280</color>
     <color name="widget_course_ended_meta">#94A3B8</color>
+    <color name="widget_hw_todo_bg">#EFF5FF</color>
+    <color name="widget_hw_todo_bar">#2563EB</color>
+    <color name="widget_hw_todo_status">#2563EB</color>
+    <color name="widget_hw_urgent_bg">#FFF7ED</color>
+    <color name="widget_hw_urgent_bar">#EA580C</color>
+    <color name="widget_hw_urgent_status">#C2410C</color>
+    <color name="widget_hw_overdue_bg">#FEF2F2</color>
+    <color name="widget_hw_overdue_bar">#DC2626</color>
+    <color name="widget_hw_overdue_status">#DC2626</color>
+    <color name="widget_hw_badge_overdue_bg">#24DC2626</color>
+    <color name="widget_hw_badge_overdue_text">#DC2626</color>
 </resources>

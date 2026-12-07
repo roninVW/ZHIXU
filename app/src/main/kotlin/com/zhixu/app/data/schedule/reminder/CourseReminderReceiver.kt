@@ -13,6 +13,7 @@ import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.homework.TriggeredCourseReminderEntity
 import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,7 +36,11 @@ class CourseReminderReceiver : BroadcastReceiver() {
                 receiverScope.launch {
                     try {
                         CourseReminderScheduler.rescheduleAll(appContext)
-                        ScheduleWidgetProvider.refreshAllWidgets(appContext)
+                        ScheduleWidgetProvider.refreshAllWidgetsSuspend(
+                            context = appContext,
+                            force = true,
+                            reason = WidgetRefreshReason.TIMELINE_TICK
+                        )
                     } finally {
                         pending.finish()
                     }

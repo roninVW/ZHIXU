@@ -3,4 +3,6 @@
     <string name="app_name">知序</string>
     <string name="schedule_widget_label">知序课表</string>
     <string name="schedule_widget_description">展示当前教学周课程安排，支持周一至周日切换与点击直达课程详情</string>
+    <string name="homework_widget_label">知序作业</string>
+    <string name="homework_widget_description">优先展示未完成与已逾期作业，按截止时间排序，点击直达作业详情</string>
 </resources>

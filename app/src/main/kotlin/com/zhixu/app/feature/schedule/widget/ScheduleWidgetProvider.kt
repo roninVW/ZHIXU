@@ -18,6 +18,7 @@ import com.zhixu.app.MainActivity
 import com.zhixu.app.R
 import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.homework.ScheduleWidgetStateEntity
+import com.zhixu.app.data.schedule.ActiveScheduleSnapshot
 import com.zhixu.app.data.schedule.ResolvedCourseOccurrence
 import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
@@ -29,13 +30,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Dynamic visual status of each course occurrence rendered in the 2x3 desktop widget:
  * - [ONGOING]: Currently in session (`startMillis <= now < endMillis`) -> high-contrast active accent card.
- * - [UPCOMING_NEXT]: Nearest imminent upcoming course -> solid vivid `CoursePalette` card as visual focus.
- * - [UPCOMING_LATER]: Future course that is NOT the immediate next one -> soft tinted normal card with accent bar.
+ * - [UPCOMING_NEXT]: Today's single nearest imminent unstarted course (strictly `now < startMillis`,
+ *   on today's local date, within [ScheduleWidgetProvider.UPCOMING_IMMINENT_WINDOW_MS]) -> solid vivid focus card.
+ * - [UPCOMING_LATER]: All other future courses (later today beyond imminent window, or future days/weeks)
+ *   -> calm soft tinted card with accent bar.
  * - [ENDED]: Already ended (`now >= endMillis`) -> muted low-saturation gray card.
  */
 enum class WidgetCourseVisualStatus {
@@ -44,6 +48,12 @@ enum class WidgetCourseVisualStatus {
     UPCOMING_LATER,
     ENDED
 }
+
+data class WidgetBaseSelection(
+    val weekOffset: Int,
+    val dayOfWeek: Int,
+    val didAutoRollover: Boolean
+)
 
 /**
  * 2x3 Native Desktop Schedule App Widget ("知序课表"):
@@ -56,23 +66,44 @@ enum class WidgetCourseVisualStatus {
  */
 class ScheduleWidgetProvider : AppWidgetProvider() {
 
+    override fun onEnabled(context: Context) {
+        val appContext = context.applicationContext
+        ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+        val pendingResult = goAsync()
+        widgetScope.launch {
+            try {
+                ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
+                    context = appContext,
+                    reason = WidgetRefreshReason.APPWIDGET_UPDATE,
+                    force = true
+                )
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    override fun onDisabled(context: Context) {
+        ScheduleWidgetRefreshCoordinator.onWidgetSetChanged(context.applicationContext)
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
         if (appWidgetIds.isEmpty()) return
+        val appContext = context.applicationContext
+        ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
         val pendingResult = goAsync()
         widgetScope.launch {
             try {
-                for (widgetId in appWidgetIds) {
-                    updateSingleWidget(
-                        context = context.applicationContext,
-                        appWidgetManager = appWidgetManager,
-                        appWidgetId = widgetId,
-                        widgetAction = WidgetAction.KEEP
-                    )
-                }
+                performCoordinatedRefresh(
+                    context = appContext,
+                    appWidgetIds = appWidgetIds,
+                    nowMillis = System.currentTimeMillis(),
+                    reason = WidgetRefreshReason.APPWIDGET_UPDATE
+                )
             } finally {
                 pendingResult.finish()
             }
@@ -85,15 +116,55 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         appWidgetId: Int,
         newOptions: Bundle
     ) {
+        val appContext = context.applicationContext
+        ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
         val pendingResult = goAsync()
         widgetScope.launch {
             try {
+                val nowMillis = System.currentTimeMillis()
+                val snapshot = ScheduleOccurrenceResolver.loadActiveSnapshot(appContext, nowMillis)
                 updateSingleWidget(
-                    context = context.applicationContext,
+                    context = appContext,
                     appWidgetManager = appWidgetManager,
                     appWidgetId = appWidgetId,
                     widgetAction = WidgetAction.KEEP,
+                    nowMillis = nowMillis,
+                    preloadedSnapshot = snapshot,
                     optionsOverride = newOptions
+                )
+                ScheduleWidgetRefreshCoordinator.onWidgetRendered(appContext, snapshot, nowMillis)
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    override fun onRestored(context: Context, oldWidgetIds: IntArray?, newWidgetIds: IntArray?) {
+        val appContext = context.applicationContext
+        ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+        val pendingResult = goAsync()
+        widgetScope.launch {
+            try {
+                if (oldWidgetIds != null && newWidgetIds != null) {
+                    val dao = HomeworkDatabase.getInstance(appContext).dao()
+                    val count = minOf(oldWidgetIds.size, newWidgetIds.size)
+                    for (i in 0 until count) {
+                        val oldId = oldWidgetIds[i]
+                        val newId = newWidgetIds[i]
+                        if (oldId != newId) {
+                            val existing = dao.getWidgetState(oldId)
+                            if (existing != null) {
+                                dao.upsertWidgetState(existing.copy(appWidgetId = newId))
+                                dao.deleteWidgetState(oldId)
+                            }
+                            widgetLocks.remove(oldId)
+                        }
+                    }
+                }
+                ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
+                    context = appContext,
+                    reason = WidgetRefreshReason.APPWIDGET_UPDATE,
+                    force = true
                 )
             } finally {
                 pendingResult.finish()
@@ -103,14 +174,16 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         if (appWidgetIds.isEmpty()) return
+        val appContext = context.applicationContext
         val pendingResult = goAsync()
         widgetScope.launch {
             try {
-                val dao = HomeworkDatabase.getInstance(context.applicationContext).dao()
+                val dao = HomeworkDatabase.getInstance(appContext).dao()
                 for (id in appWidgetIds) {
                     dao.deleteWidgetState(id)
                     widgetLocks.remove(id)
                 }
+                ScheduleWidgetRefreshCoordinator.onWidgetSetChanged(appContext)
             } finally {
                 pendingResult.finish()
             }
@@ -126,7 +199,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             ACTION_PREV_WEEK,
             ACTION_NEXT_WEEK,
             ACTION_TOGGLE_WEEK,
-            ACTION_REFRESH -> {
+            ACTION_REFRESH,
+            ACTION_TIMELINE_TICK -> {
                 val appContext = context.applicationContext
                 val appWidgetManager = AppWidgetManager.getInstance(appContext)
                 val targetId = intent.getIntExtra(
@@ -137,12 +211,22 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 val pendingResult = goAsync()
                 widgetScope.launch {
                     try {
-                        if (action == ACTION_REFRESH || targetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
-                            val ids = getActiveWidgetIds(appContext)
-                            for (id in ids) {
-                                updateSingleWidget(appContext, appWidgetManager, id, WidgetAction.KEEP)
+                        if (action == ACTION_REFRESH ||
+                            action == ACTION_TIMELINE_TICK ||
+                            targetId == AppWidgetManager.INVALID_APPWIDGET_ID
+                        ) {
+                            val reason = if (action == ACTION_TIMELINE_TICK) {
+                                WidgetRefreshReason.TIMELINE_TICK
+                            } else {
+                                WidgetRefreshReason.MANUAL_REFRESH
                             }
+                            ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
+                                context = appContext,
+                                reason = reason,
+                                force = true
+                            )
                         } else {
+                            ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
                             val widgetAction = when (action) {
                                 ACTION_PREV_DAY -> WidgetAction.PREV_DAY
                                 ACTION_NEXT_DAY -> WidgetAction.NEXT_DAY
@@ -156,7 +240,17 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                                 }
                                 else -> WidgetAction.KEEP
                             }
-                            updateSingleWidget(appContext, appWidgetManager, targetId, widgetAction)
+                            val nowMillis = System.currentTimeMillis()
+                            val snapshot = ScheduleOccurrenceResolver.loadActiveSnapshot(appContext, nowMillis)
+                            updateSingleWidget(
+                                context = appContext,
+                                appWidgetManager = appWidgetManager,
+                                appWidgetId = targetId,
+                                widgetAction = widgetAction,
+                                nowMillis = nowMillis,
+                                preloadedSnapshot = snapshot
+                            )
+                            ScheduleWidgetRefreshCoordinator.onWidgetRendered(appContext, snapshot, nowMillis)
                         }
                     } finally {
                         pendingResult.finish()
@@ -200,6 +294,13 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         const val ACTION_NEXT_WEEK = "com.zhixu.app.widget.ACTION_NEXT_WEEK"
         const val ACTION_TOGGLE_WEEK = "com.zhixu.app.widget.ACTION_TOGGLE_WEEK"
         const val ACTION_REFRESH = "com.zhixu.app.widget.ACTION_REFRESH"
+        const val ACTION_TIMELINE_TICK = "com.zhixu.app.widget.ACTION_TIMELINE_TICK"
+
+        /**
+         * Lead window before class start during which today's single nearest unstarted course is
+         * highlighted as [WidgetCourseVisualStatus.UPCOMING_NEXT] ("即将开始").
+         */
+        const val UPCOMING_IMMINENT_WINDOW_MS: Long = 60L * 60_000L
 
         const val EXTRA_APP_WIDGET_ID = "extra_app_widget_id"
         const val EXTRA_DAY_OF_WEEK = "extra_day_of_week"
@@ -246,20 +347,21 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
          * [occurrences] relative to [nowMillis]:
          * - `now >= endMillis` -> [WidgetCourseVisualStatus.ENDED]
          * - `startMillis <= now < endMillis` -> [WidgetCourseVisualStatus.ONGOING]
-         * - Earliest future occurrence (`startMillis > now`) -> [WidgetCourseVisualStatus.UPCOMING_NEXT]
-         *   (only highlighted as immediate solid focus when viewing today or if no course is ongoing;
-         *   on future days/next week, the first future class gets subtle highlight only on today,
-         *   keeping future days calm & scannable unless the day is today!)
-         * - All other future occurrences -> [WidgetCourseVisualStatus.UPCOMING_LATER]
+         * - Strictly ONE nearest unstarted course on **today's local date** whose start time is
+         *   within `(nowMillis, nowMillis + imminentWindowMs]` -> [WidgetCourseVisualStatus.UPCOMING_NEXT]
+         * - All other future occurrences (later today beyond the imminent window, or any future day /
+         *   next week) -> [WidgetCourseVisualStatus.UPCOMING_LATER]
          */
         fun classifyCourseStatuses(
             occurrences: List<ResolvedCourseOccurrence>,
-            nowMillis: Long
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault(),
+            imminentWindowMs: Long = UPCOMING_IMMINENT_WINDOW_MS
         ): Map<String, WidgetCourseVisualStatus> {
             if (occurrences.isEmpty()) return emptyMap()
+            val todayIso = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone).isoDate
             val result = LinkedHashMap<String, WidgetCourseVisualStatus>(occurrences.size)
-            var nearestFutureKey: String? = null
-            var nearestFutureStart = Long.MAX_VALUE
+            var nearestTodayUpcoming: ResolvedCourseOccurrence? = null
 
             for (occ in occurrences) {
                 when {
@@ -271,38 +373,114 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     }
                     else -> {
                         result[occ.instanceKey] = WidgetCourseVisualStatus.UPCOMING_LATER
-                        if (occ.startMillis < nearestFutureStart) {
-                            nearestFutureStart = occ.startMillis
-                            nearestFutureKey = occ.instanceKey
+                        val millisUntilStart = occ.startMillis - nowMillis
+                        if (!occ.isAllDay &&
+                            occ.day.isoDate == todayIso &&
+                            millisUntilStart in 1L..imminentWindowMs
+                        ) {
+                            val currentBest = nearestTodayUpcoming
+                            if (currentBest == null ||
+                                occ.startMillis < currentBest.startMillis ||
+                                (occ.startMillis == currentBest.startMillis && occ.endMillis < currentBest.endMillis) ||
+                                (occ.startMillis == currentBest.startMillis && occ.endMillis == currentBest.endMillis && occ.instanceKey < currentBest.instanceKey)
+                            ) {
+                                nearestTodayUpcoming = occ
+                            }
                         }
                     }
                 }
             }
-            if (nearestFutureKey != null) {
-                // Highlight the nearest upcoming class (including simultaneous classes starting at the exact same minute)
-                for (occ in occurrences) {
-                    if (result[occ.instanceKey] == WidgetCourseVisualStatus.UPCOMING_LATER &&
-                        occ.startMillis == nearestFutureStart
-                    ) {
-                        result[occ.instanceKey] = WidgetCourseVisualStatus.UPCOMING_NEXT
-                    }
-                }
+            if (nearestTodayUpcoming != null) {
+                result[nearestTodayUpcoming.instanceKey] = WidgetCourseVisualStatus.UPCOMING_NEXT
             }
             return result
         }
 
+        /**
+         * Pure widget selection resolver: preserves the user's manual day/week selection within the
+         * same local calendar day, and automatically rolls back to Current Week + Today whenever
+         * either the calendar day or the calendar week has advanced.
+         */
+        fun resolveBaseSelection(
+            prevState: ScheduleWidgetStateEntity?,
+            currentMondayIso: String,
+            todayInfo: CalendarDayInfo,
+            nowMillis: Long,
+            timeZone: TimeZone = TimeZone.getDefault()
+        ): WidgetBaseSelection {
+            if (prevState == null) {
+                return WidgetBaseSelection(
+                    weekOffset = 0,
+                    dayOfWeek = todayInfo.dayOfWeek,
+                    didAutoRollover = false
+                )
+            }
+            val isNewWeek = prevState.anchoredWeekMondayIso != currentMondayIso
+            val prevDayIso = if (prevState.updatedAt > 0L) {
+                ScheduleOccurrenceResolver.dayInfoForMillis(prevState.updatedAt, nowMillis, timeZone).isoDate
+            } else {
+                ""
+            }
+            val isNewCalendarDay = prevDayIso != todayInfo.isoDate
+            return if (isNewWeek || isNewCalendarDay) {
+                WidgetBaseSelection(
+                    weekOffset = 0,
+                    dayOfWeek = todayInfo.dayOfWeek,
+                    didAutoRollover = true
+                )
+            } else {
+                WidgetBaseSelection(
+                    weekOffset = prevState.weekOffset.coerceIn(0, 1),
+                    dayOfWeek = prevState.selectedDayOfWeek.coerceIn(1, 7),
+                    didAutoRollover = false
+                )
+            }
+        }
+
         fun refreshAllWidgets(context: Context) {
+            ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
+                context = context.applicationContext,
+                reason = WidgetRefreshReason.DATA_CHANGED,
+                force = true,
+                target = WidgetRefreshTarget.SCHEDULE_ONLY
+            )
+        }
+
+        suspend fun refreshAllWidgetsSuspend(
+            context: Context,
+            force: Boolean = true,
+            reason: WidgetRefreshReason = WidgetRefreshReason.DATA_CHANGED
+        ) {
+            ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
+                context = context.applicationContext,
+                reason = reason,
+                force = force
+            )
+        }
+
+        internal suspend fun performCoordinatedRefresh(
+            context: Context,
+            appWidgetIds: IntArray,
+            nowMillis: Long,
+            @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason
+        ) {
+            if (appWidgetIds.isEmpty()) return
             val appContext = context.applicationContext
-            val ids = getActiveWidgetIds(appContext)
-            if (ids.isEmpty()) return
             val manager = AppWidgetManager.getInstance(appContext)
-            widgetScope.launch {
-                for (id in ids) {
-                    runCatching {
-                        updateSingleWidget(appContext, manager, id, WidgetAction.KEEP)
-                    }
+            val snapshot = ScheduleOccurrenceResolver.loadActiveSnapshot(appContext, nowMillis)
+            for (id in appWidgetIds) {
+                runCatching {
+                    updateSingleWidget(
+                        context = appContext,
+                        appWidgetManager = manager,
+                        appWidgetId = id,
+                        widgetAction = WidgetAction.KEEP,
+                        nowMillis = nowMillis,
+                        preloadedSnapshot = snapshot
+                    )
                 }
             }
+            ScheduleWidgetRefreshCoordinator.onWidgetRendered(appContext, snapshot, nowMillis)
         }
 
         fun getActiveWidgetIds(context: Context): IntArray {
@@ -316,22 +494,30 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             appWidgetManager: AppWidgetManager,
             appWidgetId: Int,
             widgetAction: WidgetAction,
+            nowMillis: Long = System.currentTimeMillis(),
+            preloadedSnapshot: ActiveScheduleSnapshot? = null,
             optionsOverride: Bundle? = null
         ) {
             val mutex = widgetLocks.computeIfAbsent(appWidgetId) { Mutex() }
             mutex.withLock {
-                val nowMillis = System.currentTimeMillis()
+                val timeZone = TimeZone.getDefault()
                 val dao = HomeworkDatabase.getInstance(context).dao()
-                val snapshot = ScheduleOccurrenceResolver.loadActiveSnapshot(context, nowMillis)
-                val currentWeekDays = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowMillis, weekOffset = 0)
+                val snapshot = preloadedSnapshot ?: ScheduleOccurrenceResolver.loadActiveSnapshot(context, nowMillis)
+                val currentWeekDays = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(nowMillis, weekOffset = 0, timeZone = timeZone)
                 val todayInfo = currentWeekDays.firstOrNull { it.isToday }
-                    ?: ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis)
-                val currentMondayIso = ScheduleOccurrenceResolver.mondayIsoForMillis(nowMillis)
+                    ?: ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone)
+                val currentMondayIso = ScheduleOccurrenceResolver.mondayIsoForMillis(nowMillis, timeZone)
 
                 val prevState = dao.getWidgetState(appWidgetId)
-                val isNewWeek = prevState == null || prevState.anchoredWeekMondayIso != currentMondayIso
-                val baseWeekOffset = if (isNewWeek) 0 else prevState.weekOffset.coerceIn(0, 1)
-                val baseDay = if (isNewWeek) todayInfo.dayOfWeek else prevState.selectedDayOfWeek.coerceIn(1, 7)
+                val baseSelection = resolveBaseSelection(
+                    prevState = prevState,
+                    currentMondayIso = currentMondayIso,
+                    todayInfo = todayInfo,
+                    nowMillis = nowMillis,
+                    timeZone = timeZone
+                )
+                val baseWeekOffset = baseSelection.weekOffset
+                val baseDay = baseSelection.dayOfWeek
                 val prevPage = (prevState?.lastDirection ?: 0).coerceIn(0, 1)
 
                 var targetWeekOffset = baseWeekOffset
@@ -377,7 +563,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
                 val displayedWeekDays = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(
                     nowMillis = nowMillis,
-                    weekOffset = targetWeekOffset
+                    weekOffset = targetWeekOffset,
+                    timeZone = timeZone
                 )
                 val selectedDayInfo: CalendarDayInfo = displayedWeekDays.firstOrNull { it.dayOfWeek == targetDay }
                     ?: displayedWeekDays.first()
@@ -385,9 +572,10 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 val occurrences = ScheduleOccurrenceResolver.resolveOccurrencesForDay(
                     snapshot = snapshot,
                     day = selectedDayInfo,
-                    teachingWeek = teachingWeek
+                    teachingWeek = teachingWeek,
+                    timeZone = timeZone
                 )
-                val statusMap = classifyCourseStatuses(occurrences, nowMillis)
+                val statusMap = classifyCourseStatuses(occurrences, nowMillis, timeZone)
 
                 val options = optionsOverride ?: appWidgetManager.getAppWidgetOptions(appWidgetId)
                 val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 180)
@@ -397,21 +585,30 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
                 val views = RemoteViews(context.packageName, R.layout.widget_schedule_2x3)
 
-                // Header: Teaching week + Current/Next badge + Week date range
+                // Header: Teaching week + Current/Next badge + fresh selected date/weekday & live clock
                 val weekLabel = if (targetWeekOffset == 0) "第${teachingWeek}周 · 本周" else "第${teachingWeek}周 · 下周"
                 views.setTextViewText(R.id.widget_week_subtitle, weekLabel)
-                val firstDay = displayedWeekDays.first()
-                val lastDay = displayedWeekDays.last()
-                val rangeText = String.format(
-                    Locale.US,
-                    "%d/%d-%d/%d · %s",
-                    firstDay.month,
-                    firstDay.dayOfMonth,
-                    lastDay.month,
-                    lastDay.dayOfMonth,
-                    if (selectedDayInfo.isToday) "今天" else selectedDayInfo.weekdayShort
-                )
-                views.setTextViewText(R.id.widget_date_title, rangeText)
+                if (selectedDayInfo.isToday) {
+                    val todayHeader = String.format(
+                        Locale.US,
+                        "%d/%d %s · ",
+                        selectedDayInfo.month,
+                        selectedDayInfo.dayOfMonth,
+                        selectedDayInfo.weekdayShort
+                    )
+                    views.setTextViewText(R.id.widget_date_title, todayHeader)
+                    views.setViewVisibility(R.id.widget_live_clock, View.VISIBLE)
+                } else {
+                    val otherDayHeader = String.format(
+                        Locale.US,
+                        "%d/%d %s",
+                        selectedDayInfo.month,
+                        selectedDayInfo.dayOfMonth,
+                        selectedDayInfo.weekdayShort
+                    )
+                    views.setTextViewText(R.id.widget_date_title, otherDayHeader)
+                    views.setViewVisibility(R.id.widget_live_clock, View.GONE)
+                }
 
                 val openScheduleIntent = createOpenSchedulePendingIntent(context, appWidgetId, null)
                 views.setOnClickPendingIntent(R.id.widget_header_title_group, openScheduleIntent)

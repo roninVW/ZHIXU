@@ -80,6 +80,7 @@ import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import com.zhixu.app.ui.miuix.MiuixTagBadge
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.DropdownImpl
@@ -553,12 +554,30 @@ fun FilesScreen(
                                     .background(MiuixTheme.colorScheme.primary)
                             )
                         }
-                        TextButton(
-                            text = "添加本地文件并关联科目 / 课程 / 作业",
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                        Button(
                             onClick = { launchSafDocumentPicker() },
+                            colors = ButtonDefaults.buttonColorsPrimary(),
+                            minHeight = 42.dp,
+                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                             modifier = Modifier.fillMaxWidth()
-                        )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "添加本地文件",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

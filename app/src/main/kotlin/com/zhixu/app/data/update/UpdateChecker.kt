@@ -22,7 +22,9 @@ object UpdateChecker {
         release: GitHubRelease,
         rawMetadataJson: String?,
         localApplicationId: String,
-        localVersionCode: Int
+        localVersionCode: Int,
+        channel: UpdateChannel = UpdateChannel.GITHUB,
+        requireHttpsDownloadUrl: Boolean = true
     ): UpdateUiState {
         // 1. Draft and prerelease versions are never offered as official updates
         if (release.draft || release.prerelease) {
@@ -33,16 +35,18 @@ object UpdateChecker {
         if (rawMetadataJson.isNullOrBlank()) {
             return UpdateUiState.Error(
                 kind = UpdateUiState.ErrorKind.INCOMPLETE_METADATA,
-                message = "更新信息不完整：该 Release 缺少 ${UpdateMetadata.METADATA_ASSET_NAME}",
-                releasePageUrl = release.htmlUrl
+                message = "${channel.displayName} 更新信息不完整：该 Release 缺少 ${UpdateMetadata.METADATA_ASSET_NAME}",
+                releasePageUrl = release.htmlUrl,
+                channel = channel
             )
         }
 
         val metadata = UpdateMetadata.parse(rawMetadataJson).getOrElse { err ->
             return UpdateUiState.Error(
                 kind = UpdateUiState.ErrorKind.INCOMPLETE_METADATA,
-                message = "更新信息不完整：${err.message ?: "元数据解析失败"}",
-                releasePageUrl = release.htmlUrl
+                message = "${channel.displayName} 更新信息不完整：${err.message ?: "元数据解析失败"}",
+                releasePageUrl = release.htmlUrl,
+                channel = channel
             )
         }
 
@@ -51,19 +55,39 @@ object UpdateChecker {
             return UpdateUiState.Error(
                 kind = UpdateUiState.ErrorKind.INCOMPLETE_METADATA,
                 message = "更新信息不匹配：发布包名（${metadata.applicationId}）与当前应用不一致",
-                releasePageUrl = release.htmlUrl
+                releasePageUrl = release.htmlUrl,
+                channel = channel
             )
         }
 
-        // 4. Match exact APK asset referenced by `apkAssetName`
+        // 4. Match exact APK asset referenced by `apkAssetName` (or explicit manifest `apkDownloadUrl` if declared; NEVER synthesize unverified URLs)
         val apkAsset = release.assets.firstOrNull { it.name == metadata.apkAssetName }
+            ?: metadata.apkDownloadUrl?.takeIf { it.isNotBlank() }?.let { explicitUrl ->
+                GitHubReleaseAsset(
+                    name = metadata.apkAssetName,
+                    browserDownloadUrl = explicitUrl,
+                    size = -1L
+                )
+            }
             ?: return UpdateUiState.Error(
                 kind = UpdateUiState.ErrorKind.INCOMPLETE_METADATA,
-                message = "更新信息不完整：未在 Release 附件中找到 ${metadata.apkAssetName}",
-                releasePageUrl = release.htmlUrl
+                message = "${channel.displayName} 更新资源不完整：未在 Release 附件中找到 ${metadata.apkAssetName}",
+                releasePageUrl = release.htmlUrl,
+                channel = channel
             )
 
-        // 5. Strict integer versionCode comparison (never string comparison; never downgrade)
+        // 5. Enforce HTTPS download URL before proceeding
+        val cleanDownloadUrl = apkAsset.browserDownloadUrl.trim()
+        if (requireHttpsDownloadUrl && !cleanDownloadUrl.startsWith("https://", ignoreCase = true)) {
+            return UpdateUiState.Error(
+                kind = UpdateUiState.ErrorKind.INCOMPLETE_METADATA,
+                message = "${channel.displayName} 安装包地址非安全 HTTPS 链接，已禁止下载",
+                releasePageUrl = release.htmlUrl,
+                channel = channel
+            )
+        }
+
+        // 6. Strict integer versionCode comparison (never string comparison; never downgrade)
         return when {
             metadata.versionCode > localVersionCode -> {
                 val belowMin = localVersionCode < metadata.minSupportedVersionCode
@@ -73,7 +97,8 @@ object UpdateChecker {
                         metadata = metadata,
                         apkAsset = apkAsset,
                         isMandatory = metadata.forceUpdate || belowMin,
-                        belowMinSupported = belowMin
+                        belowMinSupported = belowMin,
+                        channel = channel
                     )
                 )
             }

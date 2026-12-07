@@ -153,13 +153,14 @@ object ScheduleOccurrenceResolver {
 
     fun resolveWeekDaysForMillis(
         nowMillis: Long = System.currentTimeMillis(),
-        weekOffset: Int = 0
+        weekOffset: Int = 0,
+        timeZone: TimeZone = TimeZone.getDefault()
     ): List<CalendarDayInfo> {
-        val todayCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+        val todayCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMillis }
         val todayY = todayCal.get(Calendar.YEAR)
         val todayM = todayCal.get(Calendar.MONTH) + 1
         val todayD = todayCal.get(Calendar.DAY_OF_MONTH)
-        val monday = mondayCalendarFor(todayY, todayM, todayD).apply {
+        val monday = mondayCalendarFor(todayY, todayM, todayD, timeZone).apply {
             if (weekOffset != 0) add(Calendar.DAY_OF_MONTH, weekOffset * 7)
         }
 
@@ -422,9 +423,17 @@ object ScheduleOccurrenceResolver {
         }
     }
 
-    fun mondayIsoForMillis(millis: Long): String {
-        val c = Calendar.getInstance().apply { timeInMillis = millis }
-        val mon = mondayCalendarFor(c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1, c.get(Calendar.DAY_OF_MONTH))
+    fun mondayIsoForMillis(
+        millis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): String {
+        val c = Calendar.getInstance(timeZone).apply { timeInMillis = millis }
+        val mon = mondayCalendarFor(
+            c.get(Calendar.YEAR),
+            c.get(Calendar.MONTH) + 1,
+            c.get(Calendar.DAY_OF_MONTH),
+            timeZone
+        )
         return String.format(
             Locale.US,
             "%04d-%02d-%02d",
@@ -434,9 +443,13 @@ object ScheduleOccurrenceResolver {
         )
     }
 
-    fun dayInfoForMillis(targetMillis: Long, nowMillis: Long = System.currentTimeMillis()): CalendarDayInfo {
-        val nowCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
-        val tCal = Calendar.getInstance().apply { timeInMillis = targetMillis }
+    fun dayInfoForMillis(
+        targetMillis: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): CalendarDayInfo {
+        val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMillis }
+        val tCal = Calendar.getInstance(timeZone).apply { timeInMillis = targetMillis }
         val y = tCal.get(Calendar.YEAR)
         val m = tCal.get(Calendar.MONTH) + 1
         val d = tCal.get(Calendar.DAY_OF_MONTH)
@@ -449,8 +462,13 @@ object ScheduleOccurrenceResolver {
         )
     }
 
-    fun mondayCalendarFor(year: Int, month1Based: Int, dayOfMonth: Int): Calendar {
-        val cal = Calendar.getInstance().apply {
+    fun mondayCalendarFor(
+        year: Int,
+        month1Based: Int,
+        dayOfMonth: Int,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Calendar {
+        val cal = Calendar.getInstance(timeZone).apply {
             clear()
             set(year, month1Based - 1, dayOfMonth, 0, 0, 0)
         }

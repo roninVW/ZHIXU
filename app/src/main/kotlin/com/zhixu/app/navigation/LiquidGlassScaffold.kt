@@ -37,6 +37,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.zhixu.app.MainActivity
 import com.zhixu.app.ScheduleDeepLink
 import com.zhixu.app.core.AppState
 import com.zhixu.app.core.LocalAppState
@@ -153,7 +154,7 @@ fun LiquidGlassScaffold(
         activeReaderCollection?.attachments?.firstOrNull { it.collectionAttachmentId == attId }
     }
 
-    // Deep-link handler for desktop schedule widget & course reminder notifications
+    // Deep-link handler for desktop schedule/homework widgets & course reminder notifications
     LaunchedEffect(pendingDeepLink?.token) {
         val link = pendingDeepLink ?: return@LaunchedEffect
         showTimeConfigSheet = false
@@ -161,16 +162,32 @@ fun LiquidGlassScaffold(
         showReminderSheet = false
         showSystemCalendarSheet = false
         showAuthHalfSheet = false
-        motionController.navigateTo(AppDestination.Schedule) { synced ->
-            appState.currentDestination = synced
-        }
-        val cid = link.courseId
-        if (!cid.isNullOrBlank()) {
-            val matched = syncViewModel.scheduleState.courses.firstOrNull {
-                it.id == cid || it.remoteId == cid
+        inspectingCourse = null
+        inspectingCollectionId = null
+        activeReaderState = null
+
+        if (link.destination == MainActivity.DESTINATION_HOMEWORK || !link.taskKey.isNullOrBlank()) {
+            val taskKey = link.taskKey
+            if (!taskKey.isNullOrBlank()) {
+                homeworkViewModel.focusTaskFromDeepLink(taskKey)
+            } else {
+                homeworkViewModel.openHomeworkListFromDeepLink()
             }
-            if (matched != null) {
-                inspectingCourse = matched
+            motionController.navigateTo(AppDestination.Homework) { synced ->
+                appState.currentDestination = synced
+            }
+        } else {
+            motionController.navigateTo(AppDestination.Schedule) { synced ->
+                appState.currentDestination = synced
+            }
+            val cid = link.courseId
+            if (!cid.isNullOrBlank()) {
+                val matched = syncViewModel.scheduleState.courses.firstOrNull {
+                    it.id == cid || it.remoteId == cid
+                }
+                if (matched != null) {
+                    inspectingCourse = matched
+                }
             }
         }
         onConsumeDeepLink()
@@ -421,6 +438,9 @@ fun LiquidGlassScaffold(
                                 updateState = updateScreenState,
                                 onManualCheckUpdate = { updateViewModel.manualCheckForUpdates() },
                                 onOpenUpdateDetails = { updateViewModel.openUpdateSheet() },
+                                onSelectUpdateChannel = { channel, checkNow ->
+                                    updateViewModel.selectUpdateChannel(channel, checkImmediately = checkNow)
+                                },
                                 activeSchoolSource = activeSchoolSource,
                                 onSchoolSourceChange = { syncViewModel.updateSchoolSource(it) },
                                 chaoxingSyncState = chaoxingSyncState,

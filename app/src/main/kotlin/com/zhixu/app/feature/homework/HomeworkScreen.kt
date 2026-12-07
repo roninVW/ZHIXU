@@ -73,6 +73,7 @@ import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -619,10 +620,9 @@ fun HomeworkScreen(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        TextButton(
-                            text = "在线预览",
+                        Button(
                             onClick = {
                                 val u = activeAttachment.url
                                 val n = activeAttachment.name
@@ -638,12 +638,23 @@ fun HomeworkScreen(
                                     subjectCode = activeTask.subject.code
                                 )
                             },
+                            minHeight = 42.dp,
+                            insideMargin = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
-                        )
+                        ) {
+                            Text(
+                                text = "在线预览",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         if (savedMatch != null) {
-                            TextButton(
-                                text = if (savedPreviewFiles.size > 1) "连续阅读 (${savedPreviewFiles.size} 页)" else "查看预览图",
-                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                            Button(
+                                colors = ButtonDefaults.buttonColorsPrimary(),
                                 onClick = {
                                     previewAttachmentPair = null
                                     val matchingCol = homeworkCollections.firstOrNull { it.taskKey == activeTask.key }
@@ -663,19 +674,42 @@ fun HomeworkScreen(
                                         }
                                     }
                                 },
+                                minHeight = 42.dp,
+                                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                 modifier = Modifier.weight(1f)
-                            )
+                            ) {
+                                Text(
+                                    text = if (savedPreviewFiles.size > 1) "连续阅读(${savedPreviewFiles.size}页)" else "查看预览图",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.onPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         } else {
-                            TextButton(
-                                text = "保存预览图",
-                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                            Button(
+                                colors = ButtonDefaults.buttonColorsPrimary(),
                                 onClick = {
                                     previewAttachmentPair = null
                                     viewModel.downloadAttachment(activeTask, activeAttachment)
                                     Toast.makeText(context, "正在获取并保存附件预览图…", Toast.LENGTH_SHORT).show()
                                 },
+                                minHeight = 42.dp,
+                                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                                 modifier = Modifier.weight(1f)
-                            )
+                            ) {
+                                Text(
+                                    text = "保存预览图",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.onPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

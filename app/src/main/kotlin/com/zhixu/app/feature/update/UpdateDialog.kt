@@ -38,7 +38,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhixu.app.data.homework.ChaoxingDetailParser
-import com.zhixu.app.data.update.GitHubReleaseService
+import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.data.update.VerifiedUpdatePackage
 import com.zhixu.app.ui.components.MiuixHalfSheet
@@ -150,11 +150,12 @@ fun UpdateDialog(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    UpdateMetaRow("更新渠道", update.channel.displayName)
                     UpdateMetaRow("发布标题", update.release.name.ifBlank { update.release.tagName })
                     UpdateMetaRow("发布时间", formatIsoTimestamp(update.release.publishedAt))
                     UpdateMetaRow(
                         "安装包大小",
-                        if (update.apkAsset.size > 0L) ChaoxingDetailParser.formatFileSize(update.apkAsset.size) else "未知"
+                        if (update.apkAsset.size > 0L) ChaoxingDetailParser.formatFileSize(update.apkAsset.size) else "以实际下载为准"
                     )
                     UpdateMetaRow("安装包文件", update.apkAsset.name)
                 }
@@ -384,7 +385,7 @@ fun UpdateDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "在 GitHub 查看完整 Release 页面",
+                        text = "在 ${update.channel.displayName} 查看完整 Release 页面",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.primary
                     )
@@ -615,14 +616,25 @@ private fun parseInlineMarkdown(text: String) = buildAnnotatedString {
 }
 
 fun formatIsoTimestamp(iso: String): String {
-    if (iso.isBlank()) return "未知"
-    return runCatching {
-        val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
+    val trimmed = iso.trim()
+    if (trimmed.isBlank()) return "未知"
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'" to TimeZone.getTimeZone("UTC"),
+        "yyyy-MM-dd'T'HH:mm:ssXXX" to null,
+        "yyyy-MM-dd'T'HH:mm:ssZ" to null
+    )
+    for ((pattern, tz) in patterns) {
+        val parsed = runCatching {
+            val parser = SimpleDateFormat(pattern, Locale.US).apply {
+                if (tz != null) timeZone = tz
+            }
+            parser.parse(trimmed)
+        }.getOrNull()
+        if (parsed != null) {
+            return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(parsed)
         }
-        val date = parser.parse(iso) ?: return iso
-        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(date)
-    }.getOrDefault(iso)
+    }
+    return trimmed
 }
 
 fun formatUpdateCheckTime(epochMillis: Long): String {
@@ -637,10 +649,10 @@ fun summarizeUpdateStatus(status: UpdateUiState): String = when (status) {
     is UpdateUiState.UpdateAvailable -> "发现新版本 v${status.update.metadata.versionName}"
     is UpdateUiState.NoRelease -> "暂无已发布版本"
     is UpdateUiState.Error -> when (status.kind) {
-        UpdateUiState.ErrorKind.NETWORK -> "网络连接失败"
-        UpdateUiState.ErrorKind.RATE_LIMITED -> "GitHub API 请求受限"
-        UpdateUiState.ErrorKind.INCOMPLETE_METADATA -> "更新信息不完整"
-        UpdateUiState.ErrorKind.INVALID_RESPONSE -> "返回数据异常"
+        UpdateUiState.ErrorKind.NETWORK -> "${status.channel.displayName} 网络连接失败"
+        UpdateUiState.ErrorKind.RATE_LIMITED -> "${status.channel.displayName} 请求受限"
+        UpdateUiState.ErrorKind.INCOMPLETE_METADATA -> "${status.channel.displayName} 更新信息不完整"
+        UpdateUiState.ErrorKind.INVALID_RESPONSE -> "${status.channel.displayName} 返回数据异常"
     }
     is UpdateUiState.Downloading -> "正在下载更新（${status.percent}%）"
     is UpdateUiState.Downloaded -> "安装包下载完成"
@@ -650,7 +662,7 @@ fun summarizeUpdateStatus(status: UpdateUiState): String = when (status) {
     is UpdateUiState.InstallFailed -> "安装未完成：${status.message}"
 }
 
-fun openUrlInBrowser(context: android.content.Context, url: String = GitHubReleaseService.RELEASES_PAGE_URL) {
+fun openUrlInBrowser(context: android.content.Context, url: String = UpdateChannel.DEFAULT.releasesPageUrl) {
     runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
     }

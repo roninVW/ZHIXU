@@ -15,7 +15,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3DDC84?style=flat-square" />
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square" />
   <a href="CHANGELOG.md">
-    <img alt="Changelog" src="https://img.shields.io/badge/Changelog-v1.2.0-E58B4B?style=flat-square" />
+    <img alt="Changelog" src="https://img.shields.io/badge/Changelog-v1.3.0-E58B4B?style=flat-square" />
   </a>
 </p>
 
@@ -33,7 +33,7 @@
   - **考务类真实比例展示**：考务类事件不污染常规节次表，严格按真实起止时间在时间轴上等比伸缩并自动防重叠并排显示。
 - **全新课程时间配置面板**：支持按课表来源独立编辑与持久化作息表，采用直接输入式 `HH:mm` 表格与即时校验，保留用户手动修改优先级（检测到新时间表时提示确认，不静默覆盖）。
 - **自定义教学周与配色**：支持手动调整当前教学周（1–30 周）并即时刷新课表；支持按课程名称自定义纯色卡片配色。
-- **2×3 桌面课表组件、课前提醒与系统日历同步**：提供支持当周/下周切换与四级课程状态视觉区分的原生桌面微件；支持按实际节次时间触发的课前上课提醒；支持按真实教学周批量写入 Android 系统日历及按精确事件 ID 一键清除。
+- **桌面课表 / 作业双微件、课前提醒与系统日历同步**：提供支持当周/下周切换与精准四级课程状态的桌面课表微件，以及按截止时间排序、支持逾期标记与直达详情的桌面作业微件（共享标准 Android 可见刷新与低功耗边界调度机制）；支持按实际节次时间触发的课前上课提醒；支持按真实教学周批量写入 Android 系统日历及按精确事件 ID 一键清除。
 
 ### 2. 学习通作业与考试看板
 - **作业与考试双管道独立同步**：分别同步课程作业与考试记录，任一接口异常不影响另一方数据；考试记录自动按稳定主键去重并保留已有本地历史记录。
@@ -46,9 +46,9 @@
 - **渐进模糊顶栏与吸入式标题动画**：采用多层级重叠线性渐变遮罩 **Progressive Blur** 采样真实滚动背景；大标题随滚动以先快后慢的吸入曲线收缩并轻弹性停靠至顶栏。
 - **底部 Liquid Glass Dock**：基于 Kyant Backdrop 实时折射与模糊渲染，支持在设置页中微调光学参数，完整适配浅色与深色系统主题及 Monet 动态取色。
 
-### 4. GitHub 应用内安全更新
-- 基于 OkHttp 访问 GitHub Releases API（支持 `ETag` / `If-None-Match` 缓存，零硬编码 Token），严格按整型 `versionCode` 比对正式版。
-- 下载 APK 后自动执行 **SHA-256 哈希、包名、版本号与文件大小完整性校验**，校验通过后通过 `FileProvider` 调用 Android 系统官方安装程序。
+### 4. Gitee / GitHub 双渠道应用内安全更新
+- 默认通过 **Gitee Releases** 检查更新，同时保留 **GitHub Releases** 作为可选渠道（可在设置页手动切换并记住偏好；双渠道 ETag 与缓存严格隔离，零硬编码 Token）。
+- 下载前强制校验 HTTPS 地址，下载 APK 后自动执行 **SHA-256 哈希、包名、版本号与文件大小完整性校验**，校验通过后通过 `FileProvider` 调用 Android 系统官方安装程序。
 
 ---
 
@@ -62,7 +62,7 @@
 
 ## APK 下载与安装
 
-1. 前往 **[GitHub Releases 最新版本](https://github.com/roninVW/ZHIXU/releases/latest)**，下载对应版本的 `ZHIXU-<版本号>.apk`（例如 `ZHIXU-1.2.0.apk`）。
+1. 前往 **[GitHub Releases 最新版本](https://github.com/roninVW/ZHIXU/releases/latest)** 或 **[Gitee Releases](https://gitee.com/Okia114/ZHIXU/releases)**，下载对应版本的 `ZHIXU-<版本号>.apk`（例如 `ZHIXU-1.3.0.apk`）。
 2. 在 Android 设备上直接打开 APK 安装（首次安装需授权「安装未知应用」权限）。
 3. **升级提示（v1.0.0 → v1.1.0）**：由于 `v1.1.0` 将应用包名正式更名为通用包名 `com.zhixu.app`，无法直接覆盖安装 `v1.0.0`（`com.liquidglass.app`），请全新安装 `v1.1.0`；自 `v1.1.0` 起，后续正式版本均可直接在应用内平滑覆盖更新。
 
@@ -95,7 +95,7 @@ app/src/main/kotlin/com/zhixu/app/
 │   ├── hitokoto/       # 一言 API 客户端、缓存与偏好设置
 │   ├── homework/       # 学习通作业/考试同步引擎、HTML 详情解析、Room 与附件下载
 │   ├── schedule/       # 课表 Provider 抽象、学习通课表同步、门户日程同步与时间推导器
-│   ├── update/         # GitHub Releases 更新检查、下载器、SHA-256 校验与系统安装器
+│   ├── update/         # Gitee / GitHub 双渠道更新检查、下载器、SHA-256 校验与系统安装器
 │   └── vpn/            # 本地临时辅助通道与目标流量过滤器
 ├── feature/
 │   ├── files/          # 本地附件文件管理页
