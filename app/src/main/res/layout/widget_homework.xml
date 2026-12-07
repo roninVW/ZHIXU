@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/hw_widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -155,7 +156,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_0_status"
@@ -167,7 +169,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -178,6 +181,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -237,7 +242,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_1_status"
@@ -249,7 +255,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -260,6 +267,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -319,7 +328,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_2_status"
@@ -331,7 +341,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -342,6 +353,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -401,7 +414,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_3_status"
@@ -413,7 +427,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -424,6 +439,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -483,7 +500,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_4_status"
@@ -495,7 +513,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -506,6 +525,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -565,7 +586,8 @@
                             android:maxLines="1"
                             android:textColor="@color/widget_text_primary"
                             android:textSize="11sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/hw_slot_5_status"
@@ -577,7 +599,8 @@
                             android:singleLine="true"
                             android:textColor="@color/widget_hw_todo_status"
                             android:textSize="9.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
                     </LinearLayout>
 
                     <TextView
@@ -588,6 +611,8 @@
                         android:ellipsize="end"
                         android:maxLines="1"
                         android:textColor="@color/widget_text_secondary"
+                        android:fontFamily="@font/noto_serif_sc_semibold"
+                        tools:ignore="UnusedAttribute"
                         android:textSize="9.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -603,7 +628,8 @@
             android:text="还有 1 项未完成作业"
             android:textColor="@color/widget_text_secondary"
             android:textSize="9.5sp"
-            android:textStyle="bold"
+            android:fontFamily="@font/noto_serif_sc_semibold"
+            tools:ignore="UnusedAttribute"
             android:visibility="gone" />
 
         <LinearLayout
@@ -620,7 +646,8 @@
                 android:text="全部作业已完成"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:fontFamily="@font/noto_serif_sc_semibold"
+                tools:ignore="UnusedAttribute" />
 
             <TextView
                 android:layout_width="wrap_content"
@@ -628,6 +655,8 @@
                 android:layout_marginTop="2dp"
                 android:text="点击查看作业列表"
                 android:textColor="@color/widget_text_secondary"
+                android:fontFamily="@font/noto_serif_sc_semibold"
+                tools:ignore="UnusedAttribute"
                 android:textSize="9.5sp" />
         </LinearLayout>
     </LinearLayout>

@@ -26,16 +26,22 @@ import com.zhixu.app.data.schedule.calendar.DeviceCalendarInfo
 import com.zhixu.app.data.schedule.calendar.SystemCalendarGateway
 import com.zhixu.app.data.schedule.calendar.SystemCalendarSyncManager
 import com.zhixu.app.data.schedule.reminder.CourseReminderScheduler
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CourseSource
+import com.zhixu.app.feature.schedule.model.DayCourseOccurrence
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
 import com.zhixu.app.feature.schedule.model.SchoolTimeConfigSnapshot
 import com.zhixu.app.feature.schedule.model.SectionSlot
 import com.zhixu.app.feature.homework.widget.HomeworkWidgetProvider
+import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -627,20 +633,54 @@ class ScheduleExtensionsUnitTest {
         val undated = mkTask("k_undated", "开放思考题", dueAt = null)
         val justOverdueTodo = mkTask("k_overdue_recent", "第1章链表作业", status = TaskStatus.TODO, dueAt = epochOf(2026, 9, 7, 12, 0))
         val oldOverdue = mkTask("k_overdue_old", "导论预习作业", status = TaskStatus.EXPIRED, dueAt = epochOf(2026, 9, 2, 23, 59))
+        val ancientOverdue = mkTask("k_overdue_ancient", "两周前逾期作业", status = TaskStatus.EXPIRED, dueAt = epochOf(2026, 8, 29, 10, 0))
         val submitted = mkTask("k_sub", "已提交作业", status = TaskStatus.SUBMITTED, dueAt = epochOf(2026, 9, 7, 16, 0))
         val graded = mkTask("k_grad", "已批改作业", status = TaskStatus.GRADED, dueAt = epochOf(2026, 9, 6, 16, 0))
         val exam = mkTask("k_exam", "期中考试", type = TaskType.EXAM, status = TaskStatus.TODO, dueAt = epochOf(2026, 9, 7, 15, 0))
 
+        // Default 7-day window hides >7d overdue (`ancientOverdue`), retains <=7d overdue (`oldOverdue` = 4d, `justOverdueTodo` = 2h)
         val selected = HomeworkWidgetProvider.selectTasksForWidget(
-            tasks = listOf(undated, oldOverdue, submitted, later, exam, graded, justOverdueTodo, soon),
+            tasks = listOf(undated, oldOverdue, ancientOverdue, submitted, later, exam, graded, justOverdueTodo, soon),
             nowMillis = now,
             timeZone = testTz
         )
 
-        // Completed works & exams removed; active nearest-first -> overdue recent-first -> undated last
+        // Completed works, exams & >7d overdue removed; active nearest-first -> <=7d overdue recent-first -> undated last
         assertEquals(
             listOf("k_soon", "k_later", "k_overdue_recent", "k_overdue_old", "k_undated"),
             selected.map { it.task.key }
+        )
+
+        // Configurable window: 0 days hides ALL overdue; 14 days & unlimited (-1) include ancientOverdue
+        val hideAllOverdue = HomeworkWidgetProvider.selectTasksForWidget(
+            tasks = listOf(undated, oldOverdue, ancientOverdue, justOverdueTodo, soon),
+            nowMillis = now,
+            timeZone = testTz,
+            overdueRetentionDays = 0
+        )
+        assertEquals(listOf("k_soon", "k_undated"), hideAllOverdue.map { it.task.key })
+
+        val show14Days = HomeworkWidgetProvider.selectTasksForWidget(
+            tasks = listOf(oldOverdue, ancientOverdue, justOverdueTodo, soon),
+            nowMillis = now,
+            timeZone = testTz,
+            overdueRetentionDays = 14
+        )
+        assertEquals(listOf("k_soon", "k_overdue_recent", "k_overdue_old", "k_overdue_ancient"), show14Days.map { it.task.key })
+
+        val showAll = HomeworkWidgetProvider.selectTasksForWidget(
+            tasks = listOf(ancientOverdue),
+            nowMillis = now,
+            timeZone = testTz,
+            overdueRetentionDays = HomeworkWidgetSettings.OVERDUE_WINDOW_UNLIMITED
+        )
+        assertEquals(listOf("k_overdue_ancient"), showAll.map { it.task.key })
+
+        // Transition scheduler wakes up when an overdue task ages past the 7-day cutoff
+        val expiringSoonOverdue = mkTask("k_exp_cut", "即将满7天逾期", status = TaskStatus.EXPIRED, dueAt = epochOf(2026, 8, 31, 16, 0))
+        assertEquals(
+            epochOf(2026, 9, 7, 16, 0) + 1_000L,
+            HomeworkWidgetProvider.computeNextTransitionMillis(listOf(expiringSoonOverdue), now, testTz, overdueRetentionDays = 7)
         )
         assertFalse(selected[0].isOverdue)
         assertTrue(selected[0].isUrgent)
@@ -772,6 +812,240 @@ class ScheduleExtensionsUnitTest {
                 lastRenderedHomeworkVersion = 1L
             )
         )
+
+        // Unified background job delay & fingerprint-skip policy
+        assertEquals(null, ScheduleWidgetRefreshCoordinator.computeBoundaryJobDelayMs(0L, now))
+        assertEquals(
+            60_000L + 1_500L,
+            ScheduleWidgetRefreshCoordinator.computeBoundaryJobDelayMs(now + 60_000L, now)
+        )
+        assertEquals(
+            5_000L,
+            ScheduleWidgetRefreshCoordinator.computeBoundaryJobDelayMs(now - 10_000L, now)
+        )
+        assertFalse(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.APPWIDGET_UPDATE))
+        assertFalse(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.BOOT_OR_RESTORE))
+        assertFalse(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.CONFIG_CHANGED))
+        assertTrue(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.BACKGROUND_JOB))
+        assertTrue(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.TIMELINE_TICK))
+        assertTrue(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.MINUTE_TICK))
+        assertTrue(ScheduleWidgetRefreshCoordinator.shouldAllowFingerprintSkip(WidgetRefreshReason.SCREEN_ON))
+
+        // Render-fingerprint diffing: unchanged state skips RemoteViews redraw; status/countdown change forces redraw
+        val course = CourseItem("fp_1", "操作系统", "A301", "", 1, 10 * 60, 11 * 60 + 40, 3, 4, false, 1, 16, source = CourseSource.MANUAL)
+        val snap = ScheduleOccurrenceResolver.fromBundle(
+            buildSampleBundle(courses = listOf(course)),
+            nowMillis = epochOf(2026, 9, 7, 8, 30)
+        )
+        val today = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
+        val occs = ScheduleOccurrenceResolver.resolveOccurrencesForDay(snap, today, teachingWeek = 1, timeZone = testTz)
+        val fp0830 = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1,
+            targetWeekOffset = 0,
+            targetDay = 1,
+            teachingWeek = 1,
+            todayIso = "2026-09-07",
+            selectedDayIso = "2026-09-07",
+            occurrences = occs,
+            statusMap = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 8, 30), testTz),
+            minHeightDp = 180,
+            isDark = false,
+            targetPage = 0
+        )
+        val fp0845 = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1,
+            targetWeekOffset = 0,
+            targetDay = 1,
+            teachingWeek = 1,
+            todayIso = "2026-09-07",
+            selectedDayIso = "2026-09-07",
+            occurrences = occs,
+            statusMap = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 8, 45), testTz),
+            minHeightDp = 180,
+            isDark = false,
+            targetPage = 0
+        )
+        val fp0930Imminent = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1,
+            targetWeekOffset = 0,
+            targetDay = 1,
+            teachingWeek = 1,
+            todayIso = "2026-09-07",
+            selectedDayIso = "2026-09-07",
+            occurrences = occs,
+            statusMap = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 9, 30), testTz),
+            minHeightDp = 180,
+            isDark = false,
+            targetPage = 0
+        )
+        val fp1015Ongoing = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1,
+            targetWeekOffset = 0,
+            targetDay = 1,
+            teachingWeek = 1,
+            todayIso = "2026-09-07",
+            selectedDayIso = "2026-09-07",
+            occurrences = occs,
+            statusMap = ScheduleWidgetProvider.classifyCourseStatuses(occs, epochOf(2026, 9, 7, 10, 15), testTz),
+            minHeightDp = 180,
+            isDark = false,
+            targetPage = 0
+        )
+        assertEquals("No status change between 08:30 and 08:45 -> skip redundant redraw", fp0830, fp0845)
+        assertTrue("Entering UPCOMING_NEXT must invalidate fingerprint", fp0845 != fp0930Imminent)
+        assertTrue("Entering ONGOING must invalidate fingerprint", fp0930Imminent != fp1015Ongoing)
+
+        val hwFp1400 = HomeworkWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 2,
+            entries = HomeworkWidgetProvider.selectTasksForWidget(listOf(dueAt1600), now, testTz),
+            minHeightDp = 180,
+            isDark = false
+        )
+        val hwFp1401 = HomeworkWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 2,
+            entries = HomeworkWidgetProvider.selectTasksForWidget(listOf(dueAt1600), now + 60_000L, testTz),
+            minHeightDp = 180,
+            isDark = false
+        )
+        assertTrue("Countdown tick (2小时 -> 1时59分) must invalidate homework fingerprint", hwFp1400 != hwFp1401)
+    }
+
+    @Test
+    fun scheduleEasterEggGenerator_respects1PercentRateStabilityZeroOverlapAndCharacterAssets() {
+        assertEquals(0.01, ScheduleEasterEggGenerator.SPAWN_PROBABILITY, 1e-9)
+        val sections = listOf(
+            SectionSlot(1, 8 * 60, 8 * 60 + 45),
+            SectionSlot(2, 8 * 60 + 55, 9 * 60 + 40),
+            SectionSlot(3, 10 * 60 + 10, 10 * 60 + 55),
+            SectionSlot(4, 11 * 60 + 5, 11 * 60 + 50),
+            SectionSlot(5, 14 * 60, 14 * 60 + 45),
+            SectionSlot(6, 14 * 60 + 55, 15 * 60 + 40),
+            SectionSlot(7, 16 * 60, 16 * 60 + 45),
+            SectionSlot(8, 16 * 60 + 55, 17 * 60 + 40),
+            SectionSlot(9, 19 * 60, 19 * 60 + 45),
+            SectionSlot(10, 19 * 60 + 55, 20 * 60 + 40)
+        )
+        fun periodForMinute(min: Int): Int = when {
+            min < 12 * 60 -> 0
+            min < 18 * 60 -> 1
+            else -> 2
+        }
+
+        // 1. Distinct character image & audio resources for Taffy and Naiwa
+        assertNotEquals(ScheduleEasterEggCharacter.TAFFY.drawableRes, ScheduleEasterEggCharacter.NAIWA.drawableRes)
+        assertNotEquals(ScheduleEasterEggCharacter.TAFFY.soundRes, ScheduleEasterEggCharacter.NAIWA.soundRes)
+
+        // 2. Disabled switch immediately returns emptyList
+        val sampleDay = CalendarDayInfo(2026, 9, 7, dayOfWeek = 1, isToday = true)
+        assertTrue(
+            ScheduleEasterEggGenerator.generateForDay(
+                day = sampleDay,
+                sections = sections,
+                periodForMinute = ::periodForMinute,
+                dayTimedOccurrences = emptyList(),
+                enabled = false,
+                seed = 12345L
+            ).isEmpty()
+        )
+
+        // 3. Strictly NEVER overlaps real courses across 500 independent seeds
+        val occupiedCourse = CourseItem(
+            id = "egg_occ_1",
+            title = "高等数学",
+            location = "A101",
+            teacher = "王老师",
+            dayOfWeek = 1,
+            startMinute = 8 * 60,
+            endMinute = 9 * 60 + 40,
+            startSection = 1,
+            endSection = 2,
+            usesCustomTime = false,
+            startWeek = 1,
+            endWeek = 16,
+            source = CourseSource.MANUAL
+        )
+        val occupiedOccurrence = DayCourseOccurrence(
+            course = occupiedCourse,
+            day = sampleDay,
+            startMinuteOnDay = 8 * 60,
+            endMinuteOnDay = 9 * 60 + 40,
+            renderAsAllDay = false
+        )
+        for (s in 1L..500L) {
+            val eggs = ScheduleEasterEggGenerator.generateForDay(
+                day = sampleDay,
+                sections = sections,
+                periodForMinute = ::periodForMinute,
+                dayTimedOccurrences = listOf(occupiedOccurrence),
+                enabled = true,
+                seed = s
+            )
+            eggs.forEach { egg ->
+                assertFalse(
+                    "Easter egg must NEVER overlap real course slot",
+                    egg.startMinute < occupiedOccurrence.endMinuteOnDay && egg.endMinute > occupiedOccurrence.startMinuteOnDay
+                )
+            }
+        }
+
+        // 4. Deterministic stability: repeated generation for same date & seed produces identical results
+        val firstRun = ScheduleEasterEggGenerator.generateForDay(
+            day = sampleDay,
+            sections = sections,
+            periodForMinute = ::periodForMinute,
+            dayTimedOccurrences = emptyList(),
+            enabled = true,
+            seed = 987654321L
+        )
+        val secondRun = ScheduleEasterEggGenerator.generateForDay(
+            day = sampleDay,
+            sections = sections,
+            periodForMinute = ::periodForMinute,
+            dayTimedOccurrences = emptyList(),
+            enabled = true,
+            seed = 987654321L
+        )
+        assertEquals(firstRun, secondRun)
+
+        // 5. Empirical probability check over 4,000 days (20,000 candidate blank slots -> ~1% spawn, ~50/50 chars)
+        var totalSlots = 0
+        var totalSpawned = 0
+        var taffyCount = 0
+        var naiwaCount = 0
+        for (d in 0 until 4000) {
+            val year = 2026 + (d / 336)
+            val month = ((d % 336) / 28) + 1
+            val dayOfMonth = (d % 28) + 1
+            val day = CalendarDayInfo(year, month, dayOfMonth, (d % 7) + 1, false)
+            val candidates = ScheduleEasterEggGenerator.buildCandidateBlankSlots(sections, ::periodForMinute, emptyList())
+            assertEquals(5, candidates.size) // 1-2, 3-4, 5-6, 7-8, 9-10 (never crossing periods)
+            totalSlots += candidates.size
+            val eggs = ScheduleEasterEggGenerator.generateForDay(
+                day = day,
+                sections = sections,
+                periodForMinute = ::periodForMinute,
+                dayTimedOccurrences = emptyList(),
+                enabled = true,
+                seed = 20261207L
+            )
+            totalSpawned += eggs.size
+            taffyCount += eggs.count { it.character == ScheduleEasterEggCharacter.TAFFY }
+            naiwaCount += eggs.count { it.character == ScheduleEasterEggCharacter.NAIWA }
+        }
+        val spawnRate = totalSpawned.toDouble() / totalSlots.toDouble()
+        assertTrue("Expected spawn rate near 1%, got $spawnRate ($totalSpawned/$totalSlots)", spawnRate in 0.007..0.014)
+        assertTrue(
+            "Both characters should appear in balanced proportions: taffy=$taffyCount, naiwa=$naiwaCount",
+            taffyCount > 60 && naiwaCount > 60
+        )
+
+        // 6. Per-refresh reroll produces distinct seeds every time while enabled
+        val rolled1 = ScheduleEasterEggSettings.reroll()
+        val rolled2 = ScheduleEasterEggSettings.reroll()
+        val rolled3 = ScheduleEasterEggSettings.reroll()
+        assertNotEquals(rolled1, rolled2)
+        assertNotEquals(rolled2, rolled3)
+        assertEquals(rolled3, ScheduleEasterEggSettings.state.value.seed)
     }
 
     private class FakeCalendarGateway : SystemCalendarGateway {

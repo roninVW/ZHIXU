@@ -3,16 +3,18 @@ package com.zhixu.app.data.schedule.reminder
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * Restores course reminder alarms and refreshes desktop schedule widgets automatically after
- * device reboot, system time/timezone/date changes, or app upgrades (zero background polling).
+ * Restores course reminder alarms and refreshes BOTH desktop widgets (Schedule & Homework) plus
+ * their unified background jobs/alarms after device reboot, system time/timezone/date changes,
+ * or app upgrades (zero high-frequency polling).
  */
 class ScheduleSystemEventReceiver : BroadcastReceiver() {
 
@@ -21,14 +23,20 @@ class ScheduleSystemEventReceiver : BroadcastReceiver() {
         if (action !in SUPPORTED_ACTIONS) return
 
         val appContext = context.applicationContext
+        val refreshReason = when (action) {
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED -> WidgetRefreshReason.BOOT_OR_RESTORE
+            else -> WidgetRefreshReason.TIME_OR_DATE_CHANGED
+        }
         val pending = goAsync()
         receiverScope.launch {
             try {
                 CourseReminderScheduler.rescheduleAll(appContext)
-                ScheduleWidgetProvider.refreshAllWidgetsSuspend(
+                ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
                     context = appContext,
+                    reason = refreshReason,
                     force = true,
-                    reason = WidgetRefreshReason.TIME_OR_DATE_CHANGED
+                    target = WidgetRefreshTarget.ALL
                 )
             } finally {
                 pending.finish()

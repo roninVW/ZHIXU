@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -243,7 +244,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_a_slot_0_meta"
@@ -253,6 +255,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -305,7 +309,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_a_slot_1_meta"
@@ -315,6 +320,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -367,7 +374,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_a_slot_2_meta"
@@ -377,6 +385,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -429,7 +439,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_a_slot_3_meta"
@@ -439,6 +450,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -491,7 +504,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_a_slot_4_meta"
@@ -501,6 +515,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -516,7 +532,8 @@
                 android:text="还有 1 节课程"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="9.5sp"
-                android:textStyle="bold"
+                android:fontFamily="@font/noto_serif_sc_semibold"
+                tools:ignore="UnusedAttribute"
                 android:visibility="gone" />
 
             <LinearLayout
@@ -533,7 +550,8 @@
                     android:text="当日暂无课程"
                     android:textColor="@color/widget_text_secondary"
                     android:textSize="11.5sp"
-                    android:textStyle="bold" />
+                    android:fontFamily="@font/noto_serif_sc_semibold"
+                    tools:ignore="UnusedAttribute" />
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -541,7 +559,9 @@
                     android:layout_marginTop="2dp"
                     android:text="点击打开课表"
                     android:textColor="@color/widget_text_secondary"
-                    android:textSize="9.5sp" />
+                    android:textSize="9.5sp"
+                    android:fontFamily="@font/noto_serif_sc_semibold"
+                    tools:ignore="UnusedAttribute" />
             </LinearLayout>
         </LinearLayout>
 
@@ -599,7 +619,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_b_slot_0_meta"
@@ -609,6 +630,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -661,7 +684,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_b_slot_1_meta"
@@ -671,6 +695,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -723,7 +749,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_b_slot_2_meta"
@@ -733,6 +760,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -785,7 +814,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_b_slot_3_meta"
@@ -795,6 +825,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -847,7 +879,8 @@
                             android:maxLines="1"
                             android:textColor="#FFFFFF"
                             android:textSize="11.5sp"
-                            android:textStyle="bold" />
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute" />
 
                         <TextView
                             android:id="@+id/page_b_slot_4_meta"
@@ -857,6 +890,8 @@
                             android:ellipsize="end"
                             android:maxLines="1"
                             android:textColor="#EAF2FF"
+                            android:fontFamily="@font/noto_serif_sc_semibold"
+                            tools:ignore="UnusedAttribute"
                             android:textSize="9.5sp" />
                     </LinearLayout>
                 </LinearLayout>
@@ -872,7 +907,8 @@
                 android:text="还有 1 节课程"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="9.5sp"
-                android:textStyle="bold"
+                android:fontFamily="@font/noto_serif_sc_semibold"
+                tools:ignore="UnusedAttribute"
                 android:visibility="gone" />
 
             <LinearLayout
@@ -889,7 +925,8 @@
                     android:text="当日暂无课程"
                     android:textColor="@color/widget_text_secondary"
                     android:textSize="11.5sp"
-                    android:textStyle="bold" />
+                    android:fontFamily="@font/noto_serif_sc_semibold"
+                    tools:ignore="UnusedAttribute" />
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -897,7 +934,9 @@
                     android:layout_marginTop="2dp"
                     android:text="点击打开课表"
                     android:textColor="@color/widget_text_secondary"
-                    android:textSize="9.5sp" />
+                    android:textSize="9.5sp"
+                    android:fontFamily="@font/noto_serif_sc_semibold"
+                    tools:ignore="UnusedAttribute" />
             </LinearLayout>
         </LinearLayout>
     </ViewFlipper>

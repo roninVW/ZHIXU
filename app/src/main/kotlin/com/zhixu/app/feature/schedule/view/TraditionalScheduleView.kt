@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +32,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggPrefs
 import com.zhixu.app.feature.schedule.model.CourseColorStyle
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.DayCourseOccurrence
@@ -58,6 +63,8 @@ fun TraditionalScheduleView(
     listState: LazyListState,
     topBarInset: Dp,
     dockBottomPadding: Dp,
+    easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
+    onPlayEasterEggSound: (ScheduleEasterEggCharacter) -> Unit = {},
     onCourseClick: (CourseItem) -> Unit,
     onAddCourseForDay: (dayOfWeek: Int) -> Unit,
     modifier: Modifier = Modifier
@@ -70,6 +77,28 @@ fun TraditionalScheduleView(
     val dayOccurrences = state.occurrencesForDay(selectedDayInfo, state.currentWeekNumber)
     val allDayOccurrences = dayOccurrences.filter { it.renderAsAllDay }
     val timedOccurrences = dayOccurrences.filterNot { it.renderAsAllDay }
+    val sectionsSnapshot = timeConfig.sections.toList()
+    val emptyDayEasterEgg = remember(
+        selectedDayInfo.isoDate,
+        dayOccurrences.isEmpty(),
+        sectionsSnapshot,
+        timeConfig.afternoonBoundaryMinute,
+        timeConfig.eveningBoundaryMinute,
+        easterEggPrefs
+    ) {
+        if (!easterEggPrefs.enabled || dayOccurrences.isNotEmpty()) {
+            null
+        } else {
+            ScheduleEasterEggGenerator.generateForDay(
+                day = selectedDayInfo,
+                sections = sectionsSnapshot,
+                periodForMinute = { min -> timeConfig.periodForMinute(min).ordinal },
+                dayTimedOccurrences = emptyList(),
+                enabled = true,
+                seed = easterEggPrefs.seed
+            ).firstOrNull()
+        }
+    }
 
     LazyColumn(
         state = listState,
@@ -113,6 +142,14 @@ fun TraditionalScheduleView(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        if (emptyDayEasterEgg != null) {
+                            PlushEasterEggButton(
+                                placement = emptyDayEasterEgg,
+                                isDark = isDark,
+                                onPlaySound = onPlayEasterEggSound,
+                                modifier = Modifier.size(92.dp)
+                            )
+                        }
                         Text(
                             text = "${selectedDayInfo.weekdayShort}暂无安排",
                             style = MiuixTheme.textStyles.headline2,

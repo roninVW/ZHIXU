@@ -7,6 +7,7 @@ import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import com.zhixu.app.feature.hitokoto.HitokotoMotionMath
 import com.zhixu.app.feature.hitokoto.HitokotoStateMachine
+import com.zhixu.app.feature.hitokoto.HitokotoTextAnimStage
 import com.zhixu.app.feature.hitokoto.HitokotoTextSegmenter
 import com.zhixu.app.feature.hitokoto.HitokotoTransitionPhase
 import com.zhixu.app.ui.components.MiuixHalfSheetDefaults
@@ -566,6 +567,170 @@ class HitokotoAndHalfSheetUnitTest {
             assertEquals(5, HitokotoSettings.MIN_AUTO_REFRESH_SECONDS)
         } finally {
             testScope.cancel()
+        }
+    }
+
+    @Test
+    fun textAnimStage_enforcesReassemblyBeforeFloatingAndSeamlessContinuousLoop() {
+        // 1. Strict sequencing: Floating is NEVER active during Exiting, Loading, Entering, or Settling
+        assertEquals(
+            HitokotoTextAnimStage.Exiting,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Exiting,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Loading,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Loading,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Reassembling,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Entering,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Settling,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Visible,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = false
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Floating,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Visible,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+
+        // 2. Visibility, foreground, toggle, and system animation scale guards pause floating cleanly
+        assertEquals(
+            HitokotoTextAnimStage.Idle,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Visible,
+                floatingEnabled = false,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Idle,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Visible,
+                floatingEnabled = true,
+                systemAnimationsEnabled = false,
+                isVisibleAndForeground = true,
+                settleCompleted = true
+            )
+        )
+        assertEquals(
+            HitokotoTextAnimStage.Idle,
+            HitokotoMotionMath.resolveTextAnimStage(
+                phase = HitokotoTransitionPhase.Visible,
+                floatingEnabled = true,
+                systemAnimationsEnabled = true,
+                isVisibleAndForeground = false,
+                settleCompleted = true
+            )
+        )
+
+        // 3. Seamless C-infinity continuous loop: 0 == 2pi == 0, smooth slope across seam, strictly 0 when envelope == 0
+        val amp = HitokotoMotionMath.EXPANDED_FLOAT_AMPLITUDE_DP
+        assertEquals(0f, HitokotoMotionMath.evaluateContinuousFloatOffsetDp(0f, envelope = 1f, amplitudeDp = amp), 1e-4f)
+        assertEquals(
+            0f,
+            HitokotoMotionMath.evaluateContinuousFloatOffsetDp(HitokotoMotionMath.TWO_PI_RAD, envelope = 1f, amplitudeDp = amp),
+            1e-4f
+        )
+        assertEquals(
+            0f,
+            HitokotoMotionMath.evaluateContinuousFloatOffsetDp(phaseRad = 1.2f, envelope = 0f, amplitudeDp = amp),
+            1e-4f
+        )
+        val eps = 0.01f
+        val slopeAfterZero =
+            (HitokotoMotionMath.evaluateContinuousFloatOffsetDp(eps, 1f, amp) -
+                HitokotoMotionMath.evaluateContinuousFloatOffsetDp(0f, 1f, amp)) / eps
+        val slopeBeforeTwoPi =
+            (HitokotoMotionMath.evaluateContinuousFloatOffsetDp(HitokotoMotionMath.TWO_PI_RAD, 1f, amp) -
+                HitokotoMotionMath.evaluateContinuousFloatOffsetDp(HitokotoMotionMath.TWO_PI_RAD - eps, 1f, amp)) / eps
+        assertEquals(slopeAfterZero, slopeBeforeTwoPi, 0.05f)
+
+        // Dense step-to-step delta stays smooth and bounded (zero sudden jump across entire 2-cycle walk)
+        var prevY = HitokotoMotionMath.evaluateContinuousFloatOffsetDp(0f, 1f, amp)
+        val steps = 360
+        for (i in 1..(steps * 2)) {
+            val phase = ((i % steps).toFloat() / steps) * HitokotoMotionMath.TWO_PI_RAD
+            val curY = HitokotoMotionMath.evaluateContinuousFloatOffsetDp(phase, 1f, amp)
+            assertTrue("Offset must remain bounded", abs(curY) <= amp + 1e-4f)
+            assertTrue("Step delta must stay smooth without jumps", abs(curY - prevY) < 0.1f)
+            prevY = curY
+        }
+
+        // 4. Per-character independent continuous floating: staggered amplitudes/periods/phases & exact 0==2pi continuity
+        val profiles = HitokotoMotionMath.generateCharacterProfiles(quoteSeed = 778899L, count = 16)
+        assertEquals(16, profiles.size)
+        assertTrue("Characters must have varied harmonic periods", profiles.map { it.harmonicCycles }.distinct().size >= 6)
+        assertTrue("Characters must have varied amplitudes", profiles.map { (it.amplitudeYDp * 100).toInt() }.distinct().size >= 10)
+        assertTrue("Characters must have varied initial phases", profiles.map { (it.phaseOffsetRad * 100).toInt() }.distinct().size >= 10)
+
+        // Adjacent characters must not share identical period or instantaneous position
+        for (i in 1 until profiles.size) {
+            assertTrue(
+                "Adjacent chars should have distinct periods",
+                abs(profiles[i].harmonicCycles - profiles[i - 1].harmonicCycles) >= 2
+            )
+        }
+        val instantOffsets = profiles.map {
+            HitokotoMotionMath.evaluateCharContinuousFloatYDp(it, masterPhaseRad = 0.73f, envelope = 1f)
+        }
+        assertTrue(
+            "Characters must float at staggered heights rather than moving as one rigid block",
+            instantOffsets.map { (it * 100).toInt() }.distinct().size >= 10
+        )
+
+        // Strictly 0 when envelope == 0 (reassembling/settling) and C-infinity seamless across 0 == 2pi loop boundary
+        val frameStepRad = (16f / HitokotoMotionMath.FLOAT_MASTER_CYCLE_MS.toFloat()) * HitokotoMotionMath.TWO_PI_RAD
+        for (prof in profiles) {
+            assertEquals(0f, HitokotoMotionMath.evaluateCharContinuousFloatYDp(prof, 1.5f, envelope = 0f), 1e-5f)
+            assertEquals(0f, HitokotoMotionMath.evaluateCharContinuousFloatXDp(prof, 1.5f, envelope = 0f), 1e-5f)
+
+            val yAt0 = HitokotoMotionMath.evaluateCharContinuousFloatYDp(prof, 0f, envelope = 1f)
+            val yAt2Pi = HitokotoMotionMath.evaluateCharContinuousFloatYDp(prof, HitokotoMotionMath.TWO_PI_RAD, envelope = 1f)
+            assertEquals("Per-char Y must match identically at 0 and 2pi", yAt0, yAt2Pi, 1e-3f)
+
+            val xAt0 = HitokotoMotionMath.evaluateCharContinuousFloatXDp(prof, 0f, envelope = 1f)
+            val xAt2Pi = HitokotoMotionMath.evaluateCharContinuousFloatXDp(prof, HitokotoMotionMath.TWO_PI_RAD, envelope = 1f)
+            assertEquals("Per-char X must match identically at 0 and 2pi", xAt0, xAt2Pi, 1e-3f)
+
+            // Frame-to-frame delta across the 2pi -> 0 seam must match adjacent 60fps frames smoothly
+            val dyBeforeSeam =
+                yAt2Pi - HitokotoMotionMath.evaluateCharContinuousFloatYDp(prof, HitokotoMotionMath.TWO_PI_RAD - frameStepRad, 1f)
+            val dyAfterSeam =
+                HitokotoMotionMath.evaluateCharContinuousFloatYDp(prof, frameStepRad, 1f) - yAt0
+            assertEquals("Per-char 60fps velocity must be seamless across loop boundary", dyBeforeSeam, dyAfterSeam, 0.01f)
         }
     }
 }

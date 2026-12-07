@@ -72,6 +72,7 @@ import com.zhixu.app.data.homework.LocalSavedFile
 import com.zhixu.app.data.homework.Subject
 import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.normalizeCourseLinkKey
+import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.feature.homework.HomeworkViewModel
 import com.zhixu.app.feature.homework.LocalFileImageThumbnail
 import com.zhixu.app.feature.homework.attachmentIconFor
@@ -120,6 +121,10 @@ fun FilesScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val hitokotoSerifFont by HitokotoTypography.activeFontFamily.collectAsState()
+    LaunchedEffect(context) {
+        HitokotoTypography.ensureLoaded(context)
+    }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val collapseProgress = rememberLazyListCollapseProgress(listState)
@@ -736,6 +741,7 @@ fun FilesScreen(
                                 ) {
                                     Text(
                                         text = col.homeworkTitle,
+                                        fontFamily = hitokotoSerifFont,
                                         fontSize = 14.5.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MiuixTheme.colorScheme.onSurface,

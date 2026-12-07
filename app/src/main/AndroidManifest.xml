@@ -64,6 +64,11 @@
                 android:value="Temporary local VPN capture tunnel forwarding traffic transparently and observing configured campus portal headers only" />
         </service>
 
+        <service
+            android:name=".feature.schedule.widget.WidgetRefreshJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".feature.schedule.widget.ScheduleWidgetProvider"
             android:exported="true"

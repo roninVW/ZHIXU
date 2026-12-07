@@ -5,7 +5,11 @@ import android.provider.Settings
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -13,18 +17,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -40,6 +47,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,13 +64,25 @@ import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+private data class PositionedLine(
+    val layout: TextLayoutResult,
+    val baseX: Float,
+    val baseY: Float
+)
+
 private data class PositionedGlyph(
     val layout: TextLayoutResult,
     val baseX: Float,
     val baseY: Float,
+    val widthDp: Dp,
+    val heightDp: Dp,
     val centerX: Float,
     val centerY: Float,
     val profileIndex: Int
+)
+
+private class FloatPhaseHolder(
+    var lastPhaseRad: Float = 0f
 )
 
 private class BlurEffectCache(
@@ -74,6 +94,11 @@ private class BlurEffectCache(
         effect = null
     }
 }
+
+private data class CachedHitokotoLinePlan(
+    val lines: List<PositionedLine>,
+    val totalHeightPx: Int
+)
 
 private data class CachedHitokotoDrawPlan(
     val glyphs: List<PositionedGlyph>,
@@ -120,7 +145,22 @@ fun DynamicHitokotoOverlay(
 
     val context = LocalContext.current
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer(cacheSize = 0)
+
+    // Ensure the bundled Noto Serif SC OTF typeface is loaded on IO and triggers fresh measurement once ready
+    val activeFontFamily by HitokotoTypography.activeFontFamily.collectAsState()
+    LaunchedEffect(context) {
+        HitokotoTypography.ensureLoaded(context)
+    }
+    val compactStyle = remember(activeFontFamily) {
+        HitokotoTypography.compactStyle(activeFontFamily)
+    }
+    val compactAttributionStyle = remember(activeFontFamily) {
+        HitokotoTypography.compactAttributionStyle(activeFontFamily)
+    }
+    val attributionStyle = remember(activeFontFamily) {
+        HitokotoTypography.attributionStyle(activeFontFamily)
+    }
 
     // Respect Android system animator duration scale (when 0f, degrade gracefully to brief fade)
     val systemAnimationsEnabled = remember(context, uiState.transitionToken, isActivePage) {
@@ -232,11 +272,90 @@ fun DynamicHitokotoOverlay(
         if (hint.isNullOrBlank()) base else "$base · $hint"
     }
 
-    val shouldAnimateFloat = settings.effectiveFloating &&
-        systemAnimationsEnabled &&
-        isActivePage &&
-        isAppForeground &&
-        uiState.phase == HitokotoTransitionPhase.Visible
+    // Explicit mutual-exclusion stage control:
+    // Reassembling (`Entering`) -> Settling (`Visible`, brief natural buffer) -> Floating (`Visible`, continuous).
+    // Floating NEVER runs during Exiting, Loading, Reassembling, offscreen, backgrounded, or animation scale == 0.
+    val isVisibleAndForeground = isActivePage && isAppForeground
+    val floatingEligible = settings.effectiveFloating && systemAnimationsEnabled && isVisibleAndForeground
+    var settleCompleted by remember(uiState.transitionToken, uiState.quoteVersion) {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(uiState.phase, uiState.transitionToken, uiState.quoteVersion, floatingEligible) {
+        if (uiState.phase == HitokotoTransitionPhase.Visible && floatingEligible) {
+            settleCompleted = false
+            delay(HitokotoMotionMath.FLOAT_SETTLE_DELAY_MS)
+            settleCompleted = true
+        } else {
+            settleCompleted = false
+        }
+    }
+
+    val textAnimStage = HitokotoMotionMath.resolveTextAnimStage(
+        phase = uiState.phase,
+        floatingEnabled = settings.effectiveFloating,
+        systemAnimationsEnabled = systemAnimationsEnabled,
+        isVisibleAndForeground = isVisibleAndForeground,
+        settleCompleted = settleCompleted
+    )
+
+    // Compose-native continuous floating clock mounted ONLY during HitokotoTextAnimStage.Floating.
+    // Drives per-character integer-harmonic floating across a 60s master revolution (`0 -> 2π`)
+    // so every character maintains its own period, amplitude, and phase with exact C-infinity
+    // continuity at loop boundaries. Read ONLY inside graphicsLayer/drawBehind -> 0 recompositions/frame.
+    val activeFloatPhaseState: State<Float>? = if (textAnimStage == HitokotoTextAnimStage.Floating) {
+        val infiniteTransition = rememberInfiniteTransition(label = "HitokotoContinuousFloat")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = HitokotoMotionMath.TWO_PI_RAD,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = HitokotoMotionMath.FLOAT_MASTER_CYCLE_MS,
+                    easing = LinearEasing
+                ),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "HitokotoFloatMasterPhaseRad"
+        )
+    } else {
+        null
+    }
+
+    val floatEnvelope = remember { Animatable(0f) }
+    val lastPhaseHolder = remember { FloatPhaseHolder() }
+
+    LaunchedEffect(textAnimStage, systemAnimationsEnabled) {
+        when (textAnimStage) {
+            HitokotoTextAnimStage.Floating -> {
+                floatEnvelope.snapTo(0f)
+                floatEnvelope.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = HitokotoMotionMath.FLOAT_RAMP_IN_MS,
+                        easing = HitokotoMotionMath.FloatRampEasing
+                    )
+                )
+            }
+
+            HitokotoTextAnimStage.Exiting,
+            HitokotoTextAnimStage.Idle -> {
+                if (floatEnvelope.value > 0.005f && systemAnimationsEnabled) {
+                    floatEnvelope.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing)
+                    )
+                } else {
+                    floatEnvelope.snapTo(0f)
+                }
+            }
+
+            HitokotoTextAnimStage.Loading,
+            HitokotoTextAnimStage.Reassembling,
+            HitokotoTextAnimStage.Settling -> {
+                lastPhaseHolder.lastPhaseRad = 0f
+                floatEnvelope.snapTo(0f)
+            }
+        }
+    }
 
     val compactColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
     val expandedColor = MiuixTheme.colorScheme.onSurface
@@ -258,14 +377,14 @@ fun DynamicHitokotoOverlay(
 
         // 1. Compact (小号) Layer — semantic 1..3 line wrap + ALWAYS visible author
         if (showCompactLayer) {
-            val compactLines = remember(quote.text, maxWidthInt) {
+            val compactLines = remember(quote.text, maxWidthInt, compactStyle) {
                 HitokotoTextSegmenter.breakIntoLines(
                     text = quote.text,
                     maxWidthPx = maxWidthPx,
                     measureTextWidthPx = { sample ->
                         textMeasurer.measure(
                             text = sample,
-                            style = HitokotoTypography.CompactStyle,
+                            style = compactStyle,
                             maxLines = 1,
                             softWrap = false
                         ).size.width.toFloat()
@@ -349,12 +468,30 @@ fun DynamicHitokotoOverlay(
                 FloatingHitokotoTextCanvas(
                     lines = activeCompactLines,
                     quoteSeed = quoteSeed,
-                    style = HitokotoTypography.CompactStyle,
+                    style = compactStyle,
                     color = compactColor,
                     maxWidthPx = maxWidthPx,
                     centered = false,
-                    floatingActive = shouldAnimateFloat && !showExpandedLayer,
-                    amplitudeScale = 0.85f,
+                    perCharFloatingEnabled = settings.effectiveFloating && systemAnimationsEnabled && !showExpandedLayer,
+                    floatPhaseProvider = {
+                        if (textAnimStage == HitokotoTextAnimStage.Floating && activeFloatPhaseState != null) {
+                            val phase = activeFloatPhaseState.value
+                            lastPhaseHolder.lastPhaseRad = phase
+                            phase
+                        } else {
+                            lastPhaseHolder.lastPhaseRad
+                        }
+                    },
+                    floatEnvelopeProvider = {
+                        when {
+                            showExpandedLayer -> 0f
+                            textAnimStage == HitokotoTextAnimStage.Floating ||
+                                textAnimStage == HitokotoTextAnimStage.Exiting ||
+                                textAnimStage == HitokotoTextAnimStage.Idle -> floatEnvelope.value
+                            else -> 0f
+                        }
+                    },
+                    floatAmplitudeScale = 0.90f,
                     shatterActive = isShatterTransitionActive,
                     isShatterExiting = isShatterExiting,
                     shatterTransitionToken = uiState.transitionToken,
@@ -371,7 +508,9 @@ fun DynamicHitokotoOverlay(
 
                 Text(
                     text = attributionText,
-                    style = HitokotoTypography.CompactAttributionStyle,
+                    style = compactAttributionStyle,
+                    fontFamily = activeFontFamily,
+                    fontWeight = FontWeight.SemiBold,
                     color = attributionColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -398,13 +537,13 @@ fun DynamicHitokotoOverlay(
             }
         }
 
-        // Pre-compute expanded line layout whenever quote/width changes so ProgressivePageScaffold
+        // Pre-compute expanded line layout whenever quote/width/font changes so ProgressivePageScaffold
         // already knows the exact expanded block height BEFORE the first frame of idle takeover!
-        val expandedStyle = remember(quote.text.length, maxExpandedLines) {
+        val expandedStyle = remember(quote.text.length, maxExpandedLines, activeFontFamily) {
             if (quote.text.length >= 24 || maxExpandedLines <= 3) {
-                HitokotoTypography.ExpandedLongStyle
+                HitokotoTypography.expandedLongStyle(activeFontFamily)
             } else {
-                HitokotoTypography.ExpandedStyle
+                HitokotoTypography.expandedStyle(activeFontFamily)
             }
         }
         val expandedLines = remember(quote.text, maxWidthInt, expandedStyle) {
@@ -516,8 +655,25 @@ fun DynamicHitokotoOverlay(
                     color = expandedColor,
                     maxWidthPx = maxWidthPx,
                     centered = true,
-                    floatingActive = shouldAnimateFloat,
-                    amplitudeScale = 1.25f,
+                    perCharFloatingEnabled = settings.effectiveFloating && systemAnimationsEnabled,
+                    floatPhaseProvider = {
+                        if (textAnimStage == HitokotoTextAnimStage.Floating && activeFloatPhaseState != null) {
+                            val phase = activeFloatPhaseState.value
+                            lastPhaseHolder.lastPhaseRad = phase
+                            phase
+                        } else {
+                            lastPhaseHolder.lastPhaseRad
+                        }
+                    },
+                    floatEnvelopeProvider = {
+                        when (textAnimStage) {
+                            HitokotoTextAnimStage.Floating,
+                            HitokotoTextAnimStage.Exiting,
+                            HitokotoTextAnimStage.Idle -> floatEnvelope.value
+                            else -> 0f
+                        }
+                    },
+                    floatAmplitudeScale = 1.25f,
                     shatterActive = isShatterTransitionActive,
                     isShatterExiting = isShatterExiting,
                     shatterTransitionToken = uiState.transitionToken,
@@ -534,7 +690,9 @@ fun DynamicHitokotoOverlay(
 
                 Text(
                     text = attributionText,
-                    style = HitokotoTypography.AttributionStyle,
+                    style = attributionStyle,
+                    fontFamily = activeFontFamily,
+                    fontWeight = FontWeight.SemiBold,
                     color = attributionColor,
                     textAlign = TextAlign.Center,
                     maxLines = 1,
@@ -567,13 +725,16 @@ fun DynamicHitokotoOverlay(
 }
 
 /**
- * Isolated leaf Composable drawing pre-measured glyph [TextLayoutResult]s on a single Canvas pass.
+ * Isolated leaf Composable rendering settled Hitokoto lines with GPU-translated independent
+ * per-character continuous floating and per-character 「击散重组」 transitions.
  *
- * Performance invariant:
- * - `floatTimeSec` is NEVER read during composition — ONLY inside [Modifier.drawBehind].
- * - Zero per-character Composable nodes, zero FlowRow layout passes, zero heap allocations per frame.
- * - When [floatingActive] is false, the frame clock coroutine does not run (0 CPU / 0 GPU cost) and
- *   every glyph sits rock-steady at its exact baseline.
+ * Performance & smoothness guarantees:
+ * - Each floating character renders its pre-measured glyph ONCE onto its own RenderNode display
+ *   list and translates strictly in GPU [Modifier.graphicsLayer] using its own [CharacterMotionProfile]
+ *   (sub-pixel smooth at 60/90/120Hz, zero Skia integer glyph-hinting staircase jitter, zero
+ *   per-frame Canvas redraws, zero Compose recompositions, zero allocations).
+ * - Shatter per-character 3-bucket blur layers exist ONLY during active transitions and release
+ *   blur caches immediately once settled.
  */
 @Composable
 private fun FloatingHitokotoTextCanvas(
@@ -583,8 +744,10 @@ private fun FloatingHitokotoTextCanvas(
     color: Color,
     maxWidthPx: Float,
     centered: Boolean,
-    floatingActive: Boolean,
-    amplitudeScale: Float,
+    perCharFloatingEnabled: Boolean,
+    floatPhaseProvider: () -> Float,
+    floatEnvelopeProvider: () -> Float,
+    floatAmplitudeScale: Float = 1f,
     shatterActive: Boolean = false,
     isShatterExiting: Boolean = false,
     shatterTransitionToken: Long = 0L,
@@ -593,19 +756,16 @@ private fun FloatingHitokotoTextCanvas(
     shatterMaxBlurDp: Float = 7.5f
 ) {
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer(cacheSize = 0)
 
-    val drawPlan = remember(lines, style, maxWidthPx.roundToInt(), centered) {
-        val glyphs = mutableListOf<PositionedGlyph>()
+    val linePlan = remember(lines, style, maxWidthPx.roundToInt(), centered) {
+        val positionedLines = ArrayList<PositionedLine>(lines.size)
         val lineHeightPx = with(density) { style.lineHeight.toPx() }.coerceAtLeast(14f)
         val verticalPadPx = with(density) { 2.5.dp.toPx() }
         var cursorY = verticalPadPx
-        var globalIdx = 0
 
         for (line in lines) {
             if (line.isEmpty()) continue
-            val tokens = HitokotoTextSegmenter.tokenizePreservingWordsAndNumbers(line)
-            if (tokens.isEmpty()) continue
             val lineLayout = textMeasurer.measure(
                 text = line,
                 style = style,
@@ -618,46 +778,28 @@ private fun FloatingHitokotoTextCanvas(
             } else {
                 0f
             }
-
-            var charOffset = 0
-            var maxRowH = max(lineHeightPx, lineLayout.size.height.toFloat())
-            for (tok in tokens) {
-                val layout = textMeasurer.measure(
-                    text = tok,
-                    style = style,
-                    maxLines = 1,
-                    softWrap = false
+            positionedLines.add(
+                PositionedLine(
+                    layout = lineLayout,
+                    baseX = startX,
+                    baseY = cursorY
                 )
-                val safeOffset = charOffset.coerceIn(0, line.length)
-                val x = startX + lineLayout.getHorizontalPosition(safeOffset, usePrimaryDirection = true)
-                glyphs.add(
-                    PositionedGlyph(
-                        layout = layout,
-                        baseX = x,
-                        baseY = cursorY,
-                        centerX = x + layout.size.width * 0.5f,
-                        centerY = cursorY + layout.size.height * 0.5f,
-                        profileIndex = globalIdx++
-                    )
-                )
-                charOffset += tok.length
-                if (layout.size.height > maxRowH) maxRowH = layout.size.height.toFloat()
-            }
-            cursorY += max(lineHeightPx, maxRowH)
+            )
+            cursorY += max(lineHeightPx, lineLayout.size.height.toFloat())
         }
 
         val totalHeight = (cursorY + verticalPadPx).roundToInt().coerceAtLeast(1)
-        CachedHitokotoDrawPlan(
-            glyphs = glyphs,
-            totalHeightPx = totalHeight,
-            tokenCount = globalIdx
+        CachedHitokotoLinePlan(
+            lines = positionedLines,
+            totalHeightPx = totalHeight
         )
     }
 
     // Character-level draw plan (every CJK char, Latin letter, digit, and punctuation as an independent unit),
-    // allocated ONLY when shatter mode is actively transitioning so resting / water modes pay 0 extra cost.
-    val shatterPlan = remember(lines, style, maxWidthPx.roundToInt(), centered, shatterActive) {
-        if (!shatterActive) {
+    // shared between shatter reassembly and independent per-character GPU floating so positions match 1:1.
+    val needsGlyphPlan = shatterActive || perCharFloatingEnabled
+    val glyphPlan = remember(lines, style, maxWidthPx.roundToInt(), centered, needsGlyphPlan) {
+        if (!needsGlyphPlan) {
             null
         } else {
             val glyphs = mutableListOf<PositionedGlyph>()
@@ -695,11 +837,15 @@ private fun FloatingHitokotoTextCanvas(
                             softWrap = false
                         )
                         val x = startX + lineLayout.getHorizontalPosition(charIdx, usePrimaryDirection = true)
+                        val wDp = with(density) { pieceLayout.size.width.coerceAtLeast(1).toDp() }
+                        val hDp = with(density) { pieceLayout.size.height.coerceAtLeast(1).toDp() }
                         glyphs.add(
                             PositionedGlyph(
                                 layout = pieceLayout,
                                 baseX = x,
                                 baseY = cursorY,
+                                widthDp = wDp,
+                                heightDp = hDp,
                                 centerX = x + pieceLayout.size.width * 0.5f,
                                 centerY = cursorY + pieceLayout.size.height * 0.5f,
                                 profileIndex = globalIdx++
@@ -721,13 +867,17 @@ private fun FloatingHitokotoTextCanvas(
         }
     }
 
-    // Per-quote randomized character motion profiles: stable across recompositions, regenerated per new quote
-    val profiles = remember(quoteSeed, drawPlan.tokenCount) {
-        HitokotoMotionMath.generateCharacterProfiles(quoteSeed, drawPlan.tokenCount)
+    val floatProfiles = remember(quoteSeed, glyphPlan?.tokenCount) {
+        val count = glyphPlan?.tokenCount ?: 0
+        if (count <= 0) {
+            emptyList()
+        } else {
+            HitokotoMotionMath.generateCharacterProfiles(quoteSeed = quoteSeed, count = count)
+        }
     }
 
-    val shatterProfiles = remember(quoteSeed, shatterTransitionToken, shatterPlan?.tokenCount) {
-        val count = shatterPlan?.tokenCount ?: 0
+    val shatterProfiles = remember(quoteSeed, shatterTransitionToken, glyphPlan?.tokenCount, shatterActive) {
+        val count = if (shatterActive) (glyphPlan?.tokenCount ?: 0) else 0
         if (count <= 0) {
             emptyList()
         } else {
@@ -750,35 +900,17 @@ private fun FloatingHitokotoTextCanvas(
         }
     }
 
-    // Shared frame clock state read STRICTLY inside drawBehind (ZERO recompositions per frame!)
-    val floatTimeState = remember { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(floatingActive) {
-        if (!floatingActive) {
-            floatTimeState.floatValue = 0f
-            return@LaunchedEffect
-        }
-        var lastNanos = 0L
-        while (isActive) {
-            withFrameNanos { frameNanos ->
-                if (lastNanos != 0L) {
-                    val dtSec = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    floatTimeState.floatValue = (floatTimeState.floatValue + dtSec) % 3_600f
-                }
-                lastNanos = frameNanos
-            }
-        }
-    }
-
-    val heightDp = with(density) { drawPlan.totalHeightPx.toDp() }
+    val heightDp = with(density) { (glyphPlan?.totalHeightPx ?: linePlan.totalHeightPx).toDp() }
     val pxPerDp = density.density
 
-    if (shatterActive && shatterPlan != null) {
+    if (shatterActive && glyphPlan != null) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(heightDp)
-                .graphicsLayer { clip = false }
+                .graphicsLayer {
+                    clip = false
+                }
         ) {
             for (bucket in 0 until HitokotoMotionMath.SHATTER_BLUR_BUCKET_COUNT) {
                 Box(
@@ -808,7 +940,9 @@ private fun FloatingHitokotoTextCanvas(
                         }
                         .drawBehind {
                             val p = shatterProgressProvider()
-                            val glyphs = shatterPlan.glyphs
+                            val residualEnv = if (isShatterExiting) floatEnvelopeProvider() else 0f
+                            val residualPhase = if (residualEnv > 0.0005f) floatPhaseProvider() else 0f
+                            val glyphs = glyphPlan.glyphs
                             for (i in glyphs.indices) {
                                 val g = glyphs[i]
                                 if (g.profileIndex >= shatterProfiles.size) continue
@@ -821,8 +955,23 @@ private fun FloatingHitokotoTextCanvas(
                                     HitokotoMotionMath.evaluateShatterEnter(prof, p, shatterDistanceScale)
                                 }
                                 if (tr.alpha <= 0.004f) continue
-                                val dxPx = tr.offsetXDp * pxPerDp
-                                val dyPx = tr.offsetYDp * pxPerDp
+                                var dxPx = tr.offsetXDp * pxPerDp
+                                var dyPx = tr.offsetYDp * pxPerDp
+                                if (residualEnv > 0.0005f && g.profileIndex < floatProfiles.size) {
+                                    val fProf = floatProfiles[g.profileIndex]
+                                    dxPx += HitokotoMotionMath.evaluateCharContinuousFloatXDp(
+                                        profile = fProf,
+                                        masterPhaseRad = residualPhase,
+                                        envelope = residualEnv,
+                                        amplitudeScale = floatAmplitudeScale
+                                    ) * pxPerDp
+                                    dyPx += HitokotoMotionMath.evaluateCharContinuousFloatYDp(
+                                        profile = fProf,
+                                        masterPhaseRad = residualPhase,
+                                        envelope = residualEnv,
+                                        amplitudeScale = floatAmplitudeScale
+                                    ) * pxPerDp
+                                }
                                 withTransform({
                                     translate(left = dxPx, top = dyPx)
                                     if (tr.rotationDeg != 0f) {
@@ -843,32 +992,70 @@ private fun FloatingHitokotoTextCanvas(
                 )
             }
         }
+    } else if (perCharFloatingEnabled && glyphPlan != null && glyphPlan.glyphs.isNotEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(heightDp)
+                .graphicsLayer {
+                    clip = false
+                }
+        ) {
+            val glyphs = glyphPlan.glyphs
+            for (i in glyphs.indices) {
+                val g = glyphs[i]
+                val fProf = floatProfiles.getOrNull(g.profileIndex)
+                Spacer(
+                    modifier = Modifier
+                        .size(width = g.widthDp, height = g.heightDp)
+                        .graphicsLayer {
+                            clip = false
+                            val env = floatEnvelopeProvider()
+                            if (fProf != null && env > 0.0005f) {
+                                val phase = floatPhaseProvider()
+                                val dxDp = HitokotoMotionMath.evaluateCharContinuousFloatXDp(
+                                    profile = fProf,
+                                    masterPhaseRad = phase,
+                                    envelope = env,
+                                    amplitudeScale = floatAmplitudeScale
+                                )
+                                val dyDp = HitokotoMotionMath.evaluateCharContinuousFloatYDp(
+                                    profile = fProf,
+                                    masterPhaseRad = phase,
+                                    envelope = env,
+                                    amplitudeScale = floatAmplitudeScale
+                                )
+                                translationX = g.baseX + dxDp * pxPerDp
+                                translationY = g.baseY + dyDp * pxPerDp
+                            } else {
+                                translationX = g.baseX
+                                translationY = g.baseY
+                            }
+                        }
+                        .drawBehind {
+                            drawText(
+                                textLayoutResult = g.layout,
+                                color = color,
+                                topLeft = Offset.Zero
+                            )
+                        }
+                )
+            }
+        }
     } else {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(heightDp)
                 .drawBehind {
-                    val t = if (floatingActive) floatTimeState.floatValue else 0f
-                    val glyphs = drawPlan.glyphs
-                    for (i in glyphs.indices) {
-                        val g = glyphs[i]
-                        if (floatingActive && g.profileIndex < profiles.size) {
-                            val p = profiles[g.profileIndex]
-                            val dxPx = HitokotoMotionMath.evaluateFloatXDp(p, t, amplitudeScale) * pxPerDp
-                            val dyPx = HitokotoMotionMath.evaluateFloatYDp(p, t, amplitudeScale) * pxPerDp
-                            drawText(
-                                textLayoutResult = g.layout,
-                                color = color,
-                                topLeft = Offset(g.baseX + dxPx, g.baseY + dyPx)
-                            )
-                        } else {
-                            drawText(
-                                textLayoutResult = g.layout,
-                                color = color,
-                                topLeft = Offset(g.baseX, g.baseY)
-                            )
-                        }
+                    val positioned = linePlan.lines
+                    for (i in positioned.indices) {
+                        val line = positioned[i]
+                        drawText(
+                            textLayoutResult = line.layout,
+                            color = color,
+                            topLeft = Offset(line.baseX, line.baseY)
+                        )
                     }
                 }
         )

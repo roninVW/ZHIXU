@@ -61,6 +61,10 @@ import androidx.compose.ui.zIndex
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggPrefs
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
 import com.zhixu.app.feature.schedule.model.CourseColorStyle
 import com.zhixu.app.feature.schedule.model.CourseIdentityMatcher
@@ -104,6 +108,8 @@ fun WeeklyCalendarView(
     collapseProgress: Float,
     dockBottomPadding: Dp,
     showTeacherOnCards: Boolean,
+    easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
+    onPlayEasterEggSound: (ScheduleEasterEggCharacter) -> Unit = {},
     onCourseClick: (CourseItem) -> Unit,
     onEmptySlotClick: (dayOfWeek: Int, startSection: Int, endSection: Int, startMinute: Int, endMinute: Int) -> Unit,
     modifier: Modifier = Modifier
@@ -144,7 +150,38 @@ fun WeeklyCalendarView(
         state.occurrencesForDay(day, weekNumber)
     }
     val allDayByDay = occurrencesByDay.map { list -> list.filter { it.renderAsAllDay } }
-    val allTimedOccurrences = occurrencesByDay.flatMap { list -> list.filterNot { it.renderAsAllDay } }
+    val timedByDay = occurrencesByDay.map { list -> list.filterNot { it.renderAsAllDay } }
+    val allTimedOccurrences = timedByDay.flatten()
+
+    // Pure deterministic 15% blank-slot easter eggs (never persisted, never overlaps real courses,
+    // stable across Compose recompositions and identical week/date revisits).
+    val occupiedSlotSignature = remember(weekDays, timedByDay) {
+        buildString {
+            weekDays.forEachIndexed { idx, day ->
+                append(day.isoDate).append(':')
+                timedByDay[idx].forEach { occ ->
+                    append(occ.startMinuteOnDay).append('-').append(occ.endMinuteOnDay).append(',')
+                }
+                append('|')
+            }
+        }
+    }
+    val weekEasterEggs = remember(
+        occupiedSlotSignature,
+        sectionsSnapshot,
+        timeConfig.afternoonBoundaryMinute,
+        timeConfig.eveningBoundaryMinute,
+        easterEggPrefs
+    ) {
+        ScheduleEasterEggGenerator.generateForWeek(
+            weekDays = weekDays,
+            sections = sectionsSnapshot,
+            periodForMinute = { min -> timeConfig.periodForMinute(min).ordinal },
+            timedOccurrencesByDay = timedByDay,
+            enabled = easterEggPrefs.enabled,
+            seed = easterEggPrefs.seed
+        )
+    }
     val maxAllDayRows = (allDayByDay.maxOfOrNull { it.size } ?: 0).coerceAtMost(3)
     val hasAllDayEvents = maxAllDayRows > 0
     val targetAllDayStripHeight = if (hasAllDayEvents) (maxAllDayRows * 22 + 10).dp else 0.dp
@@ -371,6 +408,38 @@ fun WeeklyCalendarView(
                                                     }
                                                 }
                                         )
+                                    }
+                                }
+
+                                // Playful visual-only easter egg plush buttons in unoccupied blank cells
+                                // (sits above empty-slot tap catcher and strictly below real courses).
+                                if (weekEasterEggs.isNotEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .zIndex(0.5f)
+                                    ) {
+                                        weekEasterEggs.forEach { egg ->
+                                            key(egg.id) {
+                                                val eggX = dayColumnWidth * (egg.dayOfWeek - 1)
+                                                val eggTop = timeline.yForMinute(egg.startMinute) + 1.dp
+                                                val eggHeight = (
+                                                    timeline.yForMinute(egg.endMinute) -
+                                                        timeline.yForMinute(egg.startMinute) -
+                                                        2.dp
+                                                    ).coerceAtLeast(24.dp)
+                                                PlushEasterEggButton(
+                                                    placement = egg,
+                                                    isDark = isDark,
+                                                    onPlaySound = onPlayEasterEggSound,
+                                                    modifier = Modifier
+                                                        .offset(x = eggX, y = eggTop)
+                                                        .width(dayColumnWidth)
+                                                        .height(eggHeight)
+                                                        .padding(horizontal = 1.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 

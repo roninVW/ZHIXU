@@ -98,11 +98,11 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         val pendingResult = goAsync()
         widgetScope.launch {
             try {
-                performCoordinatedRefresh(
+                ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
                     context = appContext,
-                    appWidgetIds = appWidgetIds,
-                    nowMillis = System.currentTimeMillis(),
-                    reason = WidgetRefreshReason.APPWIDGET_UPDATE
+                    reason = WidgetRefreshReason.APPWIDGET_UPDATE,
+                    force = true,
+                    target = WidgetRefreshTarget.SCHEDULE_ONLY
                 )
             } finally {
                 pendingResult.finish()
@@ -158,6 +158,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                                 dao.deleteWidgetState(oldId)
                             }
                             widgetLocks.remove(oldId)
+                            lastRenderFingerprints.remove(oldId)
                         }
                     }
                 }
@@ -182,6 +183,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 for (id in appWidgetIds) {
                     dao.deleteWidgetState(id)
                     widgetLocks.remove(id)
+                    lastRenderFingerprints.remove(id)
                 }
                 ScheduleWidgetRefreshCoordinator.onWidgetSetChanged(appContext)
             } finally {
@@ -307,6 +309,53 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val widgetLocks = ConcurrentHashMap<Int, Mutex>()
+        private val lastRenderFingerprints = ConcurrentHashMap<Int, String>()
+
+        fun clearRenderFingerprints() {
+            lastRenderFingerprints.clear()
+        }
+
+        /**
+         * Pure render-fingerprint builder encoding every visible field of a schedule widget instance
+         * (date, teaching week, theme, capacity, course details, and dynamically computed 4-tier
+         * course visual statuses) so background sweeps skip RemoteViews IPC when nothing changed.
+         */
+        fun computeRenderFingerprint(
+            appWidgetId: Int,
+            targetWeekOffset: Int,
+            targetDay: Int,
+            teachingWeek: Int,
+            todayIso: String,
+            selectedDayIso: String,
+            occurrences: List<ResolvedCourseOccurrence>,
+            statusMap: Map<String, WidgetCourseVisualStatus>,
+            minHeightDp: Int,
+            isDark: Boolean,
+            targetPage: Int
+        ): String {
+            val sb = StringBuilder(256)
+            sb.append(appWidgetId).append('|')
+                .append(targetWeekOffset).append('|')
+                .append(targetDay).append('|')
+                .append(teachingWeek).append('|')
+                .append(todayIso).append('|')
+                .append(selectedDayIso).append('|')
+                .append(minHeightDp).append('|')
+                .append(if (isDark) 'D' else 'L').append('|')
+                .append(targetPage).append('|')
+                .append(occurrences.size)
+            for (occ in occurrences) {
+                val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
+                sb.append(';')
+                    .append(occ.instanceKey).append(',')
+                    .append(status.ordinal).append(',')
+                    .append(occ.course.title).append(',')
+                    .append(occ.course.location).append(',')
+                    .append(occ.formattedStartTime).append(',')
+                    .append(occ.colorHex.ifBlank { occ.course.colorIndex.toString() })
+            }
+            return sb.toString()
+        }
 
         private val DAY_STRIP_IDS = intArrayOf(
             R.id.widget_day_1,
@@ -462,10 +511,12 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             context: Context,
             appWidgetIds: IntArray,
             nowMillis: Long,
-            @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason
-        ) {
-            if (appWidgetIds.isEmpty()) return
+            @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason,
+            allowSkipIfUnchanged: Boolean = false
+        ): Long {
+            if (appWidgetIds.isEmpty()) return 0L
             val appContext = context.applicationContext
+            val timeZone = TimeZone.getDefault()
             val manager = AppWidgetManager.getInstance(appContext)
             val snapshot = ScheduleOccurrenceResolver.loadActiveSnapshot(appContext, nowMillis)
             for (id in appWidgetIds) {
@@ -476,11 +527,16 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                         appWidgetId = id,
                         widgetAction = WidgetAction.KEEP,
                         nowMillis = nowMillis,
-                        preloadedSnapshot = snapshot
+                        preloadedSnapshot = snapshot,
+                        allowSkipIfUnchanged = allowSkipIfUnchanged
                     )
                 }
             }
-            ScheduleWidgetRefreshCoordinator.onWidgetRendered(appContext, snapshot, nowMillis)
+            return ScheduleWidgetRefreshCoordinator.computeScheduleNextBoundaryMillis(
+                snapshot = snapshot,
+                nowMillis = nowMillis,
+                timeZone = timeZone
+            )
         }
 
         fun getActiveWidgetIds(context: Context): IntArray {
@@ -496,7 +552,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             widgetAction: WidgetAction,
             nowMillis: Long = System.currentTimeMillis(),
             preloadedSnapshot: ActiveScheduleSnapshot? = null,
-            optionsOverride: Bundle? = null
+            optionsOverride: Bundle? = null,
+            allowSkipIfUnchanged: Boolean = false
         ) {
             val mutex = widgetLocks.computeIfAbsent(appWidgetId) { Mutex() }
             mutex.withLock {
@@ -582,6 +639,23 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     .takeIf { it > 0 } ?: 180
                 val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                     Configuration.UI_MODE_NIGHT_YES
+
+                val fingerprint = computeRenderFingerprint(
+                    appWidgetId = appWidgetId,
+                    targetWeekOffset = targetWeekOffset,
+                    targetDay = targetDay,
+                    teachingWeek = teachingWeek,
+                    todayIso = todayInfo.isoDate,
+                    selectedDayIso = selectedDayInfo.isoDate,
+                    occurrences = occurrences,
+                    statusMap = statusMap,
+                    minHeightDp = minHeightDp,
+                    isDark = isDark,
+                    targetPage = targetPage
+                )
+                if (allowSkipIfUnchanged && !didTransition && lastRenderFingerprints[appWidgetId] == fingerprint) {
+                    return
+                }
 
                 val views = RemoteViews(context.packageName, R.layout.widget_schedule_2x3)
 
@@ -674,6 +748,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 views.setDisplayedChild(R.id.widget_view_flipper, targetPage)
 
                 appWidgetManager.updateAppWidget(appWidgetId, views)
+                lastRenderFingerprints[appWidgetId] = fingerprint
             }
         }
 

@@ -25,24 +25,34 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.core.ScheduleViewMode
 import com.zhixu.app.domain.auth.AuthStatus
+import com.zhixu.app.navigation.AppDestination
 import com.zhixu.app.feature.schedule.auth.authStatusAccentColor
 import com.zhixu.app.feature.schedule.components.CourseEditorDraft
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
+import com.zhixu.app.feature.schedule.easteregg.rememberEasterEggSoundPlayer
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.ScheduleDateUtils
 import com.zhixu.app.feature.schedule.model.ScheduleUiState
@@ -81,9 +91,66 @@ fun ScheduleScreen(
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val appState = LocalAppState.current
     val timeConfig = scheduleState.timeConfig
     val weekDays = scheduleState.weekDays
+
+    remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
+    val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
+    val easterEggSoundPlayer = rememberEasterEggSoundPlayer(enabled = easterEggPrefs.enabled)
+
+    // Recompute schedule easter eggs once on every genuine Schedule screen refresh
+    // (returning to Schedule tab, resuming from background, switching week/view, or updating/syncing courses),
+    // while keeping results completely stable during scrolling, animations, and unrelated recompositions.
+    val isScheduleActive = appState.currentDestination == AppDestination.Schedule
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentIsScheduleActive by rememberUpdatedState(isScheduleActive)
+
+    var wasScheduleActive by remember { mutableStateOf(isScheduleActive) }
+    LaunchedEffect(isScheduleActive) {
+        if (isScheduleActive && !wasScheduleActive) {
+            ScheduleEasterEggSettings.reroll()
+        }
+        wasScheduleActive = isScheduleActive
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        var skippedInitialResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (skippedInitialResume && currentIsScheduleActive) {
+                    ScheduleEasterEggSettings.reroll()
+                }
+                skippedInitialResume = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val coursesSnapshot = scheduleState.courses.toList()
+    var lastScheduleRefreshKey by remember {
+        mutableStateOf(Triple(scheduleState.weekOffset, appState.scheduleViewMode, coursesSnapshot))
+    }
+    LaunchedEffect(scheduleState.weekOffset, appState.scheduleViewMode, coursesSnapshot) {
+        val nextKey = Triple(scheduleState.weekOffset, appState.scheduleViewMode, coursesSnapshot)
+        if (nextKey != lastScheduleRefreshKey) {
+            lastScheduleRefreshKey = nextKey
+            ScheduleEasterEggSettings.reroll()
+        }
+    }
+
+    var wasSyncingSchedule by remember { mutableStateOf(authStatus == AuthStatus.Syncing) }
+    LaunchedEffect(authStatus) {
+        val syncingNow = authStatus == AuthStatus.Syncing
+        if (wasSyncingSchedule && !syncingNow) {
+            ScheduleEasterEggSettings.reroll()
+        }
+        wasSyncingSchedule = syncingNow
+    }
 
     val weeklyScrollState = rememberScrollState()
     val traditionalListState = rememberLazyListState()
@@ -130,7 +197,13 @@ fun ScheduleScreen(
                         if (scheduleState.isCurrentWeek) MiuixTheme.colorScheme.secondaryContainer
                         else MiuixTheme.colorScheme.primary
                     )
-                    .clickable { scheduleState.jumpToToday() }
+                    .clickable {
+                        val wasCurrentWeek = scheduleState.weekOffset == 0
+                        scheduleState.jumpToToday()
+                        if (wasCurrentWeek) {
+                            ScheduleEasterEggSettings.reroll()
+                        }
+                    }
                     .padding(horizontal = 7.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -264,6 +337,8 @@ fun ScheduleScreen(
                     listState = traditionalListState,
                     topBarInset = topBarInset,
                     dockBottomPadding = dockBottomPadding,
+                    easterEggPrefs = easterEggPrefs,
+                    onPlayEasterEggSound = { easterEggSoundPlayer?.play(it) },
                     onCourseClick = onInspectCourse,
                     onAddCourseForDay = { dayOfWeek ->
                         val startSec = 3.coerceAtMost(timeConfig.sectionCount)
@@ -288,6 +363,8 @@ fun ScheduleScreen(
                     collapseProgress = collapseProgress,
                     dockBottomPadding = dockBottomPadding,
                     showTeacherOnCards = showTeacherOnCards,
+                    easterEggPrefs = easterEggPrefs,
+                    onPlayEasterEggSound = { easterEggSoundPlayer?.play(it) },
                     onCourseClick = onInspectCourse,
                     onEmptySlotClick = { dayOfWeek, startSec, endSec, startMin, endMin ->
                         onOpenCourseEditor(

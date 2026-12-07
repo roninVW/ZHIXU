@@ -6,6 +6,7 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 
 data class WidgetHomeworkEntry(
     val task: HomeworkTask,
@@ -43,6 +45,47 @@ internal data class HomeworkWidgetRefreshBoundaries(
     val alarmBoundaryMillis: Long,
     val countdownTickMillis: Long
 )
+
+/**
+ * Lightweight persisted preferences for the desktop Homework App Widget.
+ * Default hides overdue tasks older than 7 days (1 week); configurable from Settings.
+ */
+object HomeworkWidgetSettings {
+    const val DEFAULT_OVERDUE_WINDOW_DAYS: Int = 7
+    const val OVERDUE_WINDOW_UNLIMITED: Int = -1
+    val OVERDUE_WINDOW_OPTIONS: List<Int> = listOf(0, 3, 7, 14, 30, OVERDUE_WINDOW_UNLIMITED)
+
+    private const val PREFS_NAME = "homework_widget_settings_v1"
+    private const val KEY_OVERDUE_WINDOW_DAYS = "overdue_window_days"
+
+    fun getOverdueWindowDays(context: Context): Int {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getInt(KEY_OVERDUE_WINDOW_DAYS, DEFAULT_OVERDUE_WINDOW_DAYS)
+        return if (raw == OVERDUE_WINDOW_UNLIMITED || raw >= 0) raw else DEFAULT_OVERDUE_WINDOW_DAYS
+    }
+
+    fun setOverdueWindowDays(context: Context, days: Int) {
+        val normalized = if (days < 0) OVERDUE_WINDOW_UNLIMITED else days
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_OVERDUE_WINDOW_DAYS, normalized)
+            .apply()
+    }
+
+    fun optionLabel(days: Int): String = when {
+        days < 0 -> "全部显示"
+        days == 0 -> "不显示逾期"
+        days == DEFAULT_OVERDUE_WINDOW_DAYS -> "${days} 天内（默认）"
+        else -> "${days} 天内"
+    }
+
+    fun summaryLabel(days: Int): String = when {
+        days < 0 -> "显示全部未完成逾期作业"
+        days == 0 -> "隐藏所有已逾期作业"
+        else -> "仅显示 ${days} 天内逾期，更早自动隐藏"
+    }
+}
 
 /**
  * Native Desktop Homework App Widget ("知序作业"):
@@ -79,6 +122,9 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        for (id in appWidgetIds) {
+            lastRenderFingerprints.remove(id)
+        }
         ScheduleWidgetRefreshCoordinator.onWidgetSetChanged(context.applicationContext)
     }
 
@@ -116,8 +162,9 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
         widgetScope.launch {
             try {
                 val nowMillis = System.currentTimeMillis()
+                val overdueDays = HomeworkWidgetSettings.getOverdueWindowDays(appContext)
                 val tasks = HomeworkDatabase.getInstance(appContext).dao().allTasks().map { it.toDomain() }
-                val entries = selectTasksForWidget(tasks, nowMillis)
+                val entries = selectTasksForWidget(tasks, nowMillis, overdueRetentionDays = overdueDays)
                 renderSingleWidget(
                     context = appContext,
                     appWidgetManager = appWidgetManager,
@@ -186,6 +233,46 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
         private const val MIDNIGHT_ROLLOVER_OFFSET_MS: Long = 2_000L
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val lastRenderFingerprints = ConcurrentHashMap<Int, String>()
+
+        fun clearRenderFingerprints() {
+            lastRenderFingerprints.clear()
+        }
+
+        /**
+         * Pure render-fingerprint builder encoding every visible homework card's title, course,
+         * countdown, overdue/urgent state, due date label, count, and theme so background sweeps
+         * skip RemoteViews IPC when nothing displayed has changed.
+         */
+        fun computeRenderFingerprint(
+            appWidgetId: Int,
+            entries: List<WidgetHomeworkEntry>,
+            minHeightDp: Int,
+            isDark: Boolean
+        ): String {
+            val (visibleCount, remainingCount) = computeVisibleCapacity(entries.size, minHeightDp, SLOTS.size)
+            val overdueCount = entries.count { it.isOverdue }
+            val sb = StringBuilder(256)
+            sb.append(appWidgetId).append('|')
+                .append(minHeightDp).append('|')
+                .append(if (isDark) 'D' else 'L').append('|')
+                .append(entries.size).append('|')
+                .append(overdueCount).append('|')
+                .append(remainingCount)
+            for (i in 0 until visibleCount) {
+                val e = entries[i]
+                sb.append(';')
+                    .append(e.task.key).append(',')
+                    .append(e.task.title).append(',')
+                    .append(e.task.courseName).append(',')
+                    .append(e.effectiveStatus.ordinal).append(',')
+                    .append(e.isOverdue).append(',')
+                    .append(e.isUrgent).append(',')
+                    .append(e.countdownLabel).append(',')
+                    .append(e.formattedDueTime)
+            }
+            return sb.toString()
+        }
 
         private val SLOTS = listOf(
             SlotViewIds(R.id.hw_slot_0, R.id.hw_slot_0_bg, R.id.hw_slot_0_bar, R.id.hw_slot_0_title, R.id.hw_slot_0_status, R.id.hw_slot_0_meta),
@@ -203,22 +290,40 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
         }
 
         /**
+         * Pure helper determining whether an overdue unfinished [task] falls within the configured
+         * [overdueRetentionDays] window (`-1` = unlimited, `0` = hide all overdue, `> 0` = keep
+         * overdue tasks whose age since deadline does not exceed `overdueRetentionDays` days).
+         */
+        fun isOverdueWithinWindow(
+            task: HomeworkTask,
+            nowMillis: Long,
+            overdueRetentionDays: Int = HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS
+        ): Boolean {
+            if (overdueRetentionDays < 0) return true
+            if (overdueRetentionDays == 0) return false
+            val maxAgeMs = overdueRetentionDays.toLong() * 86_400_000L
+            val dueAt = task.dueAt ?: return false
+            val overdueAgeMs = (nowMillis - dueAt).coerceAtLeast(0L)
+            return overdueAgeMs <= maxAgeMs
+        }
+
+        /**
          * Pure selector & sorter reusing [HomeworkTask] and [TaskBuckets.effectiveStatus]:
          * - Keeps ONLY [TaskType.WORK] items that are NOT completed (excludes [TaskStatus.SUBMITTED]
          *   and [TaskStatus.GRADED]).
-         * - Retains overdue unfinished items ([TaskStatus.EXPIRED]) and explicitly marks them overdue.
+         * - Retains overdue unfinished items ([TaskStatus.EXPIRED]) only within [overdueRetentionDays]
+         *   (default 7 days; older overdue items are automatically hidden from the desktop widget).
          * - Ordering:
          *   0) Active [TaskStatus.TODO] with explicit `dueAt` -> `dueAt` ascending (nearest first)
          *   1) Overdue [TaskStatus.EXPIRED] with explicit `dueAt` -> `dueAt` descending (most recent first)
          *   2) Active [TaskStatus.TODO] with `dueAt == null` -> `title` ascending
          *   3) Overdue [TaskStatus.EXPIRED] with `dueAt == null` -> `title` ascending
-         *   Guarantees every task with an explicit deadline ranks ahead of undated tasks while
-         *   keeping active upcoming homework ahead of stale historical expirations.
          */
         fun selectTasksForWidget(
             tasks: List<HomeworkTask>,
             nowMillis: Long,
-            timeZone: TimeZone = TimeZone.getDefault()
+            timeZone: TimeZone = TimeZone.getDefault(),
+            overdueRetentionDays: Int = HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS
         ): List<WidgetHomeworkEntry> {
             return tasks
                 .asSequence()
@@ -229,6 +334,9 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                         return@mapNotNull null
                     }
                     val isOverdue = effective == TaskStatus.EXPIRED
+                    if (isOverdue && !isOverdueWithinWindow(task, nowMillis, overdueRetentionDays)) {
+                        return@mapNotNull null
+                    }
                     val dueAt = task.dueAt
                     val isUrgent = !isOverdue && dueAt != null && (dueAt - nowMillis) in 1L..URGENT_WINDOW_MS
                     WidgetHomeworkEntry(
@@ -387,13 +495,13 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
 
         /**
          * Pure computation of the earliest timestamp strictly after [nowMillis] when a homework
-         * item's visual state or relative deadline text changes (overdue boundary, 24h urgent
-         * boundary, or tomorrow's local midnight rollover).
+         * item's visual state, overdue visibility window, or relative deadline date changes.
          */
         fun computeNextTransitionMillis(
             tasks: List<HomeworkTask>,
             nowMillis: Long,
-            timeZone: TimeZone = TimeZone.getDefault()
+            timeZone: TimeZone = TimeZone.getDefault(),
+            overdueRetentionDays: Int = HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS
         ): Long {
             val nowCal = Calendar.getInstance(timeZone).apply { timeInMillis = nowMillis }
             val nextMidnight = Calendar.getInstance(timeZone).apply {
@@ -405,7 +513,10 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
             var earliest = nextMidnight
             for (task in tasks) {
                 if (task.type != TaskType.WORK) continue
-                if (task.status == TaskStatus.SUBMITTED || task.status == TaskStatus.GRADED) continue
+                val effective = TaskBuckets.effectiveStatus(task, nowMillis)
+                if (effective == TaskStatus.SUBMITTED || effective == TaskStatus.GRADED) continue
+                val isOverdue = effective == TaskStatus.EXPIRED
+                if (isOverdue && !isOverdueWithinWindow(task, nowMillis, overdueRetentionDays)) continue
                 val dueAt = task.dueAt ?: continue
                 if (dueAt in (nowMillis + 1L) until earliest) {
                     earliest = dueAt
@@ -414,28 +525,36 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                 if (urgentAt in (nowMillis + 1L) until earliest) {
                     earliest = urgentAt
                 }
+                if (overdueRetentionDays > 0) {
+                    val hideAt = dueAt + overdueRetentionDays.toLong() * 86_400_000L + 1_000L
+                    if (hideAt in (nowMillis + 1L) until earliest) {
+                        earliest = hideAt
+                    }
+                }
             }
             return earliest
         }
 
         /**
-         * Pure computation of the earliest timestamp strictly after [nowMillis] when ANY homework
-         * countdown text actually changes (minute rollover for <24h upcoming or <1h overdue, hour
-         * rollover for >=24h upcoming or 1h..24h overdue, day rollover for >=24h overdue, plus
-         * state/date transitions). Used by screen-on `ACTION_TIME_TICK` to keep countdowns live
-         * without scheduling battery-draining 1-minute Doze alarms.
+         * Pure computation of the earliest timestamp strictly after [nowMillis] when ANY visible
+         * homework countdown text actually changes (minute rollover for <24h upcoming or <1h overdue,
+         * hour rollover for >=24h upcoming or 1h..24h overdue, day rollover for >=24h overdue, plus
+         * state/date/overdue-retention transitions).
          */
         fun computeNextCountdownTickMillis(
             tasks: List<HomeworkTask>,
             nowMillis: Long,
-            timeZone: TimeZone = TimeZone.getDefault()
+            timeZone: TimeZone = TimeZone.getDefault(),
+            overdueRetentionDays: Int = HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS
         ): Long {
-            var earliest = computeNextTransitionMillis(tasks, nowMillis, timeZone)
+            var earliest = computeNextTransitionMillis(tasks, nowMillis, timeZone, overdueRetentionDays)
             val nextWallMinute = ((nowMillis / 60_000L) + 1L) * 60_000L
             for (task in tasks) {
                 if (task.type != TaskType.WORK) continue
                 val effective = TaskBuckets.effectiveStatus(task, nowMillis)
                 if (effective == TaskStatus.SUBMITTED || effective == TaskStatus.GRADED) continue
+                val isOverdue = effective == TaskStatus.EXPIRED
+                if (isOverdue && !isOverdueWithinWindow(task, nowMillis, overdueRetentionDays)) continue
                 val dueAt = task.dueAt ?: continue
                 val candidate = if (dueAt > nowMillis) {
                     val rem = dueAt - nowMillis
@@ -472,28 +591,31 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
             context: Context,
             appWidgetIds: IntArray,
             nowMillis: Long,
-            @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason
+            @Suppress("UNUSED_PARAMETER") reason: WidgetRefreshReason,
+            allowSkipIfUnchanged: Boolean = false
         ): HomeworkWidgetRefreshBoundaries {
             val appContext = context.applicationContext
             val timeZone = TimeZone.getDefault()
+            val overdueDays = HomeworkWidgetSettings.getOverdueWindowDays(appContext)
             val tasks = HomeworkDatabase.getInstance(appContext).dao().allTasks().map { it.toDomain() }
             if (appWidgetIds.isNotEmpty()) {
                 val manager = AppWidgetManager.getInstance(appContext)
-                val entries = selectTasksForWidget(tasks, nowMillis, timeZone)
+                val entries = selectTasksForWidget(tasks, nowMillis, timeZone, overdueDays)
                 for (id in appWidgetIds) {
                     runCatching {
                         renderSingleWidget(
                             context = appContext,
                             appWidgetManager = manager,
                             appWidgetId = id,
-                            entries = entries
+                            entries = entries,
+                            allowSkipIfUnchanged = allowSkipIfUnchanged
                         )
                     }
                 }
             }
             return HomeworkWidgetRefreshBoundaries(
-                alarmBoundaryMillis = computeNextTransitionMillis(tasks, nowMillis, timeZone),
-                countdownTickMillis = computeNextCountdownTickMillis(tasks, nowMillis, timeZone)
+                alarmBoundaryMillis = computeNextTransitionMillis(tasks, nowMillis, timeZone, overdueDays),
+                countdownTickMillis = computeNextCountdownTickMillis(tasks, nowMillis, timeZone, overdueDays)
             )
         }
 
@@ -502,11 +624,24 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
             appWidgetManager: AppWidgetManager,
             appWidgetId: Int,
             entries: List<WidgetHomeworkEntry>,
-            optionsOverride: Bundle? = null
+            optionsOverride: Bundle? = null,
+            allowSkipIfUnchanged: Boolean = false
         ) {
             val options = optionsOverride ?: appWidgetManager.getAppWidgetOptions(appWidgetId)
             val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 180)
                 .takeIf { it > 0 } ?: 180
+            val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+
+            val fingerprint = computeRenderFingerprint(
+                appWidgetId = appWidgetId,
+                entries = entries,
+                minHeightDp = minHeightDp,
+                isDark = isDark
+            )
+            if (allowSkipIfUnchanged && lastRenderFingerprints[appWidgetId] == fingerprint) {
+                return
+            }
 
             val views = RemoteViews(context.packageName, R.layout.widget_homework)
             val openListIntent = createOpenHomeworkPendingIntent(context, appWidgetId, taskKey = null)
@@ -544,6 +679,7 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
                 views.setViewVisibility(R.id.hw_widget_empty, View.VISIBLE)
                 views.setOnClickPendingIntent(R.id.hw_widget_empty, openListIntent)
                 appWidgetManager.updateAppWidget(appWidgetId, views)
+                lastRenderFingerprints[appWidgetId] = fingerprint
                 return
             }
 
@@ -606,6 +742,7 @@ class HomeworkWidgetProvider : AppWidgetProvider() {
             }
 
             appWidgetManager.updateAppWidget(appWidgetId, views)
+            lastRenderFingerprints[appWidgetId] = fingerprint
         }
 
         private fun createOpenHomeworkPendingIntent(

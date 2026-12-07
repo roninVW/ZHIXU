@@ -55,6 +55,8 @@ import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +72,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +92,7 @@ import com.zhixu.app.data.homework.Subject
 import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
+import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.ui.components.MiuixHalfSheet
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
@@ -124,6 +128,11 @@ fun HomeworkTaskCard(
     onOpenLocalFile: (LocalSavedFile) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val hitokotoSerifFont by HitokotoTypography.activeFontFamily.collectAsState()
+    LaunchedEffect(context) {
+        HitokotoTypography.ensureLoaded(context)
+    }
     val task = item.task
     val effectiveStatus = TaskBuckets.effectiveStatus(task, nowMillis)
     val glow = rememberTaskGlow(isExam = task.type == TaskType.EXAM, tokens = tokens)
@@ -200,6 +209,7 @@ fun HomeworkTaskCard(
                 ) {
                     Text(
                         text = task.title,
+                        fontFamily = hitokotoSerifFont,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         lineHeight = 19.sp,

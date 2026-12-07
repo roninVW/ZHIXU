@@ -15,7 +15,7 @@
   <img alt="Platform" src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3DDC84?style=flat-square" />
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square" />
   <a href="CHANGELOG.md">
-    <img alt="Changelog" src="https://img.shields.io/badge/Changelog-v1.3.0-E58B4B?style=flat-square" />
+    <img alt="Changelog" src="https://img.shields.io/badge/Changelog-v1.4.0-E58B4B?style=flat-square" />
   </a>
 </p>
 
@@ -62,7 +62,7 @@
 
 ## APK 下载与安装
 
-1. 前往 **[GitHub Releases 最新版本](https://github.com/roninVW/ZHIXU/releases/latest)** 或 **[Gitee Releases](https://gitee.com/Okia114/ZHIXU/releases)**，下载对应版本的 `ZHIXU-<版本号>.apk`（例如 `ZHIXU-1.3.0.apk`）。
+1. 前往 **[GitHub Releases 最新版本](https://github.com/roninVW/ZHIXU/releases/latest)** 或 **[Gitee Releases](https://gitee.com/Okia114/ZHIXU/releases)**，下载对应版本的 `ZHIXU-<版本号>.apk`（例如 `ZHIXU-1.4.0.apk`）。
 2. 在 Android 设备上直接打开 APK 安装（首次安装需授权「安装未知应用」权限）。
 3. **升级提示（v1.0.0 → v1.1.0）**：由于 `v1.1.0` 将应用包名正式更名为通用包名 `com.zhixu.app`，无法直接覆盖安装 `v1.0.0`（`com.liquidglass.app`），请全新安装 `v1.1.0`；自 `v1.1.0` 起，后续正式版本均可直接在应用内平滑覆盖更新。
 

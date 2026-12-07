@@ -7,11 +7,28 @@ import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sign
 import kotlin.math.sin
+
+/**
+ * Explicit runtime animation stage for Hitokoto text rendering so reassembly and continuous
+ * floating NEVER execute simultaneously or overlap across quote switches.
+ */
+enum class HitokotoTextAnimStage {
+    /** Resting static text (floating disabled, offscreen, backgrounded, or system animations off). */
+    Idle,
+    /** Old quote exiting (shatter dissolve or water sink); floating is stopped. */
+    Exiting,
+    /** Fetching next quote (hidden); floating is strictly stopped. */
+    Loading,
+    /** New quote reassembling / emerging; floating is strictly forbidden until every character lands. */
+    Reassembling,
+    /** Brief natural settle buffer after all characters have returned to exact resting baseline. */
+    Settling,
+    /** Continuous smooth vertical floating after reassembly & settling are 100% complete. */
+    Floating
+}
 
 /**
  * Independent, per-character randomized floating parameters.
@@ -27,7 +44,7 @@ data class CharacterMotionProfile(
     val directionAngleRad: Float, // Primary drift angle (biased gently around vertical)
     val amplitudeYDp: Float,      // Independent vertical float amplitude (dp)
     val amplitudeXDp: Float,      // Independent restrained horizontal float amplitude (dp)
-    val durationSec: Float,       // Independent cycle period (2.4s .. 5.8s)
+    val durationSec: Float,       // Independent cycle period (2.4s .. 5.5s)
     val initialDelaySec: Float,   // Independent initial offset in seconds
     val speedMultiplier: Float,   // Independent velocity scale (0.72 .. 1.38)
     val trajectoryType: Int,      // 0 = Asymmetric harmonic, 1 = Organic Lissajous, 2 = Multi-waypoint cubic wander
@@ -39,7 +56,9 @@ data class CharacterMotionProfile(
     val wpX0: Float,
     val wpX1: Float,
     val wpX2: Float,
-    val wpX3: Float
+    val wpX3: Float,
+    val harmonicCycles: Int = 16,      // Exact integer cycles per master 60s loop -> C-infinity seamless
+    val phaseOffsetRad: Float = 0f     // Distinct initial phase in [0, 2π) anti-clustered per neighbor
 )
 
 /**
@@ -95,6 +114,35 @@ object HitokotoMotionMath {
 
     /** Duration (ms) for 「击散重组」 new-quote blur-to-clear reassembly. */
     const val SHATTER_ENTER_DURATION_MS = 680
+
+    /** Brief settle buffer (ms) after reassembly completes before starting smooth continuous float. */
+    const val FLOAT_SETTLE_DELAY_MS = 120L
+
+    /** Smooth amplitude ramp-in duration (ms) when entering continuous float from resting (0, 0). */
+    const val FLOAT_RAMP_IN_MS = 480
+
+    /** Seamless full sinusoidal vertical floating period (ms) for whole-line legacy evaluation. */
+    const val FLOAT_CYCLE_DURATION_MS = 3_600
+
+    /**
+     * Master continuous loop period (ms) driving per-character integer-harmonic floating.
+     * Each glyph completes an exact integer number of cycles (`11..25`, i.e. `2.40s..5.45s` per
+     * cycle) across one master revolution, guaranteeing exact C-infinity continuity at `0 == 2π`
+     * with varied periods, amplitudes, and phases.
+     */
+    const val FLOAT_MASTER_CYCLE_MS = 60_000
+
+    /** Smooth S-curve easing for zero-jerk ramp-in when characters peel off resting baseline. */
+    val FloatRampEasing = CubicBezierEasing(0.35f, 0f, 0.25f, 1f)
+
+    /** Gentle vertical float amplitude (dp) for compact top strip. */
+    const val COMPACT_FLOAT_AMPLITUDE_DP = 1.6f
+
+    /** Gentle vertical float amplitude (dp) for expanded idle showcase. */
+    const val EXPANDED_FLOAT_AMPLITUDE_DP = 2.6f
+
+    /** Full circle in radians (`2π`) for seamless `rememberInfiniteTransition` phase loops. */
+    const val TWO_PI_RAD = (2.0 * PI).toFloat()
 
     /** Number of staggered GPU blur buckets used during shatter transitions (bounds RenderEffect cost). */
     const val SHATTER_BLUR_BUCKET_COUNT = 3
@@ -351,6 +399,106 @@ object HitokotoMotionMath {
     }
 
     /**
+     * Pure deterministic stage resolver guaranteeing strict mutual exclusion between reassembly
+     * ([HitokotoTextAnimStage.Reassembling]) and continuous floating ([HitokotoTextAnimStage.Floating]).
+     */
+    fun resolveTextAnimStage(
+        phase: HitokotoTransitionPhase,
+        floatingEnabled: Boolean,
+        systemAnimationsEnabled: Boolean,
+        isVisibleAndForeground: Boolean,
+        settleCompleted: Boolean
+    ): HitokotoTextAnimStage = when (phase) {
+        HitokotoTransitionPhase.Exiting -> HitokotoTextAnimStage.Exiting
+        HitokotoTransitionPhase.Loading -> HitokotoTextAnimStage.Loading
+        HitokotoTransitionPhase.Entering -> HitokotoTextAnimStage.Reassembling
+        HitokotoTransitionPhase.Visible -> when {
+            !floatingEnabled || !systemAnimationsEnabled || !isVisibleAndForeground -> HitokotoTextAnimStage.Idle
+            !settleCompleted -> HitokotoTextAnimStage.Settling
+            else -> HitokotoTextAnimStage.Floating
+        }
+    }
+
+    /**
+     * C-infinity continuous vertical float offset (dp) driven by a `[0, 2π)` phase from Compose's
+     * native `rememberInfiniteTransition` and a smooth `[0, 1]` ramp [envelope]:
+     * - Starts at exact `0f` when `phaseRad == 0f` (lifts gently upward first: `-sin(phaseRad)`).
+     * - Identical value (`0f`), velocity, and acceleration at `0f` and `2π` -> zero loop-end snap.
+     * - Strictly `0f` whenever [envelope] is `0f` (during reassembly / settling / idle).
+     */
+    fun evaluateContinuousFloatOffsetDp(
+        phaseRad: Float,
+        envelope: Float,
+        amplitudeDp: Float
+    ): Float {
+        val env = envelope.coerceIn(0f, 1f)
+        if (env <= 0f || amplitudeDp <= 0f) return 0f
+        return (-sin(phaseRad.toDouble()).toFloat() * amplitudeDp * env)
+            .coerceIn(-amplitudeDp, amplitudeDp)
+    }
+
+    /**
+     * C-infinity seamless per-character vertical float offset (dp) driven by a shared `[0, 2π)`
+     * [masterPhaseRad] from Compose's native `rememberInfiniteTransition`.
+     *
+     * Because every harmonic multiplier (`profile.harmonicCycles`, `2 * profile.harmonicCycles`)
+     * is an exact integer, value, velocity, and all higher derivatives match identically at `0` and
+     * `2π` -> ZERO periodic stutter or loop-end jump while every character maintains its own
+     * amplitude, cycle period (`2.40s..5.45s`), and initial phase.
+     */
+    fun evaluateCharContinuousFloatYDp(
+        profile: CharacterMotionProfile,
+        masterPhaseRad: Float,
+        envelope: Float,
+        amplitudeScale: Float = 1f
+    ): Float {
+        val env = envelope.coerceIn(0f, 1f)
+        if (env <= 0f || amplitudeScale <= 0f) return 0f
+        val k = profile.harmonicCycles.coerceAtLeast(1)
+        val angle = masterPhaseRad.toDouble() * k + profile.phaseOffsetRad.toDouble()
+        val rawNorm = when (profile.trajectoryType) {
+            0 -> {
+                val primary = sin(angle).toFloat()
+                val harmonic = 0.18f * sin(angle * 2.0 + profile.directionAngleRad).toFloat()
+                ((primary + harmonic) / 1.18f).coerceIn(-1f, 1f)
+            }
+            1 -> {
+                val primary = sin(angle + profile.directionAngleRad).toFloat()
+                val secondary = 0.16f * cos(masterPhaseRad.toDouble() * (k - 2).coerceAtLeast(1) + profile.wpY0 * PI).toFloat()
+                ((primary + secondary) / 1.16f).coerceIn(-1f, 1f)
+            }
+            else -> {
+                val primary = sin(angle + profile.wpY0 * PI).toFloat()
+                val harmonic = 0.16f * cos(angle * 2.0 + profile.wpY1 * PI).toFloat()
+                ((primary + harmonic) / 1.16f).coerceIn(-1f, 1f)
+            }
+        }
+        val maxBound = (MAX_VERTICAL_DRIFT_DP * amplitudeScale.coerceAtLeast(1f)).coerceAtMost(3.4f)
+        return (rawNorm * profile.amplitudeYDp * amplitudeScale * profile.directionSign * env)
+            .coerceIn(-maxBound, maxBound)
+    }
+
+    /**
+     * C-infinity seamless per-character restrained horizontal drift (dp) paired with
+     * [evaluateCharContinuousFloatYDp]. Uses exact integer harmonics of [masterPhaseRad].
+     */
+    fun evaluateCharContinuousFloatXDp(
+        profile: CharacterMotionProfile,
+        masterPhaseRad: Float,
+        envelope: Float,
+        amplitudeScale: Float = 1f
+    ): Float {
+        val env = envelope.coerceIn(0f, 1f)
+        if (env <= 0f || amplitudeScale <= 0f) return 0f
+        val kx = (profile.harmonicCycles - 3).coerceAtLeast(7)
+        val angle = masterPhaseRad.toDouble() * kx + profile.phaseOffsetRad.toDouble() + profile.directionAngleRad.toDouble()
+        val rawNorm = cos(angle).toFloat()
+        val maxBound = (MAX_HORIZONTAL_DRIFT_DP * amplitudeScale.coerceAtLeast(1f)).coerceAtMost(0.85f)
+        return (rawNorm * profile.amplitudeXDp * amplitudeScale * profile.directionSign * env)
+            .coerceIn(-maxBound, maxBound)
+    }
+
+    /**
      * Generates [count] independent, non-synchronized [CharacterMotionProfile]s seeded by [quoteSeed].
      * Stable for the entire display lifetime of one quote; changes completely for the next quote.
      */
@@ -358,30 +506,32 @@ object HitokotoMotionMath {
         if (count <= 0) return emptyList()
         val rng = Random(quoteSeed * 6364136223846793005L + 1442695040888963407L)
         val out = ArrayList<CharacterMotionProfile>(count)
-        var prevDuration = -1f
+        var prevCycles = -1
         var prevDelayNorm = -1f
 
         for (i in 0 until count) {
             val dirSign = if (rng.nextBoolean()) 1f else -1f
             // Gentle random drift angle within +-26 deg of vertical so movement feels weightless without colliding
             val angleRad = ((rng.nextFloat() * 2f - 1f) * 0.45f)
-            val ampY = 0.55f + rng.nextFloat() * 0.90f // 0.55..1.45 dp base
-            val ampX = 0.10f + rng.nextFloat() * 0.28f // 0.10..0.38 dp subtle horizontal drift
+            val ampY = 0.90f + rng.nextFloat() * 0.95f // 0.90..1.85 dp base for clear staggered floating
+            val ampX = 0.08f + rng.nextFloat() * 0.22f // 0.08..0.30 dp subtle horizontal drift
 
-            // Pick a duration meaningfully distinct from the immediate neighbor to kill wave coupling
-            var duration = 2.4f + rng.nextFloat() * 3.4f // 2.4..5.8 sec
-            if (prevDuration > 0f && abs(duration - prevDuration) < 0.65f) {
-                duration = 2.4f + ((duration - 2.4f + 1.73f) % 3.4f)
+            // Pick an integer harmonic cycle count (11..25 -> 2.40s..5.45s period) distinct from immediate neighbor
+            var cycles = 11 + rng.nextInt(15)
+            if (prevCycles > 0 && abs(cycles - prevCycles) < 3) {
+                cycles = 11 + ((cycles - 11 + 6) % 15)
             }
-            prevDuration = duration
+            prevCycles = cycles
+            val duration = (FLOAT_MASTER_CYCLE_MS / 1000f) / cycles.toFloat()
 
             var delayNorm = rng.nextFloat()
-            if (prevDelayNorm >= 0f && abs(delayNorm - prevDelayNorm) < 0.18f) {
-                delayNorm = (delayNorm + 0.41f) % 1f
+            if (prevDelayNorm >= 0f && abs(delayNorm - prevDelayNorm) < 0.20f) {
+                delayNorm = (delayNorm + 0.43f) % 1f
             }
             prevDelayNorm = delayNorm
 
             val initialDelay = delayNorm * duration
+            val phaseOffsetRad = delayNorm * TWO_PI
             val speed = 0.72f + rng.nextFloat() * 0.66f // 0.72..1.38x
             val trajectory = rng.nextInt(3)
             val easeExp = 0.80f + rng.nextFloat() * 0.56f // 0.80..1.36
@@ -404,7 +554,9 @@ object HitokotoMotionMath {
                     wpX0 = rng.nextFloat() * 2f - 1f,
                     wpX1 = rng.nextFloat() * 2f - 1f,
                     wpX2 = rng.nextFloat() * 2f - 1f,
-                    wpX3 = rng.nextFloat() * 2f - 1f
+                    wpX3 = rng.nextFloat() * 2f - 1f,
+                    harmonicCycles = cycles,
+                    phaseOffsetRad = phaseOffsetRad
                 )
             )
         }
@@ -412,7 +564,8 @@ object HitokotoMotionMath {
     }
 
     /**
-     * Allocation-free evaluation of independent horizontal float offset (dp) at clock [timeSec].
+     * Allocation-free evaluation of smooth continuous horizontal float offset (dp) at clock [timeSec].
+     * Uses purely smooth periodic trigonometric harmonics (no dead-stop waypoints or zero-crossing stalls).
      */
     fun evaluateFloatXDp(
         profile: CharacterMotionProfile,
@@ -422,22 +575,12 @@ object HitokotoMotionMath {
         val localTime = (timeSec * profile.speedMultiplier) + profile.initialDelaySec
         val phase = (localTime / profile.durationSec) * TWO_PI
         val rawNorm = when (profile.trajectoryType) {
-            0 -> {
-                val base = sin((phase * 0.77f + profile.directionAngleRad).toDouble()).toFloat()
-                shapeSigned(base, profile.easeExponent) * sin(profile.directionAngleRad.toDouble()).toFloat() * 2.1f
-            }
-            1 -> {
-                // Organic Lissajous horizontal drift at irrational sub-frequency
-                cos((phase * 0.618f + profile.initialDelaySec).toDouble()).toFloat()
-            }
+            0 -> sin((phase + profile.directionAngleRad).toDouble()).toFloat() * 0.85f
+            1 -> cos((phase * 0.5f + profile.initialDelaySec).toDouble()).toFloat()
             else -> {
-                sampleWaypoints(
-                    tCycle = (localTime / profile.durationSec),
-                    w0 = profile.wpX0,
-                    w1 = profile.wpX1,
-                    w2 = profile.wpX2,
-                    w3 = profile.wpX3
-                )
+                val p1 = sin(phase + profile.wpX0 * PI).toFloat()
+                val p2 = 0.25f * sin(phase * 2.0 + profile.wpX1 * PI).toFloat()
+                ((p1 + p2) / 1.25f).coerceIn(-1f, 1f)
             }
         }
         return (rawNorm * profile.amplitudeXDp * amplitudeScale * profile.directionSign)
@@ -445,7 +588,8 @@ object HitokotoMotionMath {
     }
 
     /**
-     * Allocation-free evaluation of independent vertical float offset (dp) at clock [timeSec].
+     * Allocation-free evaluation of smooth continuous vertical float offset (dp) at clock [timeSec].
+     * Uses purely smooth periodic trigonometric harmonics (zero pauses, zero loop jumps).
      */
     fun evaluateFloatYDp(
         profile: CharacterMotionProfile,
@@ -457,52 +601,22 @@ object HitokotoMotionMath {
         val rawNorm = when (profile.trajectoryType) {
             0 -> {
                 val primary = sin(phase.toDouble()).toFloat()
-                val harmonic = 0.28f * sin((phase * 1.618f + profile.directionAngleRad).toDouble()).toFloat()
-                shapeSigned(((primary + harmonic) / 1.28f).coerceIn(-1f, 1f), profile.easeExponent)
+                val harmonic = 0.22f * sin((phase * 2.0 + profile.directionAngleRad)).toFloat()
+                ((primary + harmonic) / 1.22f).coerceIn(-1f, 1f)
             }
             1 -> {
                 val primary = sin((phase + profile.directionAngleRad).toDouble()).toFloat()
-                val sub = 0.34f * cos((phase * 0.53f + profile.initialDelaySec).toDouble()).toFloat()
-                ((primary + sub) / 1.34f).coerceIn(-1f, 1f)
+                val sub = 0.24f * cos((phase * 0.5 + profile.initialDelaySec)).toFloat()
+                ((primary + sub) / 1.24f).coerceIn(-1f, 1f)
             }
             else -> {
-                sampleWaypoints(
-                    tCycle = (localTime / profile.durationSec),
-                    w0 = profile.wpY0,
-                    w1 = profile.wpY1,
-                    w2 = profile.wpY2,
-                    w3 = profile.wpY3
-                )
+                val primary = sin(phase + profile.wpY0 * PI).toFloat()
+                val harmonic = 0.20f * cos(phase * 2.0 + profile.wpY1 * PI).toFloat()
+                ((primary + harmonic) / 1.20f).coerceIn(-1f, 1f)
             }
         }
         return (rawNorm * profile.amplitudeYDp * amplitudeScale * profile.directionSign)
             .coerceIn(-MAX_VERTICAL_DRIFT_DP, MAX_VERTICAL_DRIFT_DP)
-    }
-
-    private fun shapeSigned(v: Float, exponent: Float): Float {
-        val a = abs(v).coerceIn(0f, 1f)
-        return sign(v) * a.pow(exponent)
-    }
-
-    private fun sampleWaypoints(tCycle: Float, w0: Float, w1: Float, w2: Float, w3: Float): Float {
-        val pos = ((tCycle % 1f) + 1f) % 1f * 4f
-        val idx = floor(pos).toInt() and 3
-        val f = pos - floor(pos)
-        // Quintic smootherstep (zero 1st & 2nd derivatives at endpoints -> silk-smooth velocity changes)
-        val smooth = f * f * f * (f * (f * 6f - 15f) + 10f)
-        val a = when (idx) {
-            0 -> w0
-            1 -> w1
-            2 -> w2
-            else -> w3
-        }
-        val b = when (idx) {
-            0 -> w1
-            1 -> w2
-            2 -> w3
-            else -> w0
-        }
-        return a + (b - a) * smooth
     }
 
     /**

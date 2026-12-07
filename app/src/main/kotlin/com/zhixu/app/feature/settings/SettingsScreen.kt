@@ -37,7 +37,9 @@ import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Water
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,7 +57,10 @@ import com.zhixu.app.data.homework.CourseReminderConfigEntity
 import com.zhixu.app.data.schedule.ZxPortalApiClient
 import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
+import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
+import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfig
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfigState
 import com.zhixu.app.feature.schedule.model.SchoolTimeConfigSnapshot
@@ -128,6 +133,11 @@ fun SettingsScreen(
     val listState = rememberLazyListState()
     val collapseProgress = rememberLazyListCollapseProgress(listState)
     var showAboutDialog by remember { mutableStateOf(false) }
+    var homeworkOverdueDays by remember(context) {
+        mutableIntStateOf(HomeworkWidgetSettings.getOverdueWindowDays(context))
+    }
+    remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
+    val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
 
     val themeModeEntries = ThemeMode.entries
     val viewModeEntries = ScheduleViewMode.entries
@@ -219,6 +229,23 @@ fun SettingsScreen(
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.CalendarViewWeek,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "课程表彩蛋",
+                        summary = "空白时段随机出现永雏塔菲与奶娃",
+                        checked = easterEggPrefs.enabled,
+                        onCheckedChange = { enabled ->
+                            ScheduleEasterEggSettings.setEnabled(context, enabled)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
                                 contentDescription = null,
                                 tint = MiuixTheme.colorScheme.primary,
                                 modifier = Modifier.padding(end = 14.dp)
@@ -330,7 +357,7 @@ fun SettingsScreen(
 
             item(key = "schedule_extensions_section_title") {
                 SmallTitle(
-                    text = "课程提醒与系统日历",
+                    text = "提醒、日历与桌面组件",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -397,6 +424,33 @@ fun SettingsScreen(
                             )
                         },
                         onClick = onOpenSystemCalendarSheet
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val overdueOptions = HomeworkWidgetSettings.OVERDUE_WINDOW_OPTIONS
+                    val selectedOverdueIndex = overdueOptions.indexOf(homeworkOverdueDays)
+                        .takeIf { it >= 0 }
+                        ?: overdueOptions.indexOf(HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS)
+                    OverlayDropdownPreference(
+                        title = "作业组件逾期显示",
+                        summary = HomeworkWidgetSettings.summaryLabel(homeworkOverdueDays),
+                        items = overdueOptions.map { HomeworkWidgetSettings.optionLabel(it) },
+                        selectedIndex = selectedOverdueIndex,
+                        onSelectedIndexChange = { idx ->
+                            val chosen = overdueOptions.getOrElse(idx) {
+                                HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS
+                            }
+                            homeworkOverdueDays = chosen
+                            HomeworkWidgetSettings.setOverdueWindowDays(context, chosen)
+                            ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(context)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Timer,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
                     )
                 }
             }

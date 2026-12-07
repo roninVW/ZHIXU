@@ -3,6 +3,7 @@ package com.zhixu.app
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,9 +23,13 @@ class ZhixuApplication : Application() {
         super.onCreate()
         val appContext = applicationContext
 
-        // Recover widget triggers & schedule fresh transition alarm if any schedule/homework widgets exist
+        // Preload bundled Noto Serif SC font off the main thread for instant Hitokoto serif rendering
+        HitokotoTypography.preloadAsync(appContext)
+
+        // Recover widget triggers, background JobScheduler sweeps & fresh transition alarm if any widgets exist
         if (ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
             ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
+            ScheduleWidgetRefreshCoordinator.ensureBackgroundJobsScheduled(appContext)
             ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
                 context = appContext,
                 reason = WidgetRefreshReason.PROCESS_START,

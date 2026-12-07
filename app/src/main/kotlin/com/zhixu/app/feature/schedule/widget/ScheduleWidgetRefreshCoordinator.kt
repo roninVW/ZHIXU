@@ -2,7 +2,10 @@ package com.zhixu.app.feature.schedule.widget
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -15,9 +18,11 @@ import com.zhixu.app.data.schedule.ScheduleLocalStore
 import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
 import com.zhixu.app.data.schedule.reminder.CourseReminderScheduler
 import com.zhixu.app.feature.homework.widget.HomeworkWidgetProvider
+import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -40,6 +45,8 @@ enum class WidgetRefreshReason {
     CONFIG_CHANGED,
     TIMELINE_TICK,
     MINUTE_TICK,
+    BACKGROUND_JOB,
+    BOOT_OR_RESTORE,
     PROCESS_START,
     MANUAL_REFRESH
 }
@@ -73,8 +80,14 @@ enum class WidgetRefreshTarget {
 object ScheduleWidgetRefreshCoordinator {
 
     const val DEFAULT_DEBOUNCE_WINDOW_MS: Long = 1_200L
+    const val PERIODIC_JOB_INTERVAL_MS: Long = 15L * 60_000L
+    const val BOUNDARY_JOB_DEADLINE_SLACK_MS: Long = 120_000L
     private const val TIMELINE_ALARM_REQUEST_CODE: Int = 0x5A721001
-    private const val ALARM_FIRE_GUARD_MS: Long = 500L
+    private const val JOB_ID_PERIODIC: Int = 0x5A722001
+    private const val JOB_ID_BOUNDARY: Int = 0x5A722002
+    private const val ALARM_FIRE_GUARD_MS: Long = 1_500L
+    private const val INEXACT_ALARM_WINDOW_MS: Long = 60_000L
+    private const val EARLY_BOUNDARY_TOLERANCE_MS: Long = 3_000L
     private const val MIDNIGHT_ROLLOVER_OFFSET_MS: Long = 2_000L
 
     private val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -193,6 +206,45 @@ object ScheduleWidgetRefreshCoordinator {
     }
 
     /**
+     * Pure policy controlling whether unchanged widgets may skip RemoteViews IPC redraws via
+     * render-fingerprint comparison. Structural/explicit updates always redraw; background,
+     * periodic, visibility, and tick refreshes redraw ONLY widgets whose content actually changed.
+     */
+    fun shouldAllowFingerprintSkip(reason: WidgetRefreshReason): Boolean = when (reason) {
+        WidgetRefreshReason.APPWIDGET_UPDATE,
+        WidgetRefreshReason.OPTIONS_CHANGED,
+        WidgetRefreshReason.USER_INTERACTION,
+        WidgetRefreshReason.CONFIG_CHANGED,
+        WidgetRefreshReason.BOOT_OR_RESTORE,
+        WidgetRefreshReason.MANUAL_REFRESH -> false
+        WidgetRefreshReason.DATA_CHANGED,
+        WidgetRefreshReason.USER_PRESENT,
+        WidgetRefreshReason.SCREEN_ON,
+        WidgetRefreshReason.APP_BACKGROUNDED,
+        WidgetRefreshReason.APP_FOREGROUNDED,
+        WidgetRefreshReason.TIME_OR_DATE_CHANGED,
+        WidgetRefreshReason.TIMELINE_TICK,
+        WidgetRefreshReason.MINUTE_TICK,
+        WidgetRefreshReason.BACKGROUND_JOB,
+        WidgetRefreshReason.PROCESS_START -> true
+    }
+
+    /**
+     * Pure computation of the one-shot [JobScheduler] boundary backstop delay (ms) strictly after
+     * [nowMillis], clamping tiny delays to a safe minimum floor. Returns `null` if no valid future
+     * boundary exists.
+     */
+    fun computeBoundaryJobDelayMs(
+        combinedBoundaryMillis: Long,
+        nowMillis: Long,
+        minDelayMs: Long = 5_000L
+    ): Long? {
+        if (combinedBoundaryMillis <= 0L) return null
+        val rawDelay = combinedBoundaryMillis - nowMillis + ALARM_FIRE_GUARD_MS
+        return rawDelay.coerceAtLeast(minDelayMs)
+    }
+
+    /**
      * Pure debounce decision to suppress back-to-back visibility bursts (e.g. `ACTION_SCREEN_ON`
      * followed immediately by `ACTION_USER_PRESENT`) when nothing has changed since the last render.
      */
@@ -243,12 +295,17 @@ object ScheduleWidgetRefreshCoordinator {
         if (!hasSchedule && !hasHomework) {
             unregisterRuntimeTriggers(appContext)
             cancelTimelineAlarm(appContext)
+            cancelBackgroundJobs(appContext)
+            ScheduleWidgetProvider.clearRenderFingerprints()
+            HomeworkWidgetProvider.clearRenderFingerprints()
         } else {
+            val now = System.currentTimeMillis()
             val combined = combineNextBoundaries(scheduleNextBoundaryMillis, homeworkNextBoundaryMillis)
             nextScheduledBoundaryMillis = combined
-            if (combined > System.currentTimeMillis()) {
+            if (combined > now) {
                 scheduleTimelineAlarm(appContext, combined + ALARM_FIRE_GUARD_MS)
             }
+            ensureBackgroundJobsScheduled(appContext, combined, now)
         }
     }
 
@@ -257,6 +314,7 @@ object ScheduleWidgetRefreshCoordinator {
         if (!hasAnyActiveWidgets(appContext)) {
             unregisterRuntimeTriggers(appContext)
             cancelTimelineAlarm(appContext)
+            cancelBackgroundJobs(appContext)
             return
         }
         synchronized(receiverLock) {
@@ -327,6 +385,7 @@ object ScheduleWidgetRefreshCoordinator {
         if (!hasAnyActiveWidgets(appContext)) {
             unregisterRuntimeTriggers(appContext)
             cancelTimelineAlarm(appContext)
+            cancelBackgroundJobs(appContext)
             return
         }
         val nowMillis = System.currentTimeMillis()
@@ -366,6 +425,7 @@ object ScheduleWidgetRefreshCoordinator {
         if (!hasAnyActiveWidgets(appContext)) {
             unregisterRuntimeTriggers(appContext)
             cancelTimelineAlarm(appContext)
+            cancelBackgroundJobs(appContext)
             return
         }
         pendingTarget.updateAndGet { prev -> prev?.merge(target) ?: target }
@@ -407,7 +467,16 @@ object ScheduleWidgetRefreshCoordinator {
         if (!hasAnyActiveWidgets(appContext)) {
             unregisterRuntimeTriggers(appContext)
             cancelTimelineAlarm(appContext)
+            cancelBackgroundJobs(appContext)
             return
+        }
+        // If an alarm woke up slightly early before a scheduled transition boundary, wait out the
+        // tiny remainder (<= 3s) so status calculation crosses the exact boundary cleanly.
+        if (reason == WidgetRefreshReason.TIMELINE_TICK) {
+            val earlyGap = nextScheduledBoundaryMillis - System.currentTimeMillis()
+            if (earlyGap in 1L..EARLY_BOUNDARY_TOLERANCE_MS) {
+                delay(earlyGap + 250L)
+            }
         }
         executeRefreshLocked(appContext, reason, force, target)
     }
@@ -424,6 +493,9 @@ object ScheduleWidgetRefreshCoordinator {
             if (scheduleIds.isEmpty() && homeworkIds.isEmpty()) {
                 unregisterRuntimeTriggers(appContext)
                 cancelTimelineAlarm(appContext)
+                cancelBackgroundJobs(appContext)
+                ScheduleWidgetProvider.clearRenderFingerprints()
+                HomeworkWidgetProvider.clearRenderFingerprints()
                 pendingRefresh.set(false)
                 pendingForcedRefresh.set(false)
                 pendingTarget.set(null)
@@ -459,6 +531,7 @@ object ScheduleWidgetRefreshCoordinator {
             )
             if (skip) return
 
+            val allowFingerprintSkip = shouldAllowFingerprintSkip(reason)
             val refreshSchedule = scheduleIds.isNotEmpty() &&
                 (target == WidgetRefreshTarget.ALL || target == WidgetRefreshTarget.SCHEDULE_ONLY)
             val refreshHomework = homeworkIds.isNotEmpty() &&
@@ -471,19 +544,22 @@ object ScheduleWidgetRefreshCoordinator {
             }
 
             if (refreshSchedule) {
-                ScheduleWidgetProvider.performCoordinatedRefresh(
+                val scheduleNext = ScheduleWidgetProvider.performCoordinatedRefresh(
                     context = appContext,
                     appWidgetIds = scheduleIds,
                     nowMillis = nowMillis,
-                    reason = reason
+                    reason = reason,
+                    allowSkipIfUnchanged = allowFingerprintSkip
                 )
+                scheduleNextBoundaryMillis = scheduleNext
             }
             if (refreshHomework) {
                 val hwBoundaries = HomeworkWidgetProvider.performCoordinatedRefresh(
                     context = appContext,
                     appWidgetIds = homeworkIds,
                     nowMillis = nowMillis,
-                    reason = reason
+                    reason = reason,
+                    allowSkipIfUnchanged = allowFingerprintSkip
                 )
                 homeworkNextBoundaryMillis = hwBoundaries.alarmBoundaryMillis
                 homeworkNextCountdownTickMillis = hwBoundaries.countdownTickMillis
@@ -491,25 +567,24 @@ object ScheduleWidgetRefreshCoordinator {
             }
 
             if (refreshSchedule || refreshHomework) {
-                lastRefreshCompletedAtMillis = System.currentTimeMillis()
+                val completedAt = System.currentTimeMillis()
+                lastRefreshCompletedAtMillis = completedAt
                 lastRenderedDateIso = todayIso
                 lastRenderedStoreModifiedMillis = storeMod
                 lastRenderedNightMode = nightMode
-                rescheduleCombinedTimelineAlarm(appContext)
+                rescheduleCombinedTimelineAlarm(appContext, completedAt)
             }
         }
     }
 
     /**
-     * Records completed schedule widget render state and updates the shared timeline alarm.
+     * Pure helper computing the earliest schedule widget transition boundary for [snapshot] at [nowMillis].
      */
-    fun onWidgetRendered(
-        context: Context,
+    fun computeScheduleNextBoundaryMillis(
         snapshot: ActiveScheduleSnapshot,
-        nowMillis: Long
-    ) {
-        val appContext = context.applicationContext
-        val timeZone = TimeZone.getDefault()
+        nowMillis: Long,
+        timeZone: TimeZone = TimeZone.getDefault()
+    ): Long {
         val todayInfo = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone)
         val tomorrowMillis = startOfDayMillis(todayInfo.year, todayInfo.month, todayInfo.dayOfMonth, timeZone) + 86_400_000L
         val tomorrowInfo = ScheduleOccurrenceResolver.dayInfoForMillis(tomorrowMillis, nowMillis, timeZone)
@@ -527,22 +602,38 @@ object ScheduleWidgetRefreshCoordinator {
             timeZone = timeZone
         )
 
-        scheduleNextBoundaryMillis = computeNextTransitionMillis(
+        return computeNextTransitionMillis(
             todayOccurrences = todayOccs,
             tomorrowOccurrences = tomorrowOccs,
             nowMillis = nowMillis,
             timeZone = timeZone
         )
-        lastRefreshCompletedAtMillis = System.currentTimeMillis()
+    }
+
+    /**
+     * Records completed direct schedule widget render state (e.g. user day/week switch or resize)
+     * and updates the shared timeline alarm + background jobs.
+     */
+    fun onWidgetRendered(
+        context: Context,
+        snapshot: ActiveScheduleSnapshot,
+        nowMillis: Long
+    ) {
+        val appContext = context.applicationContext
+        val timeZone = TimeZone.getDefault()
+        val todayInfo = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone)
+        scheduleNextBoundaryMillis = computeScheduleNextBoundaryMillis(snapshot, nowMillis, timeZone)
+        val completedAt = System.currentTimeMillis()
+        lastRefreshCompletedAtMillis = completedAt
         lastRenderedDateIso = todayInfo.isoDate
         lastRenderedStoreModifiedMillis = ScheduleLocalStore(appContext).lastModifiedMillis()
         lastRenderedNightMode = currentNightMode(appContext)
-        rescheduleCombinedTimelineAlarm(appContext)
+        rescheduleCombinedTimelineAlarm(appContext, completedAt)
     }
 
     /**
      * Records completed direct homework widget render (e.g. `onAppWidgetOptionsChanged`) and
-     * updates the shared timeline alarm.
+     * updates the shared timeline alarm + background jobs.
      */
     fun onHomeworkWidgetRendered(
         context: Context,
@@ -551,23 +642,77 @@ object ScheduleWidgetRefreshCoordinator {
     ) {
         val appContext = context.applicationContext
         val timeZone = TimeZone.getDefault()
-        homeworkNextBoundaryMillis = HomeworkWidgetProvider.computeNextTransitionMillis(tasks, nowMillis, timeZone)
-        homeworkNextCountdownTickMillis = HomeworkWidgetProvider.computeNextCountdownTickMillis(tasks, nowMillis, timeZone)
-        lastRefreshCompletedAtMillis = System.currentTimeMillis()
+        val overdueDays = HomeworkWidgetSettings.getOverdueWindowDays(appContext)
+        homeworkNextBoundaryMillis = HomeworkWidgetProvider.computeNextTransitionMillis(tasks, nowMillis, timeZone, overdueDays)
+        homeworkNextCountdownTickMillis = HomeworkWidgetProvider.computeNextCountdownTickMillis(tasks, nowMillis, timeZone, overdueDays)
+        val completedAt = System.currentTimeMillis()
+        lastRefreshCompletedAtMillis = completedAt
         lastRenderedDateIso = ScheduleOccurrenceResolver.dayInfoForMillis(nowMillis, nowMillis, timeZone).isoDate
         lastRenderedHomeworkVersion = homeworkDataVersion.get()
         lastRenderedNightMode = currentNightMode(appContext)
-        rescheduleCombinedTimelineAlarm(appContext)
+        rescheduleCombinedTimelineAlarm(appContext, completedAt)
     }
 
-    private fun rescheduleCombinedTimelineAlarm(appContext: Context) {
+    private fun rescheduleCombinedTimelineAlarm(
+        appContext: Context,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         val combined = combineNextBoundaries(scheduleNextBoundaryMillis, homeworkNextBoundaryMillis)
         nextScheduledBoundaryMillis = combined
         if (combined > 0L) {
-            scheduleTimelineAlarm(appContext, combined + ALARM_FIRE_GUARD_MS)
+            scheduleTimelineAlarm(appContext, maxOf(combined, nowMillis) + ALARM_FIRE_GUARD_MS)
         } else {
             cancelTimelineAlarm(appContext)
         }
+        ensureBackgroundJobsScheduled(appContext, combined, nowMillis)
+    }
+
+    /**
+     * Schedules ONE unified lightweight periodic [JobScheduler] sweep (15 min, persisted across
+     * reboots) plus ONE one-shot boundary backstop job targeting the earliest combined course/homework
+     * transition. Guarantees widgets recover cleanly after process death, Doze, or dropped alarms
+     * without running any foreground service or high-frequency polling.
+     */
+    fun ensureBackgroundJobsScheduled(
+        context: Context,
+        combinedBoundaryMillis: Long = nextScheduledBoundaryMillis,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val appContext = context.applicationContext
+        if (!hasAnyActiveWidgets(appContext)) {
+            cancelBackgroundJobs(appContext)
+            return
+        }
+        val scheduler = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        val component = ComponentName(appContext, WidgetRefreshJobService::class.java)
+
+        // 1. Periodic 15-minute safety sweep (only schedule if not already registered so we never reset its timer)
+        if (scheduler.getPendingJob(JOB_ID_PERIODIC) == null) {
+            val periodic = JobInfo.Builder(JOB_ID_PERIODIC, component)
+                .setPeriodic(PERIODIC_JOB_INTERVAL_MS)
+                .setPersisted(true)
+                .build()
+            runCatching { scheduler.schedule(periodic) }
+        }
+
+        // 2. One-shot exact-boundary backstop job for the earliest course or homework state transition
+        val boundaryDelayMs = computeBoundaryJobDelayMs(combinedBoundaryMillis, nowMillis)
+        if (boundaryDelayMs != null) {
+            val boundaryJob = JobInfo.Builder(JOB_ID_BOUNDARY, component)
+                .setMinimumLatency(boundaryDelayMs)
+                .setOverrideDeadline(boundaryDelayMs + BOUNDARY_JOB_DEADLINE_SLACK_MS)
+                .setPersisted(true)
+                .build()
+            runCatching { scheduler.schedule(boundaryJob) }
+        } else {
+            runCatching { scheduler.cancel(JOB_ID_BOUNDARY) }
+        }
+    }
+
+    fun cancelBackgroundJobs(context: Context) {
+        val scheduler = context.applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+        runCatching { scheduler.cancel(JOB_ID_PERIODIC) }
+        runCatching { scheduler.cancel(JOB_ID_BOUNDARY) }
     }
 
     fun scheduleTimelineAlarm(context: Context, triggerAtMillis: Long) {
@@ -585,11 +730,17 @@ object ScheduleWidgetRefreshCoordinator {
             if (canExact) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
             } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                // setWindow never fires early before triggerAtMillis and stays tightly bounded (~60s)
+                alarmManager.setWindow(
+                    AlarmManager.RTC_WAKEUP,
+                    triggerAtMillis,
+                    INEXACT_ALARM_WINDOW_MS,
+                    pi
+                )
             }
         }.onFailure {
             runCatching {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis + 2_000L, pi)
             }
         }
     }
