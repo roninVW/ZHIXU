@@ -120,7 +120,7 @@ jobs:
 
       - name: 检出仓库代码与标签
         if: steps.release_info.outputs.mode == 'upsert'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -140,12 +140,12 @@ jobs:
           user = urllib.parse.quote(os.environ["GITEE_USERNAME"], safe="")
           token = urllib.parse.quote(os.environ["GITEE_TOKEN"], safe="")
           owner = os.environ["GITEE_OWNER"]
-          repo = os.environ["GITEE_REPO"]
+          repo = os.environ["GITEE_REPO"].removesuffix(".git")
           tag_name = os.environ["TAG_NAME"]
           target_commitish = os.environ["TARGET_COMMITISH"]
           default_branch = os.environ.get("DEFAULT_BRANCH", "main")
 
-          gitee_url = f"https://{user}:{token}@gitee.com/{owner}/{repo}.git"
+          gitee_url = f"https://{user}:{token}@gitee.com/{owner}/{repo}"
 
           def run_git(*args):
               res = subprocess.run(["git", *args], capture_output=True, text=True)
@@ -194,7 +194,7 @@ jobs:
           tag_name = os.environ["TAG_NAME"]
           gitee_token = os.environ["GITEE_TOKEN"]
           gitee_owner = os.environ["GITEE_OWNER"]
-          gitee_repo = os.environ["GITEE_REPO"]
+          gitee_repo = os.environ["GITEE_REPO"].removesuffix(".git")
           github_token = os.environ["GITHUB_TOKEN"]
           default_branch = os.environ.get("DEFAULT_BRANCH", "main")
 
