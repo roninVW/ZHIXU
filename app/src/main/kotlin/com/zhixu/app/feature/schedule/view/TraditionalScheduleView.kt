@@ -59,6 +59,7 @@ import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.DayCourseOccurrence
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfigState
 import com.zhixu.app.feature.schedule.model.ScheduleUiState
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.miuix.MiuixTagBadge
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -81,6 +82,7 @@ fun TraditionalScheduleView(
     listState: LazyListState,
     topBarInset: Dp,
     dockBottomPadding: Dp,
+    hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
@@ -93,9 +95,28 @@ fun TraditionalScheduleView(
     val isDark = LocalAppState.current.isDarkTheme
     val timeConfig = state.timeConfig
     val weekDays = state.weekDays
-    val selectedDay = state.selectedDayOfWeek
+    val weekNumber = state.currentWeekNumber
+    val occurrencesByDay = weekDays.map { day -> state.occurrencesForDay(day, weekNumber) }
+    val visibleDayNumbers = remember(
+        hideEmptyWeekend,
+        occurrencesByDay.getOrNull(5)?.isNotEmpty() == true,
+        occurrencesByDay.getOrNull(6)?.isNotEmpty() == true
+    ) {
+        ScheduleWidgetProvider.resolveVisibleDaysOfWeek(
+            hideEmptyWeekend = hideEmptyWeekend,
+            saturdayHasCourses = occurrencesByDay.getOrNull(5)?.isNotEmpty() == true,
+            sundayHasCourses = occurrencesByDay.getOrNull(6)?.isNotEmpty() == true
+        )
+    }
+    val visibleDays = remember(weekDays, visibleDayNumbers) {
+        visibleDayNumbers.mapNotNull { dow -> weekDays.getOrNull(dow - 1) }
+    }
+    val selectedDay = ScheduleWidgetProvider.resolveEffectiveSelectedDay(
+        requestedDay = state.selectedDayOfWeek,
+        visibleDays = visibleDayNumbers
+    )
     val selectedDayInfo = weekDays[(selectedDay - 1).coerceIn(0, 6)]
-    val dayOccurrences = state.occurrencesForDay(selectedDayInfo, state.currentWeekNumber)
+    val dayOccurrences = occurrencesByDay[(selectedDay - 1).coerceIn(0, 6)]
     val allDayOccurrences = dayOccurrences.filter { it.renderAsAllDay }
     val timedOccurrences = dayOccurrences.filterNot { it.renderAsAllDay }
     val sectionsSnapshot = timeConfig.sections.toList()
@@ -137,10 +158,13 @@ fun TraditionalScheduleView(
         }
         // Day selector synchronized with WeeklyCalendarView
         item(key = "traditional_day_tabs") {
+            val selectedTabIdx = visibleDays.indexOfFirst { it.dayOfWeek == selectedDay }.coerceAtLeast(0)
             TabRowWithContour(
-                tabs = weekDays.map { "${it.weekdayShort} ${it.dayOfMonth}" },
-                selectedTabIndex = (selectedDay - 1).coerceIn(0, 6),
-                onTabSelected = { state.selectDay(it + 1) },
+                tabs = visibleDays.map { "${it.weekdayShort} ${it.dayOfMonth}" },
+                selectedTabIndex = selectedTabIdx,
+                onTabSelected = { idx ->
+                    visibleDays.getOrNull(idx)?.let { state.selectDay(it.dayOfWeek) }
+                },
                 minWidth = 68.dp
             )
         }

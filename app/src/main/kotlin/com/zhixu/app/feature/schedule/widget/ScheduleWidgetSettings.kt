@@ -1,6 +1,9 @@
 package com.zhixu.app.feature.schedule.widget
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Text readability overlay mode applied strictly to custom background images on the desktop
@@ -32,8 +35,9 @@ enum class WidgetTextScrimMode(
 }
 
 /**
- * Independent persisted preferences for the desktop schedule App Widget ("知序课表").
- * Completely decoupled from course records and the in-app schedule screens.
+ * Persisted schedule display preferences shared by the desktop schedule App Widget ("知序课表")
+ * and in-app schedule views (such as hiding empty weekend columns per displayed week).
+ * Completely decoupled from course records.
  */
 object ScheduleWidgetSettings {
 
@@ -45,6 +49,21 @@ object ScheduleWidgetSettings {
     const val MIN_PROGRESSIVE_BLUR_WIDTH: Float = 0.30f
     const val MAX_PROGRESSIVE_BLUR_WIDTH: Float = 1.00f
     const val DEFAULT_PROGRESSIVE_BLUR_WIDTH: Float = 0.78f
+
+    private val _hideEmptyWeekend = MutableStateFlow(false)
+    val hideEmptyWeekendState: StateFlow<Boolean> = _hideEmptyWeekend.asStateFlow()
+
+    @Volatile
+    private var initialized: Boolean = false
+
+    fun ensureInitialized(context: Context) {
+        if (initialized) return
+        val enabled = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HIDE_EMPTY_WEEKEND, false)
+        _hideEmptyWeekend.value = enabled
+        initialized = true
+    }
 
     fun clampProgressiveBlurWidth(widthFraction: Float): Float {
         if (!widthFraction.isFinite()) return DEFAULT_PROGRESSIVE_BLUR_WIDTH
@@ -81,7 +100,10 @@ object ScheduleWidgetSettings {
 
     fun isHideEmptyWeekendEnabled(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_HIDE_EMPTY_WEEKEND, false)
+        val enabled = prefs.getBoolean(KEY_HIDE_EMPTY_WEEKEND, false)
+        _hideEmptyWeekend.value = enabled
+        initialized = true
+        return enabled
     }
 
     fun setHideEmptyWeekendEnabled(context: Context, enabled: Boolean) {
@@ -90,5 +112,7 @@ object ScheduleWidgetSettings {
             .edit()
             .putBoolean(KEY_HIDE_EMPTY_WEEKEND, enabled)
             .apply()
+        _hideEmptyWeekend.value = enabled
+        initialized = true
     }
 }

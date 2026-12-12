@@ -158,9 +158,8 @@ fun SettingsScreen(
             ScheduleWidgetProvider.refreshAllWidgets(context)
         }
     }
-    var hideEmptyWeekendInWidget by remember(context) {
-        mutableStateOf(ScheduleWidgetSettings.isHideEmptyWeekendEnabled(context))
-    }
+    remember(context) { ScheduleWidgetSettings.ensureInitialized(context) }
+    val hideEmptyWeekendInWidget by ScheduleWidgetSettings.hideEmptyWeekendState.collectAsState()
     remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
     val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
 
@@ -522,10 +521,9 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
                         title = "无课时隐藏周末",
-                        summary = "桌面课表按当前显示周自动隐藏无课周六或周日",
+                        summary = "课表页面与桌面小组件按当前显示周自动隐藏无课周六或周日",
                         checked = hideEmptyWeekendInWidget,
                         onCheckedChange = { enabled ->
-                            hideEmptyWeekendInWidget = enabled
                             ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, enabled)
                             ScheduleWidgetProvider.clearRenderFingerprints()
                             ScheduleWidgetProvider.refreshAllWidgets(context)

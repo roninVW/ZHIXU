@@ -60,6 +60,8 @@ import com.zhixu.app.feature.schedule.model.ScheduleDateUtils
 import com.zhixu.app.feature.schedule.model.ScheduleUiState
 import com.zhixu.app.feature.schedule.view.TraditionalScheduleView
 import com.zhixu.app.feature.schedule.view.WeeklyCalendarView
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
 import com.zhixu.app.ui.components.ContinuousRelayText
 import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.TopBarBlurStyle
@@ -104,6 +106,9 @@ fun ScheduleScreen(
     remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
     val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
     val easterEggSoundPlayer = rememberEasterEggSoundPlayer(enabled = easterEggPrefs.enabled)
+
+    remember(context) { ScheduleWidgetSettings.ensureInitialized(context) }
+    val hideEmptyWeekend by ScheduleWidgetSettings.hideEmptyWeekendState.collectAsState()
 
     // Recompute schedule easter eggs once on every genuine Schedule screen refresh
     // (returning to Schedule tab, resuming from background, switching week/view, or updating/syncing courses),
@@ -271,7 +276,8 @@ fun ScheduleScreen(
                     "授权与课表同步",
                     "课前上课提醒",
                     "写入系统日历",
-                    if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名"
+                    if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名",
+                    "无课时隐藏周末"
                 )
                 OverlayListPopup(
                     show = showMoreMenu,
@@ -284,6 +290,7 @@ fun ScheduleScreen(
                                 0 -> appState.scheduleViewMode == ScheduleViewMode.WeeklyCalendar
                                 1 -> appState.scheduleViewMode == ScheduleViewMode.Traditional
                                 8 -> showTeacherOnCards
+                                9 -> hideEmptyWeekend
                                 else -> false
                             }
                             DropdownImpl(
@@ -317,6 +324,12 @@ fun ScheduleScreen(
                                         6 -> onOpenReminderSheet()
                                         7 -> onOpenSystemCalendarSheet()
                                         8 -> showTeacherOnCards = !showTeacherOnCards
+                                        9 -> {
+                                            val next = !hideEmptyWeekend
+                                            ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, next)
+                                            ScheduleWidgetProvider.clearRenderFingerprints()
+                                            ScheduleWidgetProvider.refreshAllWidgets(context)
+                                        }
                                     }
                                 }
                             )
@@ -342,6 +355,7 @@ fun ScheduleScreen(
                     listState = traditionalListState,
                     topBarInset = topBarInset,
                     dockBottomPadding = dockBottomPadding,
+                    hideEmptyWeekend = hideEmptyWeekend,
                     courseBackgrounds = courseBackgrounds,
                     backgroundTransitionEvent = backgroundTransitionEvent,
                     isPageVisible = isScheduleActive && isAppForeground,
@@ -371,6 +385,7 @@ fun ScheduleScreen(
                     collapseProgress = collapseProgress,
                     dockBottomPadding = dockBottomPadding,
                     showTeacherOnCards = showTeacherOnCards,
+                    hideEmptyWeekend = hideEmptyWeekend,
                     courseBackgrounds = courseBackgrounds,
                     backgroundTransitionEvent = backgroundTransitionEvent,
                     isPageVisible = isScheduleActive && isAppForeground,

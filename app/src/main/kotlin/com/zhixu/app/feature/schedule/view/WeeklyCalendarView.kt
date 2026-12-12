@@ -43,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
@@ -94,6 +95,7 @@ import com.zhixu.app.feature.schedule.model.ScheduleTimelineLayout
 import com.zhixu.app.feature.schedule.model.ScheduleUiState
 import com.zhixu.app.feature.schedule.model.SectionLayoutBand
 import com.zhixu.app.feature.schedule.model.TrackedWeekCourseSlot
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.components.ContinuousRelayText
 import com.zhixu.app.ui.components.ProgressiveTopBarDefaults
@@ -126,6 +128,7 @@ fun WeeklyCalendarView(
     collapseProgress: Float,
     dockBottomPadding: Dp,
     showTeacherOnCards: Boolean,
+    hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
@@ -170,9 +173,29 @@ fun WeeklyCalendarView(
     val occurrencesByDay = weekDays.map { day ->
         state.occurrencesForDay(day, weekNumber)
     }
+    val saturdayHasCourses = occurrencesByDay.getOrNull(5)?.isNotEmpty() == true
+    val sundayHasCourses = occurrencesByDay.getOrNull(6)?.isNotEmpty() == true
+    val visibleDayNumbers = remember(hideEmptyWeekend, saturdayHasCourses, sundayHasCourses) {
+        ScheduleWidgetProvider.resolveVisibleDaysOfWeek(
+            hideEmptyWeekend = hideEmptyWeekend,
+            saturdayHasCourses = saturdayHasCourses,
+            sundayHasCourses = sundayHasCourses
+        )
+    }
+    val visibleDays = remember(weekDays, visibleDayNumbers) {
+        visibleDayNumbers.mapNotNull { dow -> weekDays.getOrNull(dow - 1) }
+    }
+    val visibleColumnIndexByDay = remember(visibleDays) {
+        visibleDays.withIndex().associate { (index, day) -> day.dayOfWeek to index }
+    }
+    val effectiveSelectedDay = ScheduleWidgetProvider.resolveEffectiveSelectedDay(
+        requestedDay = state.selectedDayOfWeek,
+        visibleDays = visibleDayNumbers
+    )
+
     val allDayByDay = occurrencesByDay.map { list -> list.filter { it.renderAsAllDay } }
     val timedByDay = occurrencesByDay.map { list -> list.filterNot { it.renderAsAllDay } }
-    val allTimedOccurrences = timedByDay.flatten()
+    val allTimedOccurrences = visibleDays.flatMap { day -> timedByDay[day.dayOfWeek - 1] }
 
     // Pure deterministic 15% blank-slot easter eggs (never persisted, never overlaps real courses,
     // stable across Compose recompositions and identical week/date revisits).
@@ -203,7 +226,10 @@ fun WeeklyCalendarView(
             seed = easterEggPrefs.seed
         )
     }
-    val maxAllDayRows = (allDayByDay.maxOfOrNull { it.size } ?: 0).coerceAtMost(3)
+    val visibleWeekEasterEggs = remember(weekEasterEggs, visibleColumnIndexByDay) {
+        weekEasterEggs.filter { it.dayOfWeek in visibleColumnIndexByDay }
+    }
+    val maxAllDayRows = (visibleDays.maxOfOrNull { day -> allDayByDay[day.dayOfWeek - 1].size } ?: 0).coerceAtMost(3)
     val hasAllDayEvents = maxAllDayRows > 0
     val targetAllDayStripHeight = if (hasAllDayEvents) (maxAllDayRows * 22 + 10).dp else 0.dp
     val allDayStripHeight by animateDpAsState(
@@ -223,20 +249,22 @@ fun WeeklyCalendarView(
             .fillMaxSize()
             .background(surfaceColor)
     ) {
+        val visibleDayCount = visibleDays.size.coerceAtLeast(1)
         val isWideScreen = maxWidth >= 560.dp
         val timeAxisWidth = if (isWideScreen) 46.dp else 36.dp
         val availableGridWidth = (maxWidth - timeAxisWidth).coerceAtLeast(240.dp)
-        val rawColumnWidth = availableGridWidth / 7
-        val fitsAllSevenDays = rawColumnWidth >= MinEmergencyColumnWidth
-        val dayColumnWidth = if (fitsAllSevenDays) rawColumnWidth else MinEmergencyColumnWidth
-        val totalGridWidth = dayColumnWidth * 7
+        val rawColumnWidth = availableGridWidth / visibleDayCount
+        val fitsAllVisibleDays = rawColumnWidth >= MinEmergencyColumnWidth
+        val dayColumnWidth = if (fitsAllVisibleDays) rawColumnWidth else MinEmergencyColumnWidth
+        val totalGridWidth = dayColumnWidth * visibleDayCount
 
         val colWidthPx = with(density) { dayColumnWidth.toPx() }
         val viewportWidthPx = with(density) { availableGridWidth.toPx() }
 
-        LaunchedEffect(state.selectedDayOfWeek, state.weekOffset, fitsAllSevenDays) {
-            if (!fitsAllSevenDays) {
-                val targetCenter = (state.selectedDayOfWeek - 0.5f) * colWidthPx
+        LaunchedEffect(effectiveSelectedDay, state.weekOffset, fitsAllVisibleDays, visibleDayCount) {
+            if (!fitsAllVisibleDays) {
+                val colIdx = visibleColumnIndexByDay[effectiveSelectedDay] ?: 0
+                val targetCenter = (colIdx + 0.5f) * colWidthPx
                 val targetScroll = (targetCenter - viewportWidthPx / 2f)
                     .fastRoundToInt()
                     .coerceIn(0, horizontalScrollState.maxValue.coerceAtLeast(0))
@@ -244,7 +272,7 @@ fun WeeklyCalendarView(
             }
         }
 
-        val weekSwipeModifier = if (fitsAllSevenDays) {
+        val weekSwipeModifier = if (fitsAllVisibleDays) {
             Modifier.weekSwipeGesture(
                 onSwipePrev = { state.goToPreviousWeek() },
                 onSwipeNext = { state.goToNextWeek() }
@@ -327,13 +355,14 @@ fun WeeklyCalendarView(
                             )
                         }
 
-                        // STATIC 7-DAY GRID WITH CROSS-WEEK IDENTITY-MATCHED COURSE OVERLAY
+                        // STATIC VISIBLE-DAY GRID WITH CROSS-WEEK IDENTITY-MATCHED COURSE OVERLAY
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
+                                .clipToBounds()
                                 .then(
-                                    if (!fitsAllSevenDays) Modifier.horizontalScroll(horizontalScrollState)
+                                    if (!fitsAllVisibleDays) Modifier.horizontalScroll(horizontalScrollState)
                                     else Modifier
                                 )
                         ) {
@@ -344,9 +373,9 @@ fun WeeklyCalendarView(
                             ) {
                                 // Static grid hairlines, today tint, and Morning/Afternoon/Evening separators
                                 Canvas(modifier = Modifier.fillMaxSize()) {
-                                    val colW = size.width / 7f
+                                    val colW = size.width / visibleDayCount.toFloat()
 
-                                    weekDays.forEachIndexed { idx, day ->
+                                    visibleDays.forEachIndexed { idx, day ->
                                         if (day.isToday) {
                                             drawRect(
                                                 color = todayColumnTint,
@@ -356,7 +385,7 @@ fun WeeklyCalendarView(
                                         }
                                     }
 
-                                    for (col in 1 until 7) {
+                                    for (col in 1 until visibleDayCount) {
                                         val x = col * colW
                                         drawLine(
                                             color = dividerColor.copy(alpha = 0.50f),
@@ -399,9 +428,9 @@ fun WeeklyCalendarView(
                                     }
                                 }
 
-                                // Empty-slot tap catcher across all 7 columns
+                                // Empty-slot tap catcher across all visible columns
                                 Row(modifier = Modifier.fillMaxSize()) {
-                                    weekDays.forEach { day ->
+                                    visibleDays.forEach { day ->
                                         Box(
                                             modifier = Modifier
                                                 .width(dayColumnWidth)
@@ -434,31 +463,34 @@ fun WeeklyCalendarView(
 
                                 // Playful visual-only easter egg plush buttons in unoccupied blank cells
                                 // (sits above empty-slot tap catcher and strictly below real courses).
-                                if (weekEasterEggs.isNotEmpty()) {
+                                if (visibleWeekEasterEggs.isNotEmpty()) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .zIndex(0.5f)
                                     ) {
-                                        weekEasterEggs.forEach { egg ->
-                                            key(egg.id) {
-                                                val eggX = dayColumnWidth * (egg.dayOfWeek - 1)
-                                                val eggTop = timeline.yForMinute(egg.startMinute) + 1.dp
-                                                val eggHeight = (
-                                                    timeline.yForMinute(egg.endMinute) -
-                                                        timeline.yForMinute(egg.startMinute) -
-                                                        2.dp
-                                                    ).coerceAtLeast(24.dp)
-                                                PlushEasterEggButton(
-                                                    placement = egg,
-                                                    isDark = isDark,
-                                                    onPlaySound = onPlayEasterEggSound,
-                                                    modifier = Modifier
-                                                        .offset(x = eggX, y = eggTop)
-                                                        .width(dayColumnWidth)
-                                                        .height(eggHeight)
-                                                        .padding(horizontal = 1.dp)
-                                                )
+                                        visibleWeekEasterEggs.forEach { egg ->
+                                            val eggColIndex = visibleColumnIndexByDay[egg.dayOfWeek]
+                                            if (eggColIndex != null) {
+                                                key(egg.id) {
+                                                    val eggX = dayColumnWidth * eggColIndex
+                                                    val eggTop = timeline.yForMinute(egg.startMinute) + 1.dp
+                                                    val eggHeight = (
+                                                        timeline.yForMinute(egg.endMinute) -
+                                                            timeline.yForMinute(egg.startMinute) -
+                                                            2.dp
+                                                        ).coerceAtLeast(24.dp)
+                                                    PlushEasterEggButton(
+                                                        placement = egg,
+                                                        isDark = isDark,
+                                                        onPlaySound = onPlayEasterEggSound,
+                                                        modifier = Modifier
+                                                            .offset(x = eggX, y = eggTop)
+                                                            .width(dayColumnWidth)
+                                                            .height(eggHeight)
+                                                            .padding(horizontal = 1.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -467,6 +499,7 @@ fun WeeklyCalendarView(
                                 // Unified Cross-Grid Course Overlay: ONLY changed courses animate!
                                 AnimatedWeekCourseOverlay(
                                     occurrences = allTimedOccurrences,
+                                    visibleColumnIndexByDay = visibleColumnIndexByDay,
                                     timeline = timeline,
                                     dayColumnWidth = dayColumnWidth,
                                     state = state,
@@ -483,7 +516,7 @@ fun WeeklyCalendarView(
                                 )
 
                                 // Current Time Horizontal Indicator Line
-                                val todayIndex = weekDays.indexOfFirst { it.isToday }
+                                val todayIndex = visibleDays.indexOfFirst { it.isToday }
                                 if (todayIndex >= 0 && nowMinutes in timeline.firstMinute..timeline.lastMinute) {
                                     val nowYDp = timeline.yForMinute(nowMinutes)
                                     val dotX = dayColumnWidth * todayIndex
@@ -571,14 +604,14 @@ fun WeeklyCalendarView(
                             modifier = Modifier
                                 .weight(1f)
                                 .then(
-                                    if (!fitsAllSevenDays) Modifier.horizontalScroll(horizontalScrollState)
+                                    if (!fitsAllVisibleDays) Modifier.horizontalScroll(horizontalScrollState)
                                     else Modifier
                                 )
                         ) {
-                            weekDays.forEach { day ->
+                            visibleDays.forEach { day ->
                                 CompactDayHeaderCell(
                                     day = day,
-                                    isSelected = state.selectedDayOfWeek == day.dayOfWeek,
+                                    isSelected = effectiveSelectedDay == day.dayOfWeek,
                                     width = dayColumnWidth,
                                     compact = !isWideScreen,
                                     onClick = { state.selectDay(day.dayOfWeek) }
@@ -616,11 +649,12 @@ fun WeeklyCalendarView(
                                     .weight(1f)
                                     .fillMaxHeight()
                                     .then(
-                                        if (!fitsAllSevenDays) Modifier.horizontalScroll(horizontalScrollState)
+                                        if (!fitsAllVisibleDays) Modifier.horizontalScroll(horizontalScrollState)
                                         else Modifier
                                     )
                             ) {
-                                weekDays.forEachIndexed { dayIdx, day ->
+                                visibleDays.forEach { day ->
+                                    val dayIdx = day.dayOfWeek - 1
                                     val dayAllDays = allDayByDay[dayIdx]
                                     Column(
                                         modifier = Modifier
@@ -663,6 +697,7 @@ fun WeeklyCalendarView(
 @Composable
 private fun AnimatedWeekCourseOverlay(
     occurrences: List<DayCourseOccurrence>,
+    visibleColumnIndexByDay: Map<Int, Int>,
     timeline: ScheduleTimelineLayout,
     dayColumnWidth: Dp,
     state: ScheduleUiState,
@@ -768,6 +803,7 @@ private fun AnimatedWeekCourseOverlay(
                 }
                 AnimatedIdentityCourseBlock(
                     slot = slot,
+                    visibleColumnIndexByDay = visibleColumnIndexByDay,
                     animateInitialEnter = initialized,
                     timeline = timeline,
                     dayColumnWidth = dayColumnWidth,
@@ -854,6 +890,7 @@ private fun computeDailyOverlapLanes(
 @Composable
 private fun AnimatedIdentityCourseBlock(
     slot: TrackedWeekCourseSlot,
+    visibleColumnIndexByDay: Map<Int, Int>,
     animateInitialEnter: Boolean,
     timeline: ScheduleTimelineLayout,
     dayColumnWidth: Dp,
@@ -872,7 +909,13 @@ private fun AnimatedIdentityCourseBlock(
     val occ = slot.occurrence
     val safeLaneCount = laneCount.coerceAtLeast(1)
     val laneWidthDp = dayColumnWidth / safeLaneCount.toFloat()
-    val targetXDp = dayColumnWidth * (occ.day.dayOfWeek - 1) + laneWidthDp * laneIndex
+    var lastColIndex by remember {
+        mutableIntStateOf(visibleColumnIndexByDay[occ.day.dayOfWeek] ?: (occ.day.dayOfWeek - 1))
+    }
+    visibleColumnIndexByDay[occ.day.dayOfWeek]?.let { resolvedCol ->
+        lastColIndex = resolvedCol
+    }
+    val targetXDp = dayColumnWidth * lastColIndex + laneWidthDp * laneIndex
     val targetTopDp = timeline.yForMinute(occ.startMinuteOnDay) + 1.dp
     val targetHeightDp = (timeline.yForMinute(occ.endMinuteOnDay) - timeline.yForMinute(occ.startMinuteOnDay) - 2.dp)
         .coerceAtLeast(24.dp)
@@ -881,6 +924,11 @@ private fun AnimatedIdentityCourseBlock(
         targetValue = targetXDp,
         animationSpec = tween(320, easing = FastOutSlowInEasing),
         label = "CourseX"
+    )
+    val animatedWidthDp by animateDpAsState(
+        targetValue = laneWidthDp,
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        label = "CourseW"
     )
     val animatedTopDp by animateDpAsState(
         targetValue = targetTopDp,
@@ -931,7 +979,7 @@ private fun AnimatedIdentityCourseBlock(
         showTeacher = showTeacher,
         onClick = { if (slot.isVisible) onClick() },
         modifier = Modifier
-            .width(laneWidthDp)
+            .width(animatedWidthDp)
             .offset(x = animatedXDp, y = animatedTopDp)
             .padding(horizontal = 1.dp)
             .zIndex(if (slot.isVisible) 1f else 0f)
