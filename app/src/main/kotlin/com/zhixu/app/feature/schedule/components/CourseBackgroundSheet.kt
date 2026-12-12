@@ -95,6 +95,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.AdaptiveBlockTextStyle
 import com.zhixu.app.data.schedule.background.CourseBackgroundCropParams
 import com.zhixu.app.data.schedule.background.CourseBackgroundEdgeBlurEngine
@@ -191,21 +192,26 @@ fun buildBackgroundTransitionEvent(
     reusedImageFileName: String?,
     allCourses: List<CourseItem>,
     previousBackgrounds: Map<String, CourseBlockBackground>,
-    resolveDefaultFill: (CourseItem) -> Color
+    resolveDefaultFill: (CourseItem) -> Color,
+    subjectOverrides: Map<String, String> = emptyMap()
 ): CourseBackgroundTransitionEvent? {
     val editedInstKey = CourseBackgroundIdentity.instanceKey(editedCourse)
     val editedGrpKey = CourseBackgroundIdentity.groupKey(editedCourse)
+    val editedSubjKey = CourseBackgroundIdentity.subjectKey(editedCourse, subjectOverrides)
 
-    val candidateCourses = if (applyScope == CourseBackgroundScope.INSTANCE) {
-        listOf(editedCourse)
-    } else {
-        val matches = allCourses
-            .filter { CourseBackgroundIdentity.groupKey(it) == editedGrpKey }
-            .sortedWith(compareBy<CourseItem> { it.dayOfWeek }.thenBy { it.startMinute })
-        if (matches.any { CourseBackgroundIdentity.instanceKey(it) == editedInstKey }) {
-            matches
-        } else {
-            matches + editedCourse
+    val candidateCourses = when (applyScope) {
+        CourseBackgroundScope.INSTANCE -> listOf(editedCourse)
+        CourseBackgroundScope.GROUP -> {
+            val matches = allCourses
+                .filter { CourseBackgroundIdentity.groupKey(it) == editedGrpKey }
+                .sortedWith(compareBy<CourseItem> { it.dayOfWeek }.thenBy { it.startMinute })
+            if (matches.any { CourseBackgroundIdentity.instanceKey(it) == editedInstKey }) matches else matches + editedCourse
+        }
+        CourseBackgroundScope.SUBJECT -> {
+            val matches = allCourses
+                .filter { CourseBackgroundIdentity.subjectKey(it, subjectOverrides) == editedSubjKey }
+                .sortedWith(compareBy<CourseItem> { it.dayOfWeek }.thenBy { it.startMinute })
+            if (matches.any { CourseBackgroundIdentity.instanceKey(it) == editedInstKey }) matches else matches + editedCourse
         }
     }
 
@@ -216,10 +222,16 @@ fun buildBackgroundTransitionEvent(
 
     for (c in candidateCourses) {
         val ik = CourseBackgroundIdentity.instanceKey(c)
-        val prevResolved = CourseBackgroundIdentity.resolve(c, previousBackgrounds)
+        val prevResolved = CourseBackgroundIdentity.resolve(c, previousBackgrounds, subjectOverrides)
 
-        // When saving GROUP scope, other blocks that keep their own independent INSTANCE override stay untouched
+        // When saving GROUP scope, other blocks keeping their own INSTANCE override stay untouched
         if (applyScope == CourseBackgroundScope.GROUP && ik != editedInstKey && prevResolved.instanceConfig != null) {
+            continue
+        }
+        // When saving SUBJECT scope, other blocks keeping their own INSTANCE or GROUP override stay untouched
+        if (applyScope == CourseBackgroundScope.SUBJECT && ik != editedInstKey &&
+            (prevResolved.instanceConfig != null || prevResolved.groupConfig != null)
+        ) {
             continue
         }
 
@@ -302,6 +314,7 @@ fun CourseBackgroundConfigSheet(
     defaultResolvedHex: String?,
     resolveDefaultFillForCourse: (CourseItem) -> Color,
     backgroundsMap: Map<String, CourseBlockBackground>,
+    subjectCategories: Map<String, String> = emptyMap(),
     repository: CourseBackgroundRepository,
     onBackgroundTransitionTriggered: (CourseBackgroundTransitionEvent) -> Unit = {},
     onDismiss: () -> Unit
@@ -334,6 +347,7 @@ fun CourseBackgroundConfigSheet(
                 timeConfig = timeConfig,
                 defaultResolvedHex = defaultResolvedHex,
                 backgroundsMap = backgroundsMap,
+                subjectCategories = subjectCategories,
                 isDark = isDark,
                 onCancel = onDismiss,
                 onSaveSolid = { applyScope, hex, syncWidget ->
@@ -347,7 +361,8 @@ fun CourseBackgroundConfigSheet(
                         reusedImageFileName = null,
                         allCourses = allCourses,
                         previousBackgrounds = backgroundsMap,
-                        resolveDefaultFill = resolveDefaultFillForCourse
+                        resolveDefaultFill = resolveDefaultFillForCourse,
+                        subjectOverrides = subjectCategories
                     )
                     scope.launch {
                         repository.saveSolidBackground(displayCourse, applyScope, hex, syncToWidget = syncWidget)
@@ -373,7 +388,8 @@ fun CourseBackgroundConfigSheet(
                         reusedImageFileName = existingFile,
                         allCourses = allCourses,
                         previousBackgrounds = backgroundsMap,
-                        resolveDefaultFill = resolveDefaultFillForCourse
+                        resolveDefaultFill = resolveDefaultFillForCourse,
+                        subjectOverrides = subjectCategories
                     )
                     scope.launch {
                         repository.saveImageBackground(
@@ -396,6 +412,13 @@ fun CourseBackgroundConfigSheet(
                                     onBackgroundTransitionTriggered(transitionEvent)
                                 }
                                 onDismiss()
+                                // Destroy temporary source & cropped bitmaps immediately once background change completes
+                                if (newSourceBmp != null && !newSourceBmp.isRecycled) {
+                                    runCatching { newSourceBmp.recycle() }
+                                }
+                                if (croppedBmp != null && croppedBmp !== newSourceBmp && !croppedBmp.isRecycled) {
+                                    runCatching { croppedBmp.recycle() }
+                                }
                             }
                             .onFailure { err ->
                                 Toast.makeText(context, err.message ?: "保存图片背景失败", Toast.LENGTH_SHORT).show()
@@ -413,7 +436,8 @@ fun CourseBackgroundConfigSheet(
                         reusedImageFileName = existingGifFile,
                         allCourses = allCourses,
                         previousBackgrounds = backgroundsMap,
-                        resolveDefaultFill = resolveDefaultFillForCourse
+                        resolveDefaultFill = resolveDefaultFillForCourse,
+                        subjectOverrides = subjectCategories
                     )
                     scope.launch {
                         repository.saveGifBackground(
@@ -451,7 +475,8 @@ fun CourseBackgroundConfigSheet(
                         reusedImageFileName = null,
                         allCourses = allCourses,
                         previousBackgrounds = backgroundsMap,
-                        resolveDefaultFill = resolveDefaultFillForCourse
+                        resolveDefaultFill = resolveDefaultFillForCourse,
+                        subjectOverrides = subjectCategories
                     )
                     scope.launch {
                         repository.resetToDefault(displayCourse, applyScope)
@@ -483,6 +508,7 @@ private fun CourseBackgroundConfigContent(
     timeConfig: ScheduleTimeConfigState,
     defaultResolvedHex: String?,
     backgroundsMap: Map<String, CourseBlockBackground>,
+    subjectCategories: Map<String, String>,
     isDark: Boolean,
     onCancel: () -> Unit,
     onSaveSolid: (CourseBackgroundScope, String, Boolean) -> Unit,
@@ -518,11 +544,17 @@ private fun CourseBackgroundConfigContent(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    val resolvedExisting = remember(course.id, backgroundsMap) {
-        CourseBackgroundIdentity.resolve(course, backgroundsMap)
+    val resolvedSubject = remember(course, subjectCategories) {
+        CourseSubjectClassifier.resolveCategory(course, subjectCategories)
+    }
+    val resolvedExisting = remember(course.id, backgroundsMap, subjectCategories) {
+        CourseBackgroundIdentity.resolve(course, backgroundsMap, subjectCategories)
     }
     val matchingGroupCount = remember(course, allCourses) {
         CourseBackgroundIdentity.countMatchingGroupBlocks(course, allCourses).coerceAtLeast(1)
+    }
+    val matchingSubjectCount = remember(course, allCourses, subjectCategories) {
+        CourseBackgroundIdentity.countMatchingSubjectBlocks(course, allCourses, subjectCategories).coerceAtLeast(1)
     }
     val targetAspectRatio = remember(course, timeConfig) {
         estimateCourseBlockAspectRatio(course, timeConfig)
@@ -547,6 +579,7 @@ private fun CourseBackgroundConfigContent(
     val initialScope = when {
         resolvedExisting.instanceConfig != null -> CourseBackgroundScope.INSTANCE
         resolvedExisting.groupConfig != null -> CourseBackgroundScope.GROUP
+        resolvedExisting.subjectConfig != null -> CourseBackgroundScope.SUBJECT
         else -> CourseBackgroundScope.INSTANCE
     }
     val initialSolidArgb = remember(initialConfig, defaultResolvedHex, defaultPalette) {
@@ -723,10 +756,24 @@ private fun CourseBackgroundConfigContent(
     DisposableEffect(course.id) {
         onDispose {
             activeDecodeJob?.cancel()
+            val shouldRecycleDrafts = !isSaving
+            val toRecycle = LinkedHashSet<Bitmap>()
+            croppingSourceBitmap?.let { toRecycle.add(it) }
+            if (shouldRecycleDrafts) {
+                draftOriginalSourceBitmap?.let { toRecycle.add(it) }
+                draftCroppedBitmap?.let { toRecycle.add(it) }
+            }
             croppingSourceBitmap = null
             draftOriginalSourceBitmap = null
             draftCroppedBitmap = null
+            draftCroppedImageBitmap = null
+            draftWidgetPreviewBitmap = null
             draftGif = null
+            toRecycle.forEach { bmp ->
+                if (!bmp.isRecycled) {
+                    runCatching { bmp.recycle() }
+                }
+            }
         }
     }
 
@@ -1339,6 +1386,10 @@ private fun CourseBackgroundConfigContent(
                                     selectedMode = CourseBackgroundMode.IMAGE
                                 }
                                 croppingSourceBitmap = null
+                                // Destroy temporary recrop bitmap immediately if not held as active source/cropped draft
+                                if (srcBmp !== draftOriginalSourceBitmap && srcBmp !== draftCroppedBitmap && !srcBmp.isRecycled) {
+                                    runCatching { srcBmp.recycle() }
+                                }
                                 isDecodingImage = false
                             }
                         },
@@ -1435,6 +1486,10 @@ private fun CourseBackgroundConfigContent(
                                         accent = MiuixTheme.colorScheme.onSurfaceVariantSummary
                                     )
                                 }
+                                MiuixTagBadge(
+                                    text = "科目 · $resolvedSubject",
+                                    accent = MiuixTheme.colorScheme.primary
+                                )
                             }
                             Text(
                                 text = when (selectedMode) {
@@ -1446,9 +1501,11 @@ private fun CourseBackgroundConfigContent(
                                 style = MiuixTheme.textStyles.footnote1,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                             )
-                            if (resolvedExisting.groupConfig != null && selectedScope == CourseBackgroundScope.INSTANCE) {
+                            if ((resolvedExisting.groupConfig != null || resolvedExisting.subjectConfig != null) &&
+                                selectedScope == CourseBackgroundScope.INSTANCE
+                            ) {
                                 Text(
-                                    text = "当前同类课程已有背景，此配置将优先覆盖本方块",
+                                    text = "当前同类/同科目已有背景，此配置将仅优先覆盖本方块",
                                     fontSize = 11.sp,
                                     color = MiuixTheme.colorScheme.primary
                                 )
@@ -1541,10 +1598,13 @@ private fun CourseBackgroundConfigContent(
                                             color = MiuixTheme.colorScheme.onSurface
                                         )
                                         Text(
-                                            text = if (selectedScope == CourseBackgroundScope.INSTANCE) {
-                                                "点击「保存」后仅当前方块恢复默认配色，也可切换上方标签继续自定义"
-                                            } else {
-                                                "点击「保存」后整个同类课程恢复默认配色，也可切换上方标签继续自定义"
+                                            text = when (selectedScope) {
+                                                CourseBackgroundScope.INSTANCE ->
+                                                    "点击「保存」后仅当前方块恢复默认配色，也可切换上方标签继续自定义"
+                                                CourseBackgroundScope.GROUP ->
+                                                    "点击「保存」后整个同类课程恢复默认配色，也可切换上方标签继续自定义"
+                                                CourseBackgroundScope.SUBJECT ->
+                                                    "点击「保存」后将清除科目「$resolvedSubject」的共享背景，也可切换上方标签继续自定义"
                                             },
                                             style = MiuixTheme.textStyles.footnote1,
                                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -1915,7 +1975,7 @@ private fun CourseBackgroundConfigContent(
                     }
                 }
 
-                // 4. Scope Selector (仅当前方块 / 整个同类课程)
+                // 4. Scope Selector (仅当前方块 / 整个同类课程 / 应用到该科目的所有课程)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.defaultColors(
@@ -1924,12 +1984,23 @@ private fun CourseBackgroundConfigContent(
                     insideMargin = PaddingValues(14.dp)
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "应用范围",
-                            style = MiuixTheme.textStyles.body2,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MiuixTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "应用范围",
+                                style = MiuixTheme.textStyles.body2,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "所属科目：$resolvedSubject",
+                                fontSize = 11.sp,
+                                color = MiuixTheme.colorScheme.primary
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1949,6 +2020,13 @@ private fun CourseBackgroundConfigContent(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        ScopeChoiceTile(
+                            title = "应用到该科目的所有课程",
+                            subtitle = "共享给科目「$resolvedSubject」下全部课程（$matchingSubjectCount 节），不改课程原始数据",
+                            selected = selectedScope == CourseBackgroundScope.SUBJECT,
+                            onClick = { selectedScope = CourseBackgroundScope.SUBJECT },
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
 
@@ -2628,16 +2706,27 @@ private fun InlineCourseImageCropper(
             }
         }
         var edgeBlurBackdrop by remember(sourceBitmap) { mutableStateOf<ExtendedBlurBackdrop?>(null) }
+        DisposableEffect(sourceBitmap) {
+            onDispose {
+                val prev = edgeBlurBackdrop
+                edgeBlurBackdrop = null
+                prev?.recycleTemporary()
+            }
+        }
         LaunchedEffect(sourceBitmap, fillMode, progressiveBlur, spanBucket) {
             if (progressiveBlur) {
-                edgeBlurBackdrop = CourseBackgroundEdgeBlurEngine.getOrBuildBackdrop(
-                    cacheKey = null,
+                val next = CourseBackgroundEdgeBlurEngine.buildTemporaryCropperBackdrop(
                     sourceBitmap = sourceBitmap,
                     fillMode = fillMode,
-                    progressiveBlur = true,
-                    spanBucket = spanBucket,
                     gradientSpanScale = spanScale
                 )
+                val prev = edgeBlurBackdrop
+                edgeBlurBackdrop = next
+                prev?.recycleTemporary()
+            } else {
+                val prev = edgeBlurBackdrop
+                edgeBlurBackdrop = null
+                prev?.recycleTemporary()
             }
         }
 

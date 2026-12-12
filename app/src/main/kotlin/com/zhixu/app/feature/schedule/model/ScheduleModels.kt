@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import java.util.Calendar
 import java.util.Locale
 
@@ -306,8 +307,12 @@ data class CourseItem(
     val courseNo: String = "",
     val remoteCourseId: String = "",
     val lessonConfigId: String = "",
-    val sourceWeekNumber: Int? = null
+    val sourceWeekNumber: Int? = null,
+    val subjectCategory: String = ""
 ) {
+    /** Stable resolved subject category (explicit/online metadata first, fallback automatic classification). */
+    val resolvedSubjectCategory: String
+        get() = subjectCategory.ifBlank { CourseSubjectClassifier.resolveCategory(this) }
     val displayTypeName: String
         get() = typeName.ifBlank {
             when (eventType) {

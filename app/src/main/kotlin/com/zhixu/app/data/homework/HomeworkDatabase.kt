@@ -364,6 +364,46 @@ data class CourseBlockBackgroundEntity(
     val updatedAt: Long = 0L
 )
 
+/**
+ * Independent persistent store mapping stable course `groupKey` -> resolved/user-assigned
+ * `subjectCategory` so course subject classification survives schedule refreshes, re-imports,
+ * week switches, and app restarts without mutating raw course payloads.
+ */
+@Entity(
+    tableName = "course_subject_categories",
+    indices = [
+        Index("subjectCategory")
+    ]
+)
+data class CourseSubjectCategoryEntity(
+    @PrimaryKey val groupKey: String,
+    val subjectCategory: String,
+    val isManualOverride: Int = 0,
+    val updatedAt: Long = 0L
+)
+
+@Dao
+interface CourseSubjectDao {
+
+    @Query("SELECT * FROM course_subject_categories")
+    fun observeAll(): Flow<List<CourseSubjectCategoryEntity>>
+
+    @Query("SELECT * FROM course_subject_categories")
+    suspend fun getAll(): List<CourseSubjectCategoryEntity>
+
+    @Query("SELECT * FROM course_subject_categories WHERE groupKey = :groupKey LIMIT 1")
+    suspend fun getByGroupKey(groupKey: String): CourseSubjectCategoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: CourseSubjectCategoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<CourseSubjectCategoryEntity>)
+
+    @Query("DELETE FROM course_subject_categories WHERE groupKey = :groupKey")
+    suspend fun deleteByGroupKey(groupKey: String)
+}
+
 @Dao
 interface CourseBackgroundDao {
 
@@ -720,14 +760,16 @@ interface HomeworkDao {
         ScheduledCourseAlarmEntity::class,
         ScheduleWidgetStateEntity::class,
         CalendarExportEventEntity::class,
-        CourseBlockBackgroundEntity::class
+        CourseBlockBackgroundEntity::class,
+        CourseSubjectCategoryEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class HomeworkDatabase : RoomDatabase() {
     abstract fun dao(): HomeworkDao
     abstract fun courseBackgroundDao(): CourseBackgroundDao
+    abstract fun courseSubjectDao(): CourseSubjectDao
 
     companion object {
         const val DB_NAME = "chaoxing_homework.db"
@@ -1189,6 +1231,27 @@ abstract class HomeworkDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Safe, non-destructive migration from v11 to v12 adding independent `course_subject_categories`
+         * persistence so course subject classifications survive refreshes, re-imports, and restarts.
+         */
+        val MIGRATION_11_12: Migration = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `course_subject_categories` (
+                        `groupKey` TEXT NOT NULL,
+                        `subjectCategory` TEXT NOT NULL,
+                        `isManualOverride` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(`groupKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_course_subject_categories_subjectCategory` ON `course_subject_categories` (`subjectCategory`)")
+            }
+        }
+
         @Volatile
         private var instance: HomeworkDatabase? = null
 
@@ -1209,7 +1272,8 @@ abstract class HomeworkDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { instance = it }

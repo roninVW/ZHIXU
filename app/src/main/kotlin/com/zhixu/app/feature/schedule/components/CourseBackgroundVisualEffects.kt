@@ -107,6 +107,7 @@ fun buildWeekSwitchBackgroundTransitionEvent(
     reconciledSlots: List<TrackedWeekCourseSlot>,
     courseBackgrounds: Map<String, CourseBlockBackground>,
     resolveDefaultFill: (CourseItem) -> Color,
+    subjectOverrides: Map<String, String> = emptyMap(),
     resolveCachedImage: (CourseBlockBackground) -> ImageBitmap? = { cfg ->
         when (cfg.mode) {
             CourseBackgroundMode.IMAGE -> CourseBackgroundImageStore.getCachedForConfig(cfg)
@@ -138,8 +139,8 @@ fun buildWeekSwitchBackgroundTransitionEvent(
         val prevSlot = prevBySlotKey[nextSlot.slotKey] ?: continue
         val prevCourse = prevSlot.occurrence.course
         val nextCourse = nextSlot.occurrence.course
-        val prevEff = CourseBackgroundIdentity.resolve(prevCourse, courseBackgrounds).effectiveConfig
-        val nextEff = CourseBackgroundIdentity.resolve(nextCourse, courseBackgrounds).effectiveConfig
+        val prevEff = CourseBackgroundIdentity.resolve(prevCourse, courseBackgrounds, subjectOverrides).effectiveConfig
+        val nextEff = CourseBackgroundIdentity.resolve(nextCourse, courseBackgrounds, subjectOverrides).effectiveConfig
         if (!shouldTriggerWeekSwitchBackgroundBlur(prevEff, nextEff)) continue
 
         val nextInstKey = CourseBackgroundIdentity.instanceKey(nextCourse)

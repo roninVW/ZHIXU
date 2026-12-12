@@ -476,6 +476,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             isDark: Boolean,
             targetPage: Int,
             courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+            subjectCategories: Map<String, String> = emptyMap(),
             minWidthDp: Int = DEFAULT_WIDGET_WIDTH_DP,
             visibleDays: List<Int> = ALL_WEEK_DAYS,
             textScrimMode: WidgetTextScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA,
@@ -501,7 +502,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 .append(occurrences.size)
             for (occ in occurrences) {
                 val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
-                val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds)
+                val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds, subjectCategories)
                 sb.append(';')
                     .append(occ.instanceKey).append(',')
                     .append(status.ordinal).append(',')
@@ -820,12 +821,18 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     timeZone = timeZone
                 )
                 val statusMap = classifyCourseStatuses(occurrences, nowMillis, timeZone)
+                val db = HomeworkDatabase.getInstance(context)
                 val courseBackgrounds = runCatching {
-                    HomeworkDatabase.getInstance(context).courseBackgroundDao().getAll()
+                    db.courseBackgroundDao().getAll()
                         .associate { entity ->
                             val domain = entity.toDomain()
                             domain.targetKey to domain
                         }
+                }.getOrDefault(emptyMap())
+                val subjectCategories = runCatching {
+                    db.courseSubjectDao().getAll()
+                        .filter { it.subjectCategory.isNotBlank() }
+                        .associate { it.groupKey to it.subjectCategory }
                 }.getOrDefault(emptyMap())
 
                 val options = optionsOverride ?: appWidgetManager.getAppWidgetOptions(appWidgetId)
@@ -856,6 +863,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     isDark = isDark,
                     targetPage = targetPage,
                     courseBackgrounds = courseBackgrounds,
+                    subjectCategories = subjectCategories,
                     minWidthDp = effectiveWidthDp,
                     visibleDays = visibleDays,
                     textScrimMode = textScrimMode,
@@ -955,6 +963,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     occurrences = occurrences,
                     statusMap = statusMap,
                     courseBackgrounds = courseBackgrounds,
+                    subjectCategories = subjectCategories,
                     minWidthDp = effectiveWidthDp,
                     minHeightDp = effectiveHeightDp,
                     isDark = isDark,
@@ -977,6 +986,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             occurrences: List<ResolvedCourseOccurrence>,
             statusMap: Map<String, WidgetCourseVisualStatus>,
             courseBackgrounds: Map<String, CourseBlockBackground>,
+            subjectCategories: Map<String, String> = emptyMap(),
             minWidthDp: Int,
             minHeightDp: Int,
             isDark: Boolean,
@@ -1035,7 +1045,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     val style = CoursePalette.styleForHex(occ.colorHex, isDark)
                         ?: CoursePalette.styleFor(occ.course.colorIndex, isDark)
                     val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
-                    val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds)
+                    val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds, subjectCategories)
+                    val isEnded = status == WidgetCourseVisualStatus.ENDED
                     val fillArgb = style.solidFill.toArgb()
                     val accentArgb = style.accent.toArgb()
 
@@ -1049,7 +1060,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                             config = syncedBg,
                             widthPx = slotBitmapW,
                             heightPx = slotBitmapH,
-                            isEnded = status == WidgetCourseVisualStatus.ENDED,
+                            isEnded = isEnded,
                             textScrimMode = textScrimMode,
                             progressiveBlurWidth = progressiveBlurWidth
                         )
@@ -1060,10 +1071,14 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     views.setViewVisibility(slot.containerId, View.VISIBLE)
 
                     if (customWidgetBitmap != null && syncedBg != null) {
-                        val adaptive = CourseBackgroundMath.adaptiveTextStyleForImage(
-                            meanLuminance = syncedBg.effectiveWidgetLuminance,
-                            isHighVariance = syncedBg.effectiveWidgetHighVariance
-                        )
+                        val adaptive = if (isEnded) {
+                            CourseBackgroundMath.endedWidgetForegroundStyle()
+                        } else {
+                            CourseBackgroundMath.adaptiveTextStyleForImage(
+                                meanLuminance = syncedBg.effectiveWidgetLuminance,
+                                isHighVariance = syncedBg.effectiveWidgetHighVariance
+                            )
+                        }
                         views.setViewVisibility(slot.bgId, View.GONE)
                         views.setViewVisibility(slot.photoBgId, View.VISIBLE)
                         views.setImageViewBitmap(slot.photoBgId, customWidgetBitmap)
@@ -1074,12 +1089,16 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                         CourseBackgroundMath.parseHexToArgb(syncedBg.colorHex) != null
                     ) {
                         val rawSolid = CourseBackgroundMath.parseHexToArgb(syncedBg.colorHex)!!
-                        val effectiveSolid = if (status == WidgetCourseVisualStatus.ENDED) {
-                            ColorUtils.blendARGB(rawSolid, endedBg, 0.45f)
+                        val effectiveSolid = if (isEnded) {
+                            CourseBackgroundMath.dimAndDesaturateArgbForEnded(rawSolid)
                         } else {
                             rawSolid
                         }
-                        val adaptive = CourseBackgroundMath.adaptiveTextStyleForSolid(effectiveSolid)
+                        val adaptive = if (isEnded) {
+                            CourseBackgroundMath.endedWidgetForegroundStyle()
+                        } else {
+                            CourseBackgroundMath.adaptiveTextStyleForSolid(effectiveSolid)
+                        }
                         views.setViewVisibility(slot.photoBgId, View.GONE)
                         views.setViewVisibility(slot.bgId, View.VISIBLE)
                         views.setImageViewResource(slot.bgId, R.drawable.widget_course_block_bg)

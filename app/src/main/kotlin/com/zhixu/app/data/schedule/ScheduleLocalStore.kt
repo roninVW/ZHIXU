@@ -108,7 +108,8 @@ class ScheduleLocalStore(context: Context) {
                         courseNo = c.optString("courseNo"),
                         remoteCourseId = c.optString("remoteCourseId"),
                         lessonConfigId = c.optString("lessonConfigId"),
-                        sourceWeekNumber = if (c.has("sourceWeekNumber") && !c.isNull("sourceWeekNumber")) c.optInt("sourceWeekNumber") else null
+                        sourceWeekNumber = if (c.has("sourceWeekNumber") && !c.isNull("sourceWeekNumber")) c.optInt("sourceWeekNumber") else null,
+                        subjectCategory = c.optString("subjectCategory").trim()
                     )
                 )
             }
@@ -308,6 +309,8 @@ class ScheduleLocalStore(context: Context) {
                             if (item.remoteCourseId.isNotBlank()) put("remoteCourseId", item.remoteCourseId)
                             if (item.lessonConfigId.isNotBlank()) put("lessonConfigId", item.lessonConfigId)
                             if (item.sourceWeekNumber != null) put("sourceWeekNumber", item.sourceWeekNumber)
+                            val subjectToWrite = item.resolvedSubjectCategory
+                            if (subjectToWrite.isNotBlank()) put("subjectCategory", subjectToWrite)
                         }
                     )
                 }

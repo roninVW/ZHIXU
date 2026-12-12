@@ -1,6 +1,7 @@
 package com.zhixu.app
 
 import androidx.compose.ui.graphics.Color
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.ResolvedCourseOccurrence
 import com.zhixu.app.data.schedule.background.CourseBackgroundCropParams
 import com.zhixu.app.data.schedule.background.CourseBackgroundEdgeBlurEngine
@@ -27,6 +28,8 @@ import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
 import com.zhixu.app.feature.schedule.widget.WidgetTextScrimMode
+import com.zhixu.app.navigation.PageMotionController
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1322,6 +1325,207 @@ class CourseBackgroundUnitTest {
         assertEquals(defaultFillPhys, event.previousByInstanceKey[nextMathKey]?.solidColor)
         assertEquals(defaultFillOs, event.previousByInstanceKey[nextOsKey]?.solidColor)
         assertFalse("Unchanged custom background must not replay blur", staticCustomKey in event.affectedInstanceKeys)
+    }
+
+    @Test
+    fun subjectClassificationAndSubjectBackgroundScope_preserveHierarchyAndOverrides() {
+        val genericJson = JSONObject("""{"typeName":"课程","courseType":"必修"}""")
+        assertNull(CourseSubjectClassifier.extractRemoteSubjectHint(genericJson))
+        val explicitJson = JSONObject("""{"subjectName":"计算机科学","typeName":"课程"}""")
+        assertEquals("计算机科学", CourseSubjectClassifier.extractRemoteSubjectHint(explicitJson))
+        assertEquals(
+            "计算机",
+            CourseSubjectClassifier.classifyCourse(
+                title = "专题研讨",
+                explicitRemoteSubject = CourseSubjectClassifier.extractRemoteSubjectHint(explicitJson)
+            )
+        )
+
+        assertEquals("数学", CourseSubjectClassifier.classifyCourse("高等数学 A"))
+        assertEquals("数学", CourseSubjectClassifier.classifyCourse("线性代数"))
+        assertEquals("外语", CourseSubjectClassifier.classifyCourse("大学英语视听说"))
+        assertEquals("体育", CourseSubjectClassifier.classifyCourse("羽毛球"))
+        assertEquals("数学", CourseSubjectClassifier.classifyCourse("专题课", courseNo = "MATH201"))
+
+        val calc = sampleCourse(id = "c1", title = "高等数学", dayOfWeek = 1, remoteId = "L1", remoteCourseId = "C_CALC")
+        val linAlg = sampleCourse(id = "c2", title = "线性代数", teacher = "李教授", dayOfWeek = 3, remoteId = "L2", remoteCourseId = "C_LIN")
+        val eng = sampleCourse(id = "c3", title = "大学英语", teacher = "王老师", dayOfWeek = 5, remoteId = "L3", remoteCourseId = "C_ENG")
+
+        val mathSubjKey = CourseBackgroundIdentity.subjectKey(calc)
+        assertEquals(mathSubjKey, CourseBackgroundIdentity.subjectKey(linAlg))
+        assertNotEquals(mathSubjKey, CourseBackgroundIdentity.subjectKey(eng))
+
+        val mathSubjectBg = CourseBlockBackground(
+            targetKey = mathSubjKey,
+            scope = CourseBackgroundScope.SUBJECT,
+            mode = CourseBackgroundMode.IMAGE,
+            imageFileName = "math_subj.jpg",
+            syncToWidget = true
+        )
+        val calcInstanceBg = CourseBlockBackground(
+            targetKey = CourseBackgroundIdentity.instanceKey(calc),
+            scope = CourseBackgroundScope.INSTANCE,
+            mode = CourseBackgroundMode.SOLID,
+            colorHex = "#1E88E5",
+            syncToWidget = true
+        )
+        val linAlgDefaultTombstone = CourseBlockBackground(
+            targetKey = CourseBackgroundIdentity.instanceKey(linAlg),
+            scope = CourseBackgroundScope.INSTANCE,
+            mode = CourseBackgroundMode.DEFAULT
+        )
+
+        val subjOnly = mapOf(mathSubjKey to mathSubjectBg)
+        assertEquals(mathSubjectBg, CourseBackgroundIdentity.resolve(calc, subjOnly).effectiveConfig)
+        assertEquals(mathSubjectBg, CourseBackgroundIdentity.resolve(linAlg, subjOnly).effectiveConfig)
+        assertNull(CourseBackgroundIdentity.resolve(eng, subjOnly).effectiveConfig)
+        assertEquals(mathSubjectBg, CourseBackgroundIdentity.resolveForWidget(linAlg, subjOnly))
+
+        val withInstOverride = mapOf(
+            mathSubjKey to mathSubjectBg,
+            CourseBackgroundIdentity.instanceKey(calc) to calcInstanceBg
+        )
+        assertEquals(calcInstanceBg, CourseBackgroundIdentity.resolve(calc, withInstOverride).effectiveConfig)
+        assertEquals(mathSubjectBg, CourseBackgroundIdentity.resolve(linAlg, withInstOverride).effectiveConfig)
+
+        val withTombstone = withInstOverride + (CourseBackgroundIdentity.instanceKey(linAlg) to linAlgDefaultTombstone)
+        assertNull(CourseBackgroundIdentity.resolve(linAlg, withTombstone).effectiveConfig)
+        assertEquals(calcInstanceBg, CourseBackgroundIdentity.resolve(calc, withTombstone).effectiveConfig)
+
+        val overrides = mapOf(CourseBackgroundIdentity.groupKey(eng) to "数学")
+        assertEquals("数学", CourseSubjectClassifier.resolveCategory(eng, overrides))
+        assertEquals(mathSubjectBg, CourseBackgroundIdentity.resolve(eng, subjOnly, overrides).effectiveConfig)
+
+        val subjEvent = buildBackgroundTransitionEvent(
+            eventId = 9001L,
+            editedCourse = calc,
+            applyScope = CourseBackgroundScope.SUBJECT,
+            targetMode = CourseBackgroundMode.SOLID,
+            targetSolidHex = "#43A047",
+            isNewCroppedImage = false,
+            reusedImageFileName = null,
+            allCourses = listOf(calc, linAlg, eng),
+            previousBackgrounds = emptyMap(),
+            resolveDefaultFill = { Color(0xFF3A82F6) }
+        )
+        assertNotNull(subjEvent)
+        assertEquals(
+            setOf(CourseBackgroundIdentity.instanceKey(calc), CourseBackgroundIdentity.instanceKey(linAlg)),
+            subjEvent!!.affectedInstanceKeys
+        )
+    }
+
+    @Test
+    fun highRefreshRatePolicy_fullResProgressiveBlur_andEndedWidgetDimDesaturate_meetQualityTargets() {
+        val modes120 = listOf(
+            DisplayRefreshMode(1, 1080, 2400, 60f),
+            DisplayRefreshMode(2, 1080, 2400, 120f),
+            DisplayRefreshMode(3, 1440, 3200, 120f)
+        )
+        val picked120 = DisplayRefreshRatePolicy.selectPreferredMode(modes120, 1080, 2400, 60f)
+        assertNotNull(picked120)
+        assertEquals(2, picked120!!.modeId)
+        assertEquals(120f, picked120.refreshRateHz, 0.1f)
+
+        val modes60Only = listOf(DisplayRefreshMode(1, 1080, 2400, 60f))
+        assertNull("60Hz-only panel must not force high refresh mode", DisplayRefreshRatePolicy.selectPreferredMode(modes60Only, 1080, 2400, 60f))
+
+        val subOffsets = PageMotionController.computeSubpixelTrackOffsetsPx(pageWidthPx = 1080, trackPosition = 0.37f)
+        assertEquals(4, subOffsets.size)
+        for (i in 0 until 3) {
+            assertEquals(1080f, subOffsets[i + 1] - subOffsets[i], 1e-3f)
+        }
+
+        // Temporary cropper extended canvas MUST hold at least 1.5x1.5 of original image dimensions
+        for ((sw, sh) in listOf(600 to 800, 1440 to 1080, 1080 to 1920, 2048 to 2048)) {
+            val (px, py) = CourseBackgroundEdgeBlurEngine.computeTempCropperPadding(sw, sh)
+            val extW = sw + px * 2
+            val extH = sh + py * 2
+            assertTrue("Temp cropper width ($extW) must be >= 1.5x source ($sw)", extW >= kotlin.math.ceil(sw * 1.5).toInt())
+            assertTrue("Temp cropper height ($extH) must be >= 1.5x source ($sh)", extH >= kotlin.math.ceil(sh * 1.5).toInt())
+        }
+
+        val w = 120
+        val h = 120
+        val geom = CourseBackgroundMath.computeFreeRotatedCropGeometry(
+            sourceWidth = 60,
+            sourceHeight = 60,
+            viewportWidth = w.toFloat(),
+            viewportHeight = h.toFloat(),
+            rotationDeg = 0f,
+            userScale = 0.50f,
+            offsetX = 0f,
+            offsetY = 0f
+        )
+        val fullResBase = IntArray(w * h) { idx ->
+            val y = idx / w
+            if ((y / 2) % 2 == 0) 0xFFE63946.toInt() else 0xFFFFF1E6.toInt()
+        }
+        val fullResOut = CourseBackgroundEdgeBlurEngine.applyFullResProgressiveBlurPixels(
+            baseTiledPixels = fullResBase,
+            width = w,
+            height = h,
+            geom = geom,
+            gradientSpanScale = 0.78f
+        )
+        for (y in 45 until 75) {
+            for (x in 45 until 75) {
+                assertEquals("Subject interior pixel ($x,$y) must remain untouched full-res", fullResBase[y * w + x], fullResOut[y * w + x])
+            }
+        }
+        fun colEdgeContrast(buf: IntArray, col: Int): Float {
+            var acc = 0f
+            for (y in 35 until 85) {
+                val a = buf[y * w + col]
+                val b = buf[(y + 1) * w + col]
+                acc += (abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF)) +
+                    abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF)) +
+                    abs((a and 0xFF) - (b and 0xFF))) / 3f
+            }
+            return acc / 50f
+        }
+        val insideContrast = colEdgeContrast(fullResOut, 60)
+        val nearOutContrast = colEdgeContrast(fullResOut, 28)
+        val farOutContrast = colEdgeContrast(fullResOut, 4)
+        assertTrue("Full-res interior ($insideContrast) stays crisper than far out-of-bounds ($farOutContrast)", insideContrast > farOutContrast + 25f)
+        assertTrue("Near out-of-bounds ($nearOutContrast) stays crisper than far out-of-bounds ($farOutContrast)", nearOutContrast > farOutContrast + 5f)
+
+        val vibrantRed = 0xFFFF3030.toInt()
+        val vibrantBlue = 0xFF2080FF.toInt()
+        val brightWhite = 0xFFF5F5F5.toInt()
+        val darkGray = 0xFF282828.toInt()
+        val dimmedPixels = CourseBackgroundEdgeBlurEngine.applyEndedDimDesaturatePixels(
+            intArrayOf(vibrantRed, vibrantBlue, brightWhite, darkGray)
+        )
+        fun chroma(argb: Int): Int {
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            return maxOf(r, g, b) - minOf(r, g, b)
+        }
+        assertTrue("Ended red chroma must drop by >=75%", chroma(dimmedPixels[0]) < chroma(vibrantRed) * 0.25)
+        assertTrue("Ended blue chroma must drop by >=75%", chroma(dimmedPixels[1]) < chroma(vibrantBlue) * 0.25)
+        assertTrue(
+            "Ended bright pixel must darken significantly",
+            CourseBackgroundMath.relativeLuminance(dimmedPixels[2]) < CourseBackgroundMath.relativeLuminance(brightWhite) * 0.50f
+        )
+        assertTrue(
+            "Texture contrast between bright & dark areas must remain recognizable",
+            CourseBackgroundMath.relativeLuminance(dimmedPixels[2]) > CourseBackgroundMath.relativeLuminance(dimmedPixels[3]) + 0.08f
+        )
+
+        val endedSolid = CourseBackgroundMath.dimAndDesaturateArgbForEnded(vibrantRed)
+        assertTrue(chroma(endedSolid) < chroma(vibrantRed) * 0.25)
+        val endedFg = CourseBackgroundMath.endedWidgetForegroundStyle()
+        val fgTitleArgb = (0xFF shl 24) or
+            ((endedFg.titleColor.red * 255f).toInt() shl 16) or
+            ((endedFg.titleColor.green * 255f).toInt() shl 8) or
+            (endedFg.titleColor.blue * 255f).toInt()
+        val titleContrast = CourseBackgroundMath.contrastRatio(
+            CourseBackgroundMath.relativeLuminance(fgTitleArgb),
+            CourseBackgroundMath.relativeLuminance(endedSolid)
+        )
+        assertTrue("Ended custom widget title contrast ($titleContrast) must stay legible >= 4.5:1", titleContrast >= 4.5f)
     }
 
     /**

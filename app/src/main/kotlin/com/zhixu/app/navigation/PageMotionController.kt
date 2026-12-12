@@ -2,6 +2,8 @@ package com.zhixu.app.navigation
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
@@ -65,19 +67,32 @@ class PageMotionController(
 
         val distance = abs(nextIndex - trackAnim.value)
         val durationMs = durationForDistance(distance)
+        val wasInFlight = isMoving
 
         // Smoothly interrupt any in-flight motion and redirect from exact live trackPosition
         activeMotionJob?.cancel()
         activeMotionJob = scope.launch {
             isMoving = true
             try {
-                trackAnim.animateTo(
-                    targetValue = nextIndex.toFloat(),
-                    animationSpec = tween(
-                        durationMillis = durationMs,
-                        easing = NaturalTrackEasing
+                if (wasInFlight) {
+                    // Velocity-preserving critically damped spring prevents sudden velocity kink on rapid taps
+                    trackAnim.animateTo(
+                        targetValue = nextIndex.toFloat(),
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = 320f,
+                            visibilityThreshold = 0.0005f
+                        )
                     )
-                )
+                } else {
+                    trackAnim.animateTo(
+                        targetValue = nextIndex.toFloat(),
+                        animationSpec = tween(
+                            durationMillis = durationMs,
+                            easing = NaturalTrackEasing
+                        )
+                    )
+                }
             } finally {
                 if (targetIndex == nextIndex) {
                     isMoving = false
@@ -112,6 +127,22 @@ class PageMotionController(
             val safeWidth = pageWidthPx.coerceAtLeast(0)
             val baseOffsetPx = -(trackPosition * safeWidth).roundToInt()
             return IntArray(pageCount) { index ->
+                baseOffsetPx + index * safeWidth
+            }
+        }
+
+        /**
+         * Sub-pixel floating-point track offsets for 120Hz hardware RenderNode translation:
+         * guarantees exact `pageWidthPx` spacing between adjacent pages with zero 1px stutter.
+         */
+        fun computeSubpixelTrackOffsetsPx(
+            pageWidthPx: Int,
+            trackPosition: Float,
+            pageCount: Int = AppDestination.entries.size
+        ): FloatArray {
+            val safeWidth = pageWidthPx.coerceAtLeast(0).toFloat()
+            val baseOffsetPx = -trackPosition * safeWidth
+            return FloatArray(pageCount) { index ->
                 baseOffsetPx + index * safeWidth
             }
         }

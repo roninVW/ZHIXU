@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.data.homework.AttachmentFileType
 import com.zhixu.app.data.homework.LocalSavedFile
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
 import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
 import com.zhixu.app.data.schedule.background.CourseBackgroundMath
@@ -109,6 +110,7 @@ fun CourseDetailSheet(
     resolvedColorHex: String? = null,
     isCustomColor: Boolean = false,
     resolvedBackground: ResolvedCourseBackground? = null,
+    resolvedSubjectCategory: String? = null,
     linkedFiles: List<LocalSavedFile> = emptyList(),
     imageLoader: ChaoxingImageLoader? = null,
     onOpenLinkedFile: ((LocalSavedFile) -> Unit)? = null,
@@ -172,6 +174,8 @@ fun CourseDetailSheet(
             } else {
                 null
             }
+            val effectiveSubject = resolvedSubjectCategory?.takeIf { it.isNotBlank() }
+                ?: CourseSubjectClassifier.resolveCategory(displayCourse)
 
             Column(
                 modifier = Modifier
@@ -185,6 +189,7 @@ fun CourseDetailSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     MiuixTagBadge(text = displayCourse.displayTypeName, accent = palette.accent)
+                    MiuixTagBadge(text = "科目 · $effectiveSubject", accent = MiuixTheme.colorScheme.primary)
                     if (displayCourse.isAllDay) {
                         MiuixTagBadge(
                             text = "全天事件",
@@ -533,20 +538,19 @@ fun CourseDetailSheet(
                         }
                     }
                     val widgetBadge = if (effBg?.syncToWidget == true) " · 同步桌面组件" else ""
+                    val scopeTxt = when (effBg?.scope) {
+                        CourseBackgroundScope.SUBJECT -> "同科目所有课程（$effectiveSubject）"
+                        CourseBackgroundScope.GROUP -> "整个同类课程"
+                        else -> "仅当前方块"
+                    }
                     val statusSummary = when {
                         effBg == null -> "默认配色 · 支持纯色色轮、静态图片与 GIF 动图"
-                        effBg.mode == CourseBackgroundMode.SOLID -> {
-                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                        effBg.mode == CourseBackgroundMode.SOLID ->
                             "自定义纯色（${effBg.colorHex ?: ""}）· $scopeTxt$widgetBadge"
-                        }
-                        effBg.mode == CourseBackgroundMode.GIF -> {
-                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                        effBg.mode == CourseBackgroundMode.GIF ->
                             "自定义 GIF 动图 · $scopeTxt$widgetBadge"
-                        }
-                        else -> {
-                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                        else ->
                             "自定义图片背景 · $scopeTxt$widgetBadge"
-                        }
                     }
 
                     Card(

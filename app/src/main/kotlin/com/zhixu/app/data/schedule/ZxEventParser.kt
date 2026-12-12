@@ -262,6 +262,13 @@ object ZxEventParser {
             else -> abs(title.hashCode()) % CoursePalette.swatchNames.size
         }
         val tagLabel = rawTypeName.ifBlank { eventType.defaultLabel }
+        val remoteSubjectHint = CourseSubjectClassifier.extractRemoteSubjectHint(obj)
+        val resolvedSubjectCategory = CourseSubjectClassifier.classifyCourse(
+            title = title,
+            explicitRemoteSubject = remoteSubjectHint,
+            tag = tagLabel,
+            notes = notes
+        )
 
         val candidate = CourseItem(
             id = "",
@@ -296,7 +303,8 @@ object ZxEventParser {
             isBusinessEvent = isBusinessEvent,
             extraRawJson = extraJson,
             sourceMonthKey = sourceMonthKey ?: startDateIso?.take(7),
-            providerId = ScheduleSchoolSource.CAMPUS_PORTAL.id
+            providerId = ScheduleSchoolSource.CAMPUS_PORTAL.id,
+            subjectCategory = resolvedSubjectCategory
         )
 
         val stableDedupKey = ScheduleUiState.syncKeyOf(candidate)

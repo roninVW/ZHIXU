@@ -66,6 +66,7 @@ import androidx.compose.ui.zIndex
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
 import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
 import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
@@ -130,6 +131,7 @@ fun WeeklyCalendarView(
     showTeacherOnCards: Boolean,
     hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+    subjectCategories: Map<String, String> = emptyMap(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
@@ -507,6 +509,7 @@ fun WeeklyCalendarView(
                                     isWideScreen = isWideScreen,
                                     showTeacher = showTeacherOnCards,
                                     courseBackgrounds = courseBackgrounds,
+                                    subjectCategories = subjectCategories,
                                     backgroundTransitionEvent = backgroundTransitionEvent,
                                     isPageVisible = isPageVisible,
                                     onCourseClick = { occ ->
@@ -667,7 +670,11 @@ fun WeeklyCalendarView(
                                                 AllDayEventPill(
                                                     occurrence = occ,
                                                     palette = state.resolveColorStyleFor(occ.course, isDark),
-                                                    customBackground = CourseBackgroundIdentity.resolve(occ.course, courseBackgrounds),
+                                                    customBackground = CourseBackgroundIdentity.resolve(
+                                                        occ.course,
+                                                        courseBackgrounds,
+                                                        subjectCategories
+                                                    ),
                                                     backgroundTransitionEvent = backgroundTransitionEvent,
                                                     isPageVisible = isPageVisible,
                                                     onClick = {
@@ -705,6 +712,7 @@ private fun AnimatedWeekCourseOverlay(
     isWideScreen: Boolean,
     showTeacher: Boolean,
     courseBackgrounds: Map<String, CourseBlockBackground>,
+    subjectCategories: Map<String, String> = emptyMap(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
     isPageVisible: Boolean,
     onCourseClick: (DayCourseOccurrence) -> Unit
@@ -725,6 +733,7 @@ private fun AnimatedWeekCourseOverlay(
     var initialized by remember { mutableStateOf(false) }
     var weekBackgroundTransition by remember { mutableStateOf<CourseBackgroundTransitionEvent?>(null) }
     val latestCourseBackgrounds by rememberUpdatedState(courseBackgrounds)
+    val latestSubjectCategories by rememberUpdatedState(subjectCategories)
     val latestIsDark by rememberUpdatedState(isDark)
 
     // Clear week-switch transition automatically once finished so temporary snapshots release promptly
@@ -760,13 +769,14 @@ private fun AnimatedWeekCourseOverlay(
         }
         val previousSlots = trackedSlots
         val bgMap = latestCourseBackgrounds
+        val subjMap = latestSubjectCategories
         val reconciled = CourseIdentityMatcher.reconcileWeekSlots(
             previousActiveSlots = previousSlots,
             nextOccurrences = occurrences,
             allocateSlotKey = { "slot_${nextSlotCounter++}" },
             canReuseSlotOnOverlap = { prevOcc, nextOcc ->
-                val prevBg = CourseBackgroundIdentity.resolve(prevOcc.course, bgMap).effectiveConfig
-                val nextBg = CourseBackgroundIdentity.resolve(nextOcc.course, bgMap).effectiveConfig
+                val prevBg = CourseBackgroundIdentity.resolve(prevOcc.course, bgMap, subjMap).effectiveConfig
+                val nextBg = CourseBackgroundIdentity.resolve(nextOcc.course, bgMap, subjMap).effectiveConfig
                 shouldTriggerWeekSwitchBackgroundBlur(prevBg, nextBg)
             }
         )
@@ -775,7 +785,8 @@ private fun AnimatedWeekCourseOverlay(
             previousSlots = previousSlots,
             reconciledSlots = reconciled,
             courseBackgrounds = bgMap,
-            resolveDefaultFill = { target -> state.resolveColorStyleFor(target, latestIsDark).solidFill }
+            resolveDefaultFill = { target -> state.resolveColorStyleFor(target, latestIsDark).solidFill },
+            subjectOverrides = subjMap
         )
         trackedSlots = reconciled
         if (weekEvent != null) {
@@ -810,7 +821,12 @@ private fun AnimatedWeekCourseOverlay(
                     laneIndex = laneIndex,
                     laneCount = laneCount,
                     palette = state.resolveColorStyleFor(slot.occurrence.course, isDark),
-                    customBackground = CourseBackgroundIdentity.resolve(slot.occurrence.course, courseBackgrounds),
+                    customBackground = CourseBackgroundIdentity.resolve(
+                        slot.occurrence.course,
+                        courseBackgrounds,
+                        subjectCategories
+                    ),
+                    subjectLabel = CourseSubjectClassifier.resolveCategory(slot.occurrence.course, subjectCategories),
                     backgroundTransitionEvent = activeSlotTransition,
                     isPageVisible = isPageVisible,
                     isWideScreen = isWideScreen,
@@ -898,6 +914,7 @@ private fun AnimatedIdentityCourseBlock(
     laneCount: Int,
     palette: CourseColorStyle,
     customBackground: ResolvedCourseBackground,
+    subjectLabel: String = "",
     backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
     isPageVisible: Boolean,
     isWideScreen: Boolean,
@@ -971,6 +988,7 @@ private fun AnimatedIdentityCourseBlock(
         course = occ.course,
         palette = palette,
         customBackground = customBackground,
+        subjectLabel = subjectLabel,
         backgroundTransitionEvent = backgroundTransitionEvent,
         isPageVisible = isPageVisible,
         spanLabel = occ.spanPositionLabel,
@@ -1210,6 +1228,7 @@ private fun SolidCourseBlock(
     course: CourseItem,
     palette: CourseColorStyle,
     customBackground: ResolvedCourseBackground? = null,
+    subjectLabel: String = "",
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     spanLabel: String?,
@@ -1279,10 +1298,12 @@ private fun SolidCourseBlock(
 
     val isExam = course.eventType == ScheduleEventType.EXAM
     val isOtherType = course.eventType == ScheduleEventType.OTHER
-    val showTypeBadge = isExam || isOtherType
+    val showSubjectBadge = !isExam && !isOtherType && subjectLabel.isNotBlank() && subjectLabel != "其他" && height >= 90.dp
+    val showTypeBadge = isExam || isOtherType || showSubjectBadge
     val badgeText = when {
         isExam -> if (isWideScreen) "考务" else "考"
         isOtherType -> course.displayTypeName.take(if (isWideScreen) 2 else 1)
+        showSubjectBadge -> subjectLabel.take(if (isWideScreen) 4 else 2)
         else -> ""
     }
 

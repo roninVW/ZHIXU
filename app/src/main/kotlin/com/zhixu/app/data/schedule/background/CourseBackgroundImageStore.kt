@@ -54,24 +54,33 @@ object CourseBackgroundImageStore {
 
     private const val TAG = "CourseBackgroundImg"
     private const val DIR_NAME = "course_backgrounds"
-    private const val MAX_PREVIEW_EDGE_PX = 1080
-    private const val MAX_SAVED_EDGE_PX = 640
-    private const val JPEG_QUALITY = 86
+    private const val MAX_PREVIEW_EDGE_PX = 2048
+    private const val MAX_SAVED_EDGE_PX = 1080
+    private const val JPEG_QUALITY = 92
 
-    // Memory-bounded 16 MB LRU cache (measured in KB)
-    private val memoryCache = object : LruCache<String, ImageBitmap>(16 * 1024) {
+    // Memory-bounded 24 MB LRU cache (measured in KB) for full-resolution density-matched course backgrounds
+    private val memoryCache = object : LruCache<String, ImageBitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
             val bytes = value.width.toLong() * value.height.toLong() * 4L
             return (bytes / 1024L).toInt().coerceAtLeast(1)
         }
     }
 
-    // Memory-bounded 4 MB LRU cache for rendered desktop widget slot Bitmaps (avoids repeated edge-blur & decode)
-    private val widgetSlotCache = object : LruCache<String, Bitmap>(4 * 1024) {
+    // Memory-bounded 8 MB LRU cache for rendered desktop widget slot Bitmaps (avoids repeated edge-blur & decode)
+    private val widgetSlotCache = object : LruCache<String, Bitmap>(8 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int {
             val bytes = value.width.toLong() * value.height.toLong() * 4L
             return (bytes / 1024L).toInt().coerceAtLeast(1)
         }
+    }
+
+    /**
+     * Computes density-matched output max edge for main-page course cards (`768..1280px`) so
+     * out-of-bounds tiling and progressive blur match screen density without wasteful OOM sizing.
+     */
+    fun targetMainOutputMaxEdgePx(context: Context): Int {
+        val density = context.resources.displayMetrics.density.coerceIn(1f, 4.5f)
+        return (340f * density).roundToInt().coerceIn(768, 1280)
     }
 
     fun backgroundDir(context: Context): File {
@@ -165,7 +174,7 @@ object CourseBackgroundImageStore {
                     val cropped = renderCroppedBitmapSync(
                         source = raw,
                         cropParams = config.cropParams,
-                        maxEdgePx = MAX_SAVED_EDGE_PX,
+                        maxEdgePx = targetMainOutputMaxEdgePx(context),
                         backdropCacheKey = fname
                     )
                     val imageBitmap = cropped.asImageBitmap()
@@ -338,7 +347,7 @@ object CourseBackgroundImageStore {
 
         val boundedSource = downscaleIfNeeded(sourceBitmap, MAX_PREVIEW_EDGE_PX)
         FileOutputStream(tmpFile).use { fos ->
-            if (!boundedSource.compress(Bitmap.CompressFormat.JPEG, 88, fos)) {
+            if (!boundedSource.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) {
                 throw IllegalStateException("Failed to compress shared source course background JPEG")
             }
             fos.flush()
@@ -361,7 +370,7 @@ object CourseBackgroundImageStore {
             renderCroppedBitmapSync(
                 source = sourceBitmap,
                 cropParams = normCrop,
-                maxEdgePx = MAX_SAVED_EDGE_PX,
+                maxEdgePx = targetMainOutputMaxEdgePx(context),
                 backdropCacheKey = fileName
             )
         }
@@ -483,8 +492,8 @@ object CourseBackgroundImageStore {
         progressiveBlurWidth: Float = ScheduleWidgetSettings.DEFAULT_PROGRESSIVE_BLUR_WIDTH
     ): Bitmap? {
         val fileName = config.imageFileName?.takeIf { it.isNotBlank() } ?: return null
-        val w = widthPx.coerceIn(120, 720)
-        val h = heightPx.coerceIn(48, 220)
+        val w = widthPx.coerceIn(160, 840)
+        val h = heightPx.coerceIn(56, 260)
         val widgetCrop = config.effectiveWidgetCropParams
         val hasExplicitWidgetCrop = config.widgetCropParams != null
         val lumKey = (config.effectiveWidgetLuminance * 100f).toInt()
@@ -557,20 +566,10 @@ object CourseBackgroundImageStore {
             }
         }
 
-        // Subtle left-weighted dim for ended courses without obscuring the right-side background
+        // Unified full-card darkening + grayscale desaturation for ended custom-background widget courses
+        // (keeps background texture & composition clearly recognizable while communicating ended state)
         if (isEnded) {
-            val endedVeil = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(
-                    0f,
-                    0f,
-                    w.toFloat(),
-                    0f,
-                    intArrayOf(0x2E000000, 0x12000000, 0x00000000),
-                    floatArrayOf(0f, 0.52f, 0.85f),
-                    Shader.TileMode.CLAMP
-                )
-            }
-            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), endedVeil)
+            CourseBackgroundEdgeBlurEngine.applyEndedDimDesaturateToBitmap(output)
         }
         sourceBmp.recycle()
         widgetSlotCache.put(cacheKey, output)

@@ -2,6 +2,7 @@ package com.zhixu.app.data.schedule.background
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CoursePalette
 import com.zhixu.app.feature.schedule.model.CourseSource
@@ -14,7 +15,8 @@ import kotlin.math.roundToInt
 
 enum class CourseBackgroundScope(val wire: String, val label: String) {
     INSTANCE("instance", "仅当前方块"),
-    GROUP("group", "整个同类课程");
+    GROUP("group", "整个同类课程"),
+    SUBJECT("subject", "同科目所有课程");
 
     companion object {
         fun fromWire(wire: String?): CourseBackgroundScope =
@@ -168,13 +170,17 @@ data class CourseBlockBackground(
 data class ResolvedCourseBackground(
     val effectiveConfig: CourseBlockBackground?,
     val instanceConfig: CourseBlockBackground?,
-    val groupConfig: CourseBlockBackground?
+    val groupConfig: CourseBlockBackground?,
+    val subjectConfig: CourseBlockBackground? = null
 ) {
     val isCustomized: Boolean
         get() = effectiveConfig != null
 
     val isInstanceOverridingGroup: Boolean
-        get() = instanceConfig != null && groupConfig != null
+        get() = instanceConfig != null && (groupConfig != null || subjectConfig != null)
+
+    val isGroupOverridingSubject: Boolean
+        get() = groupConfig != null && subjectConfig != null
 }
 
 /**
@@ -240,21 +246,37 @@ object CourseBackgroundIdentity {
         return "inst|slot|${groupKey(course)}|d${course.dayOfWeek}|s$slotStart-$slotEnd|dt$dateKey|w$weekKey"
     }
 
+    fun subjectKey(subjectCategory: String): String {
+        val normalized = norm(subjectCategory).ifEmpty { "其他" }
+        return "subj|$normalized"
+    }
+
+    fun subjectKey(
+        course: CourseItem,
+        subjectOverrides: Map<String, String> = emptyMap()
+    ): String = subjectKey(CourseSubjectClassifier.resolveCategory(course, subjectOverrides))
+
     /**
-     * Resolves background config with predictable strict priority:
+     * Resolves background config with predictable strict 3-tier priority:
      * 1. Instance config (`INSTANCE` scope):
-     *    - If `mode == DEFAULT`: explicit instance override back to app default (wins over group!).
-     *    - If `mode == SOLID` or `IMAGE`: active instance background.
+     *    - If `mode == DEFAULT`: explicit instance override back to app default (wins over group & subject!).
+     *    - If `mode == SOLID` / `IMAGE` / `GIF`: active instance background.
      * 2. Group config (`GROUP` scope):
-     *    - If present and `mode != DEFAULT`: active group background.
-     * 3. Otherwise `null` (app's original default course palette).
+     *    - If `mode == DEFAULT`: explicit group override back to app default (wins over subject!).
+     *    - If `mode == SOLID` / `IMAGE` / `GIF`: active group background.
+     * 3. Subject config (`SUBJECT` scope):
+     *    - If present and `mode != DEFAULT`: active subject background shared by all courses in that subject.
+     * 4. Otherwise `null` (app's original default course palette).
      */
     fun resolve(
         course: CourseItem,
-        configsByTargetKey: Map<String, CourseBlockBackground>
+        configsByTargetKey: Map<String, CourseBlockBackground>,
+        subjectOverrides: Map<String, String> = emptyMap()
     ): ResolvedCourseBackground {
         val instCfg = configsByTargetKey[instanceKey(course)]
-        val grpCfg = configsByTargetKey[groupKey(course)]
+        val grpCfgRaw = configsByTargetKey[groupKey(course)]
+        val grpCfg = grpCfgRaw?.takeIf { it.mode != CourseBackgroundMode.DEFAULT }
+        val subjCfg = configsByTargetKey[subjectKey(course, subjectOverrides)]
             ?.takeIf { it.mode != CourseBackgroundMode.DEFAULT }
 
         val effective = when {
@@ -264,26 +286,34 @@ object CourseBackgroundIdentity {
                 CourseBackgroundMode.IMAGE,
                 CourseBackgroundMode.GIF -> instCfg
             }
-            grpCfg != null -> grpCfg
+            grpCfgRaw != null -> when (grpCfgRaw.mode) {
+                CourseBackgroundMode.DEFAULT -> null
+                CourseBackgroundMode.SOLID,
+                CourseBackgroundMode.IMAGE,
+                CourseBackgroundMode.GIF -> grpCfgRaw
+            }
+            subjCfg != null -> subjCfg
             else -> null
         }
 
         return ResolvedCourseBackground(
             effectiveConfig = effective,
             instanceConfig = instCfg,
-            groupConfig = grpCfg
+            groupConfig = grpCfg,
+            subjectConfig = subjCfg
         )
     }
 
     /**
      * Resolves the effective background specifically for the desktop schedule widget:
-     * obeys identical Instance > Group priority and returns non-null ONLY when the winning
-     * background explicitly enables [CourseBlockBackground.syncToWidget].
+     * obeys identical Instance > Group > Subject priority and returns non-null ONLY when the
+     * winning background explicitly enables [CourseBlockBackground.syncToWidget].
      */
     fun resolveForWidget(
         course: CourseItem,
-        configsByTargetKey: Map<String, CourseBlockBackground>
-    ): CourseBlockBackground? = resolve(course, configsByTargetKey)
+        configsByTargetKey: Map<String, CourseBlockBackground>,
+        subjectOverrides: Map<String, String> = emptyMap()
+    ): CourseBlockBackground? = resolve(course, configsByTargetKey, subjectOverrides)
         .effectiveConfig
         ?.takeIf { it.syncToWidget }
 
@@ -291,6 +321,16 @@ object CourseBackgroundIdentity {
     fun countMatchingGroupBlocks(target: CourseItem, allCourses: List<CourseItem>): Int {
         val targetGroup = groupKey(target)
         return allCourses.count { groupKey(it) == targetGroup }
+    }
+
+    /** Counts how many courses in [allCourses] belong to the same subject category as [target]. */
+    fun countMatchingSubjectBlocks(
+        target: CourseItem,
+        allCourses: List<CourseItem>,
+        subjectOverrides: Map<String, String> = emptyMap()
+    ): Int {
+        val targetSubj = subjectKey(target, subjectOverrides)
+        return allCourses.count { subjectKey(it, subjectOverrides) == targetSubj }
     }
 }
 
@@ -515,6 +555,42 @@ object CourseBackgroundMath {
             )
         }
     }
+
+    /**
+     * Unified dimming & perceptual grayscale desaturation for ended desktop-widget custom solid
+     * cards, matching [CourseBackgroundEdgeBlurEngine.applyEndedDimDesaturatePixels] so both
+     * solid and photo/GIF ended cards present one cohesive muted finished appearance.
+     */
+    fun dimAndDesaturateArgbForEnded(argb: Int): Int {
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        val dr = luma * 0.80f + r * 0.20f
+        val dg = luma * 0.80f + g * 0.20f
+        val db = luma * 0.80f + b * 0.20f
+        val nr = (dr * 0.54f + 16f).roundToInt().coerceIn(0, 255)
+        val ng = (dg * 0.54f + 18f).roundToInt().coerceIn(0, 255)
+        val nb = (db * 0.54f + 22f).roundToInt().coerceIn(0, 255)
+        return (a shl 24) or (nr shl 16) or (ng shl 8) or nb
+    }
+
+    /**
+     * Muted yet clearly legible foreground styling for dimmed & grayed ended custom-background
+     * cards in the desktop widget (maintains >= 4.5:1 contrast while clearly receding vs active cards).
+     */
+    fun endedWidgetForegroundStyle(): AdaptiveBlockTextStyle = AdaptiveBlockTextStyle(
+        useLightText = true,
+        titleColor = Color(0xFFDCE2EC),
+        subtitleColor = Color(0xFFAAB4C3),
+        teacherColor = Color(0xFF9AA5B5),
+        badgeBgColor = Color(0x33FFFFFF),
+        examBarColor = Color(0xFF8C96A6),
+        shadowColor = Color(0x66000000),
+        topScrimColor = Color.Transparent,
+        bottomScrimColor = Color.Transparent
+    )
 
     /**
      * Computes a smooth 6-stop left-to-right horizontal fade gradient for desktop schedule widget

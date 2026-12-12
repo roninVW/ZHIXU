@@ -16,8 +16,8 @@ val configuredPortalHost: String = (
         ?: ""
     ).trim()
 
-val appVersionName = "1.5.3"
-val appVersionCode = 9
+val appVersionName = "1.5.4"
+val appVersionCode = 10
 
 android {
     namespace = "com.zhixu.app"

@@ -2,9 +2,11 @@ package com.zhixu.app.data.schedule.background
 
 import android.content.Context
 import android.graphics.Bitmap
+import com.zhixu.app.data.homework.CourseSubjectCategoryEntity
 import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.homework.toDomain
 import com.zhixu.app.data.homework.toEntity
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CoursePalette
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
@@ -32,11 +34,16 @@ import kotlinx.coroutines.withContext
 class CourseBackgroundRepository private constructor(context: Context) {
 
     private val appContext = context.applicationContext
-    private val dao = HomeworkDatabase.getInstance(appContext).courseBackgroundDao()
+    private val db = HomeworkDatabase.getInstance(appContext)
+    private val dao = db.courseBackgroundDao()
+    private val subjectDao = db.courseSubjectDao()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _backgrounds = MutableStateFlow<Map<String, CourseBlockBackground>>(emptyMap())
     val backgrounds: StateFlow<Map<String, CourseBlockBackground>> = _backgrounds.asStateFlow()
+
+    private val _subjectCategories = MutableStateFlow<Map<String, String>>(emptyMap())
+    val subjectCategories: StateFlow<Map<String, String>> = _subjectCategories.asStateFlow()
 
     init {
         scope.launch {
@@ -47,6 +54,106 @@ class CourseBackgroundRepository private constructor(context: Context) {
                     map[domain.targetKey] = domain
                 }
                 _backgrounds.value = map
+            }
+        }
+        scope.launch {
+            subjectDao.observeAll().collect { entities ->
+                val map = LinkedHashMap<String, String>(entities.size)
+                for (entity in entities) {
+                    if (entity.subjectCategory.isNotBlank()) {
+                        map[entity.groupKey] = entity.subjectCategory
+                    }
+                }
+                _subjectCategories.value = map
+            }
+        }
+    }
+
+    /**
+     * Independently persists resolved subject classifications for all known courses into
+     * `course_subject_categories`. Never overwrites existing persisted manual or prior stable
+     * mappings, ensuring classifications survive refreshes, re-imports, and restarts.
+     */
+    suspend fun syncAutoSubjectCategories(courses: List<CourseItem>) = withContext(Dispatchers.IO) {
+        if (courses.isEmpty()) return@withContext
+        runCatching {
+            val existing = subjectDao.getAll().associateBy { it.groupKey }
+            val toInsert = mutableListOf<CourseSubjectCategoryEntity>()
+            val seenGroups = HashSet<String>()
+            val now = System.currentTimeMillis()
+            for (course in courses) {
+                val gk = CourseBackgroundIdentity.groupKey(course)
+                if (!seenGroups.add(gk)) continue
+                val existingRow = existing[gk]
+                if (existingRow != null && existingRow.subjectCategory.isNotBlank()) {
+                    // Preserve manual overrides and already-stabilized categories across refreshes
+                    continue
+                }
+                val resolved = CourseSubjectClassifier.resolveCategory(course)
+                toInsert.add(
+                    CourseSubjectCategoryEntity(
+                        groupKey = gk,
+                        subjectCategory = resolved,
+                        isManualOverride = 0,
+                        updatedAt = now
+                    )
+                )
+            }
+            if (toInsert.isNotEmpty()) {
+                subjectDao.upsertAll(toInsert)
+            }
+        }
+    }
+
+    /** Manually overrides a course group's persisted subject classification. */
+    suspend fun updateSubjectCategory(course: CourseItem, subjectCategory: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val clean = subjectCategory.trim().ifBlank { CourseSubjectClassifier.resolveCategory(course) }
+                val gk = CourseBackgroundIdentity.groupKey(course)
+                subjectDao.upsert(
+                    CourseSubjectCategoryEntity(
+                        groupKey = gk,
+                        subjectCategory = clean,
+                        isManualOverride = 1,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                notifyScheduleWidgetsImmediately()
+            }
+        }
+
+    private fun resolveTargetKey(course: CourseItem, applyScope: CourseBackgroundScope): String = when (applyScope) {
+        CourseBackgroundScope.INSTANCE -> CourseBackgroundIdentity.instanceKey(course)
+        CourseBackgroundScope.GROUP -> CourseBackgroundIdentity.groupKey(course)
+        CourseBackgroundScope.SUBJECT -> CourseBackgroundIdentity.subjectKey(course, _subjectCategories.value)
+    }
+
+    private suspend fun clearLowerOverridesForScope(
+        course: CourseItem,
+        applyScope: CourseBackgroundScope,
+        preservedFileName: String?,
+        oldFilesOut: MutableSet<String>
+    ) {
+        val instKey = CourseBackgroundIdentity.instanceKey(course)
+        val grpKey = CourseBackgroundIdentity.groupKey(course)
+        when (applyScope) {
+            CourseBackgroundScope.INSTANCE -> Unit
+            CourseBackgroundScope.GROUP -> {
+                dao.getByTargetKey(instKey)?.imageFileName
+                    ?.takeIf { it != preservedFileName }
+                    ?.let { oldFilesOut.add(it) }
+                dao.deleteByTargetKey(instKey)
+            }
+            CourseBackgroundScope.SUBJECT -> {
+                dao.getByTargetKey(instKey)?.imageFileName
+                    ?.takeIf { it != preservedFileName }
+                    ?.let { oldFilesOut.add(it) }
+                dao.getByTargetKey(grpKey)?.imageFileName
+                    ?.takeIf { it != preservedFileName }
+                    ?.let { oldFilesOut.add(it) }
+                dao.deleteByTargetKey(instKey)
+                dao.deleteByTargetKey(grpKey)
             }
         }
     }
@@ -64,16 +171,11 @@ class CourseBackgroundRepository private constructor(context: Context) {
         runCatching {
             val normalizedHex = CoursePalette.normalizeHex(colorHex)
                 ?: throw IllegalArgumentException("无效的颜色值：$colorHex")
-            val instKey = CourseBackgroundIdentity.instanceKey(course)
-            val grpKey = CourseBackgroundIdentity.groupKey(course)
-            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+            val targetKey = resolveTargetKey(course, applyScope)
 
             val oldFiles = mutableSetOf<String>()
             dao.getByTargetKey(targetKey)?.imageFileName?.let { oldFiles.add(it) }
-            if (applyScope == CourseBackgroundScope.GROUP) {
-                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
-                dao.deleteByTargetKey(instKey)
-            }
+            clearLowerOverridesForScope(course, applyScope, preservedFileName = null, oldFilesOut = oldFiles)
 
             val config = CourseBlockBackground(
                 targetKey = targetKey,
@@ -111,9 +213,7 @@ class CourseBackgroundRepository private constructor(context: Context) {
         widgetHighVariance: Boolean? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val instKey = CourseBackgroundIdentity.instanceKey(course)
-            val grpKey = CourseBackgroundIdentity.groupKey(course)
-            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+            val targetKey = resolveTargetKey(course, applyScope)
 
             val normMainCrop = cropParams.normalized()
             val savedFileName: String
@@ -171,12 +271,7 @@ class CourseBackgroundRepository private constructor(context: Context) {
                 ?.takeIf { it != savedFileName }
                 ?.let { oldFiles.add(it) }
 
-            if (applyScope == CourseBackgroundScope.GROUP) {
-                dao.getByTargetKey(instKey)?.imageFileName
-                    ?.takeIf { it != savedFileName }
-                    ?.let { oldFiles.add(it) }
-                dao.deleteByTargetKey(instKey)
-            }
+            clearLowerOverridesForScope(course, applyScope, preservedFileName = savedFileName, oldFilesOut = oldFiles)
 
             val config = CourseBlockBackground(
                 targetKey = targetKey,
@@ -219,9 +314,7 @@ class CourseBackgroundRepository private constructor(context: Context) {
         widgetHighVariance: Boolean? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val instKey = CourseBackgroundIdentity.instanceKey(course)
-            val grpKey = CourseBackgroundIdentity.groupKey(course)
-            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+            val targetKey = resolveTargetKey(course, applyScope)
 
             val savedFileName: String
             val meanLum: Float
@@ -243,12 +336,7 @@ class CourseBackgroundRepository private constructor(context: Context) {
                 ?.takeIf { it != savedFileName }
                 ?.let { oldFiles.add(it) }
 
-            if (applyScope == CourseBackgroundScope.GROUP) {
-                dao.getByTargetKey(instKey)?.imageFileName
-                    ?.takeIf { it != savedFileName }
-                    ?.let { oldFiles.add(it) }
-                dao.deleteByTargetKey(instKey)
-            }
+            clearLowerOverridesForScope(course, applyScope, preservedFileName = savedFileName, oldFilesOut = oldFiles)
 
             val config = CourseBlockBackground(
                 targetKey = targetKey,
@@ -281,31 +369,61 @@ class CourseBackgroundRepository private constructor(context: Context) {
         runCatching {
             val instKey = CourseBackgroundIdentity.instanceKey(course)
             val grpKey = CourseBackgroundIdentity.groupKey(course)
+            val subjKey = CourseBackgroundIdentity.subjectKey(course, _subjectCategories.value)
             val oldFiles = mutableSetOf<String>()
 
-            if (applyScope == CourseBackgroundScope.INSTANCE) {
-                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
-                val groupExists = dao.getByTargetKey(grpKey)
-                    ?.let { CourseBackgroundMode.fromWire(it.mode) != CourseBackgroundMode.DEFAULT }
-                    ?: false
-                if (groupExists) {
-                    dao.upsert(
-                        CourseBlockBackground(
-                            targetKey = instKey,
-                            scope = CourseBackgroundScope.INSTANCE,
-                            mode = CourseBackgroundMode.DEFAULT,
-                            syncToWidget = false,
-                            updatedAt = System.currentTimeMillis()
-                        ).toEntity()
-                    )
-                } else {
+            when (applyScope) {
+                CourseBackgroundScope.INSTANCE -> {
+                    dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                    val groupExists = dao.getByTargetKey(grpKey)
+                        ?.let { CourseBackgroundMode.fromWire(it.mode) != CourseBackgroundMode.DEFAULT }
+                        ?: false
+                    val subjectExists = dao.getByTargetKey(subjKey)
+                        ?.let { CourseBackgroundMode.fromWire(it.mode) != CourseBackgroundMode.DEFAULT }
+                        ?: false
+                    if (groupExists || subjectExists) {
+                        dao.upsert(
+                            CourseBlockBackground(
+                                targetKey = instKey,
+                                scope = CourseBackgroundScope.INSTANCE,
+                                mode = CourseBackgroundMode.DEFAULT,
+                                syncToWidget = false,
+                                updatedAt = System.currentTimeMillis()
+                            ).toEntity()
+                        )
+                    } else {
+                        dao.deleteByTargetKey(instKey)
+                    }
+                }
+                CourseBackgroundScope.GROUP -> {
+                    dao.getByTargetKey(grpKey)?.imageFileName?.let { oldFiles.add(it) }
+                    dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                    dao.deleteByTargetKey(instKey)
+                    val subjectExists = dao.getByTargetKey(subjKey)
+                        ?.let { CourseBackgroundMode.fromWire(it.mode) != CourseBackgroundMode.DEFAULT }
+                        ?: false
+                    if (subjectExists) {
+                        dao.upsert(
+                            CourseBlockBackground(
+                                targetKey = grpKey,
+                                scope = CourseBackgroundScope.GROUP,
+                                mode = CourseBackgroundMode.DEFAULT,
+                                syncToWidget = false,
+                                updatedAt = System.currentTimeMillis()
+                            ).toEntity()
+                        )
+                    } else {
+                        dao.deleteByTargetKey(grpKey)
+                    }
+                }
+                CourseBackgroundScope.SUBJECT -> {
+                    dao.getByTargetKey(subjKey)?.imageFileName?.let { oldFiles.add(it) }
+                    dao.getByTargetKey(grpKey)?.imageFileName?.let { oldFiles.add(it) }
+                    dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                    dao.deleteByTargetKey(subjKey)
+                    dao.deleteByTargetKey(grpKey)
                     dao.deleteByTargetKey(instKey)
                 }
-            } else {
-                dao.getByTargetKey(grpKey)?.imageFileName?.let { oldFiles.add(it) }
-                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
-                dao.deleteByTargetKey(grpKey)
-                dao.deleteByTargetKey(instKey)
             }
 
             cleanupUnreferencedImages(oldFiles)

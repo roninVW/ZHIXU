@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
 import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
 import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
@@ -84,6 +85,7 @@ fun TraditionalScheduleView(
     dockBottomPadding: Dp,
     hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+    subjectCategories: Map<String, String> = emptyMap(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
@@ -223,7 +225,12 @@ fun TraditionalScheduleView(
                     TraditionalScheduleItemCard(
                         occurrence = occurrence,
                         palette = state.resolveColorStyleFor(occurrence.course, isDark),
-                        customBackground = CourseBackgroundIdentity.resolve(occurrence.course, courseBackgrounds),
+                        customBackground = CourseBackgroundIdentity.resolve(
+                            occurrence.course,
+                            courseBackgrounds,
+                            subjectCategories
+                        ),
+                        subjectCategory = CourseSubjectClassifier.resolveCategory(occurrence.course, subjectCategories),
                         backgroundTransitionEvent = backgroundTransitionEvent,
                         isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
@@ -248,7 +255,12 @@ fun TraditionalScheduleView(
                     TraditionalScheduleItemCard(
                         occurrence = occurrence,
                         palette = state.resolveColorStyleFor(occurrence.course, isDark),
-                        customBackground = CourseBackgroundIdentity.resolve(occurrence.course, courseBackgrounds),
+                        customBackground = CourseBackgroundIdentity.resolve(
+                            occurrence.course,
+                            courseBackgrounds,
+                            subjectCategories
+                        ),
+                        subjectCategory = CourseSubjectClassifier.resolveCategory(occurrence.course, subjectCategories),
                         backgroundTransitionEvent = backgroundTransitionEvent,
                         isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
@@ -273,6 +285,7 @@ private fun TraditionalScheduleItemCard(
     occurrence: DayCourseOccurrence,
     palette: CourseColorStyle,
     customBackground: ResolvedCourseBackground? = null,
+    subjectCategory: String = "",
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     timeConfig: ScheduleTimeConfigState,
@@ -408,7 +421,22 @@ private fun TraditionalScheduleItemCard(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    MiuixTagBadge(text = course.displayTypeName, accent = accentColor)
+                    val effectiveSubject = subjectCategory.ifBlank { CourseSubjectClassifier.resolveCategory(course) }
+                    val showSeparateType = course.displayTypeName != "课程" && course.displayTypeName != "课务类"
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (effectiveSubject.isNotBlank()) {
+                            MiuixTagBadge(text = effectiveSubject, accent = accentColor)
+                        }
+                        if (showSeparateType || effectiveSubject.isBlank()) {
+                            MiuixTagBadge(
+                                text = course.displayTypeName,
+                                accent = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                    }
                 }
 
                 Row(

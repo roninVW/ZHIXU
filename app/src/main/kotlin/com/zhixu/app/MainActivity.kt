@@ -2,7 +2,10 @@ package com.zhixu.app
 
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -36,6 +39,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        configureAdaptiveRefreshRate()
 
         syncViewModel = ViewModelProvider(this)[ScheduleSyncViewModel::class.java]
         val homeworkViewModel = ViewModelProvider(this)[HomeworkViewModel::class.java]
@@ -73,6 +77,42 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLinkIntent(intent)
+    }
+
+    /**
+     * Opts into the display's native high refresh rate (e.g. 90Hz/120Hz) ONLY when supported by
+     * the hardware at the current physical resolution; leaves 60Hz devices untouched.
+     */
+    private fun configureAdaptiveRefreshRate() {
+        runCatching {
+            val activeDisplay: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val currentMode = activeDisplay.mode ?: return
+            val candidates = activeDisplay.supportedModes.map { mode ->
+                DisplayRefreshMode(
+                    modeId = mode.modeId,
+                    physicalWidth = mode.physicalWidth,
+                    physicalHeight = mode.physicalHeight,
+                    refreshRateHz = mode.refreshRate
+                )
+            }
+            val preferred = DisplayRefreshRatePolicy.selectPreferredMode(
+                modes = candidates,
+                currentWidth = currentMode.physicalWidth,
+                currentHeight = currentMode.physicalHeight,
+                currentRefreshRateHz = currentMode.refreshRate
+            ) ?: return
+            val lp: WindowManager.LayoutParams = window.attributes
+            if (lp.preferredDisplayModeId != preferred.modeId) {
+                lp.preferredDisplayModeId = preferred.modeId
+                lp.preferredRefreshRate = preferred.refreshRateHz
+                window.attributes = lp
+            }
+        }
     }
 
     private fun handleDeepLinkIntent(intent: Intent?) {
@@ -126,5 +166,39 @@ class MainActivity : ComponentActivity() {
         const val DESTINATION_HOMEWORK = "homework"
         const val EXTRA_OPEN_COURSE_ID = "extra_open_course_id"
         const val EXTRA_OPEN_TASK_KEY = "extra_open_task_key"
+    }
+}
+
+data class DisplayRefreshMode(
+    val modeId: Int,
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val refreshRateHz: Float
+)
+
+/**
+ * Pure refresh-rate mode selector: picks the highest refresh mode matching the current physical
+ * resolution up to 120Hz (never forcing high refresh on 60Hz displays and never altering resolution).
+ */
+object DisplayRefreshRatePolicy {
+    const val TARGET_MAX_REFRESH_HZ: Float = 120.5f
+
+    fun selectPreferredMode(
+        modes: List<DisplayRefreshMode>,
+        currentWidth: Int,
+        currentHeight: Int,
+        currentRefreshRateHz: Float
+    ): DisplayRefreshMode? {
+        val sameRes = modes.filter {
+            it.physicalWidth == currentWidth &&
+                it.physicalHeight == currentHeight &&
+                it.refreshRateHz <= TARGET_MAX_REFRESH_HZ
+        }
+        val best = sameRes.maxByOrNull { it.refreshRateHz } ?: return null
+        return if (best.refreshRateHz > currentRefreshRateHz + 1f && best.refreshRateHz >= 89f) {
+            best
+        } else {
+            null
+        }
     }
 }

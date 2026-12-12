@@ -49,6 +49,7 @@ import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.data.homework.normalizeCourseLinkKey
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
 import com.zhixu.app.data.schedule.background.CourseBackgroundRepository
 import com.zhixu.app.feature.files.DocumentPreviewReaderOverlay
@@ -131,6 +132,7 @@ fun LiquidGlassScaffold(
     val updateScreenState by updateViewModel.state.collectAsState()
     val courseBackgroundRepo = remember(context) { CourseBackgroundRepository.getInstance(context) }
     val courseBackgroundsMap by courseBackgroundRepo.backgrounds.collectAsState()
+    val courseSubjectMap by courseBackgroundRepo.subjectCategories.collectAsState()
     var activeBackgroundTransition by remember { mutableStateOf<CourseBackgroundTransitionEvent?>(null) }
 
     // Automatically release one-shot blur transition & pre-save snapshots once all blocks finish
@@ -247,6 +249,11 @@ fun LiquidGlassScaffold(
     }
 
     val scheduleCoursesSnapshot = syncViewModel.scheduleState.courses.toList()
+    LaunchedEffect(scheduleCoursesSnapshot) {
+        if (scheduleCoursesSnapshot.isNotEmpty()) {
+            courseBackgroundRepo.syncAutoSubjectCategories(scheduleCoursesSnapshot)
+        }
+    }
     val unifiedCourseOptions = remember(scheduleCoursesSnapshot, chaoxingCourseOptions) {
         val byKey = LinkedHashMap<String, CourseAssociationOption>()
         scheduleCoursesSnapshot.forEach { c ->
@@ -398,8 +405,9 @@ fun LiquidGlassScaffold(
                                 scheduleState = syncViewModel.scheduleState,
                                 authStatus = syncState.authStatus,
                                 courseBackgrounds = courseBackgroundsMap,
+                                subjectCategories = courseSubjectMap,
                                 backgroundTransitionEvent = activeBackgroundTransition,
-                                isAppForeground = isAppForeground,
+                                isAppForeground = isAppForeground && !motionController.isMoving,
                                 onOpenAuthSheet = { showAuthHalfSheet = true },
                                 onInspectCourse = { inspectingCourse = it },
                                 onOpenCourseEditor = { editingCourseDraft = it },
@@ -527,7 +535,12 @@ fun LiquidGlassScaffold(
                         timeConfig = syncViewModel.timeConfigState,
                         resolvedColorHex = inspectingCourse?.let { syncViewModel.scheduleState.resolveColorHexFor(it) },
                         isCustomColor = inspectingCourse?.let { syncViewModel.scheduleState.hasUserCustomColor(it.title) } ?: false,
-                        resolvedBackground = inspectingCourse?.let { CourseBackgroundIdentity.resolve(it, courseBackgroundsMap) },
+                        resolvedBackground = inspectingCourse?.let {
+                            CourseBackgroundIdentity.resolve(it, courseBackgroundsMap, courseSubjectMap)
+                        },
+                        resolvedSubjectCategory = inspectingCourse?.let {
+                            CourseSubjectClassifier.resolveCategory(it, courseSubjectMap)
+                        },
                         linkedFiles = linkedFilesForInspecting,
                         imageLoader = homeworkViewModel.imageLoader,
                         onOpenLinkedFile = { file ->
@@ -593,6 +606,7 @@ fun LiquidGlassScaffold(
                             syncViewModel.scheduleState.resolveColorStyleFor(target, appState.isDarkTheme).solidFill
                         },
                         backgroundsMap = courseBackgroundsMap,
+                        subjectCategories = courseSubjectMap,
                         repository = courseBackgroundRepo,
                         onBackgroundTransitionTriggered = { event ->
                             activeBackgroundTransition = event
