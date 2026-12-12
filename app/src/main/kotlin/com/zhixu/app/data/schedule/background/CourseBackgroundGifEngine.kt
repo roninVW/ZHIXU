@@ -547,8 +547,9 @@ fun CourseBlockGifBackdrop(
                             }
                         }
                     } else {
-                        if (geom.hasOutOfBoundsArea && edgeFill != null) {
-                            val extImg = edgeFill.composeImage
+                        val safeEdgeFill = edgeFill?.takeIf { !it.androidBitmap.isRecycled }
+                        if (geom.hasOutOfBoundsArea && safeEdgeFill != null) {
+                            val extImg = safeEdgeFill.composeImage
                             val coverScale = maxOf(
                                 size.width / extImg.width.coerceAtLeast(1).toFloat(),
                                 size.height / extImg.height.coerceAtLeast(1).toFloat()
@@ -560,8 +561,8 @@ fun CourseBlockGifBackdrop(
                                 dstOffset = IntOffset(((size.width - bgW) * 0.5f).roundToInt(), ((size.height - bgH) * 0.5f).roundToInt()),
                                 dstSize = IntSize(bgW, bgH)
                             )
-                            val extW = (geom.displayWidth * (1f + 2f * edgeFill.padFractionX)).roundToInt().coerceAtLeast(1)
-                            val extH = (geom.displayHeight * (1f + 2f * edgeFill.padFractionY)).roundToInt().coerceAtLeast(1)
+                            val extW = (geom.displayWidth * (1f + 2f * safeEdgeFill.padFractionX)).roundToInt().coerceAtLeast(1)
+                            val extH = (geom.displayHeight * (1f + 2f * safeEdgeFill.padFractionY)).roundToInt().coerceAtLeast(1)
                             withTransform({
                                 translate(left = cx, top = cy)
                                 rotate(degrees = geom.rotationDeg, pivot = Offset.Zero)

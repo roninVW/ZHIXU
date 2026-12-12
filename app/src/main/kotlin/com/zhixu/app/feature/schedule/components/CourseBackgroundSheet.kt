@@ -328,6 +328,7 @@ fun CourseBackgroundConfigSheet(
         retainedCourse = course
     }
     val displayCourse = course ?: retainedCourse
+    var saveFailureTick by remember(displayCourse?.id) { mutableIntStateOf(0) }
 
     MiuixHalfSheet(
         show = course != null,
@@ -349,6 +350,7 @@ fun CourseBackgroundConfigSheet(
                 backgroundsMap = backgroundsMap,
                 subjectCategories = subjectCategories,
                 isDark = isDark,
+                saveFailureTick = saveFailureTick,
                 onCancel = onDismiss,
                 onSaveSolid = { applyScope, hex, syncWidget ->
                     val transitionEvent = buildBackgroundTransitionEvent(
@@ -373,6 +375,7 @@ fun CourseBackgroundConfigSheet(
                                 onDismiss()
                             }
                             .onFailure { err ->
+                                saveFailureTick++
                                 Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
                             }
                     }
@@ -412,15 +415,9 @@ fun CourseBackgroundConfigSheet(
                                     onBackgroundTransitionTriggered(transitionEvent)
                                 }
                                 onDismiss()
-                                // Destroy temporary source & cropped bitmaps immediately once background change completes
-                                if (newSourceBmp != null && !newSourceBmp.isRecycled) {
-                                    runCatching { newSourceBmp.recycle() }
-                                }
-                                if (croppedBmp != null && croppedBmp !== newSourceBmp && !croppedBmp.isRecycled) {
-                                    runCatching { croppedBmp.recycle() }
-                                }
                             }
                             .onFailure { err ->
+                                saveFailureTick++
                                 Toast.makeText(context, err.message ?: "保存图片背景失败", Toast.LENGTH_SHORT).show()
                             }
                     }
@@ -460,6 +457,7 @@ fun CourseBackgroundConfigSheet(
                                 onDismiss()
                             }
                             .onFailure { err ->
+                                saveFailureTick++
                                 Toast.makeText(context, err.message ?: "保存 GIF 背景失败", Toast.LENGTH_SHORT).show()
                             }
                     }
@@ -487,6 +485,7 @@ fun CourseBackgroundConfigSheet(
                                 onDismiss()
                             }
                             .onFailure { err ->
+                                saveFailureTick++
                                 Toast.makeText(context, err.message ?: "恢复默认失败", Toast.LENGTH_SHORT).show()
                             }
                     }
@@ -510,6 +509,7 @@ private fun CourseBackgroundConfigContent(
     backgroundsMap: Map<String, CourseBlockBackground>,
     subjectCategories: Map<String, String>,
     isDark: Boolean,
+    saveFailureTick: Int,
     onCancel: () -> Unit,
     onSaveSolid: (CourseBackgroundScope, String, Boolean) -> Unit,
     onSaveImage: (
@@ -685,6 +685,12 @@ private fun CourseBackgroundConfigContent(
     var isSaving by remember(course.id) { mutableStateOf(false) }
     var activeDecodeJob by remember(course.id) { mutableStateOf<Job?>(null) }
 
+    LaunchedEffect(saveFailureTick) {
+        if (saveFailureTick > 0) {
+            isSaving = false
+        }
+    }
+
     LaunchedEffect(existingImageFile, existingIsSharedSource) {
         if (initialImageConfig != null && existingImageBitmap == null && !existingImageFile.isNullOrBlank()) {
             existingImageBitmap = CourseBackgroundImageStore.loadImageBitmapForConfig(context, initialImageConfig)
@@ -714,19 +720,25 @@ private fun CourseBackgroundConfigContent(
             .copy(aspectRatio = widgetAspectRatio)
         when (selectedMode) {
             CourseBackgroundMode.IMAGE -> {
-                val src = draftOriginalSourceBitmap
+                val loadedFromDisk = draftOriginalSourceBitmap == null
+                val src = draftOriginalSourceBitmap?.takeIf { !it.isRecycled }
                     ?: existingImageFile?.takeIf { it.isNotBlank() }?.let {
                         CourseBackgroundImageStore.loadRawBitmapForRecrop(context, it)
                     }
-                if (src != null) {
-                    val (bmp, sampled) = CourseBackgroundImageStore.createWidgetCroppedPreview(src, params)
-                    draftWidgetPreviewBitmap = bmp.asImageBitmap()
-                    if (draftWidgetLuminance == null) {
-                        draftWidgetLuminance = sampled.meanLuminance
-                        draftWidgetHighVariance = sampled.isHighVariance
-                    }
-                    if (src !== draftOriginalSourceBitmap) {
-                        src.recycle()
+                if (src != null && !src.isRecycled) {
+                    try {
+                        val (bmp, sampled) = CourseBackgroundImageStore.createWidgetCroppedPreview(src, params)
+                        draftWidgetPreviewBitmap = bmp.asImageBitmap()
+                        if (draftWidgetLuminance == null) {
+                            draftWidgetLuminance = sampled.meanLuminance
+                            draftWidgetHighVariance = sampled.isHighVariance
+                        }
+                    } catch (_: Throwable) {
+                        // Ignore preview errors gracefully without crashing sheet
+                    } finally {
+                        if (loadedFromDisk && src !== draftOriginalSourceBitmap && !src.isRecycled) {
+                            src.recycle()
+                        }
                     }
                 }
             }
@@ -739,14 +751,21 @@ private fun CourseBackgroundConfigContent(
                         CourseBackgroundGifEngine.decodeStaticFirstFrameForWidget(context, existingGifFile)
                     }
                 }
-                if (frame0 != null) {
-                    val (bmp, sampled) = CourseBackgroundImageStore.createWidgetCroppedPreview(frame0, params)
-                    draftWidgetPreviewBitmap = bmp.asImageBitmap()
-                    if (draftWidgetLuminance == null) {
-                        draftWidgetLuminance = sampled.meanLuminance
-                        draftWidgetHighVariance = sampled.isHighVariance
+                if (frame0 != null && !frame0.isRecycled) {
+                    try {
+                        val (bmp, sampled) = CourseBackgroundImageStore.createWidgetCroppedPreview(frame0, params)
+                        draftWidgetPreviewBitmap = bmp.asImageBitmap()
+                        if (draftWidgetLuminance == null) {
+                            draftWidgetLuminance = sampled.meanLuminance
+                            draftWidgetHighVariance = sampled.isHighVariance
+                        }
+                    } catch (_: Throwable) {
+                        // Ignore preview errors gracefully without crashing sheet
+                    } finally {
+                        if (!frame0.isRecycled) {
+                            frame0.recycle()
+                        }
                     }
-                    frame0.recycle()
                 }
             }
             else -> Unit
@@ -756,29 +775,20 @@ private fun CourseBackgroundConfigContent(
     DisposableEffect(course.id) {
         onDispose {
             activeDecodeJob?.cancel()
-            val shouldRecycleDrafts = !isSaving
-            val toRecycle = LinkedHashSet<Bitmap>()
-            croppingSourceBitmap?.let { toRecycle.add(it) }
-            if (shouldRecycleDrafts) {
-                draftOriginalSourceBitmap?.let { toRecycle.add(it) }
-                draftCroppedBitmap?.let { toRecycle.add(it) }
-            }
+            // Clear all Compose/draft Bitmap references immediately so GC + NativeAllocationRegistry
+            // reclaim native pixel memory safely AFTER RenderThread & sheet exit animations finish
+            // (never synchronously calling Bitmap.recycle() on UI-drawn Bitmaps).
             croppingSourceBitmap = null
             draftOriginalSourceBitmap = null
             draftCroppedBitmap = null
             draftCroppedImageBitmap = null
             draftWidgetPreviewBitmap = null
             draftGif = null
-            toRecycle.forEach { bmp ->
-                if (!bmp.isRecycled) {
-                    runCatching { bmp.recycle() }
-                }
-            }
         }
     }
 
     fun openCropperForMain() {
-        val localSrc = draftOriginalSourceBitmap
+        val localSrc = draftOriginalSourceBitmap?.takeIf { !it.isRecycled }
         val savedFile = existingImageFile
         val seedParams = if (localSrc != null || existingIsSharedSource) {
             draftCropParams
@@ -797,7 +807,7 @@ private fun CourseBackgroundConfigContent(
             cropProgressiveBlur = seedParams.progressiveBlur
             return
         }
-        val fallbackBmp = draftCroppedBitmap
+        val fallbackBmp = draftCroppedBitmap?.takeIf { !it.isRecycled }
         if (fallbackBmp != null) {
             isCroppingGif = false
             activeCropTarget = CropEditTarget.MAIN_PAGE
@@ -867,7 +877,7 @@ private fun CourseBackgroundConfigContent(
         val seed = draftWidgetCropParams ?: CourseBackgroundCropParams(aspectRatio = widgetAspectRatio)
         when (selectedMode) {
             CourseBackgroundMode.IMAGE -> {
-                val localSrc = draftOriginalSourceBitmap
+                val localSrc = draftOriginalSourceBitmap?.takeIf { !it.isRecycled }
                 if (localSrc != null) {
                     isCroppingGif = false
                     activeCropTarget = CropEditTarget.DESKTOP_WIDGET
@@ -1112,7 +1122,7 @@ private fun CourseBackgroundConfigContent(
         },
         label = "CourseBgSheetStageNonlinear"
     ) { inCropStage ->
-        val srcBmp = croppingSourceBitmap
+        val srcBmp = croppingSourceBitmap?.takeIf { !it.isRecycled }
         if (inCropStage && srcBmp != null) {
             val isWidgetCrop = activeCropTarget == CropEditTarget.DESKTOP_WIDGET
             val activeAspectRatio = if (isWidgetCrop) widgetAspectRatio else targetAspectRatio
@@ -1347,50 +1357,61 @@ private fun CourseBackgroundConfigContent(
                             activeDecodeJob?.cancel()
                             activeDecodeJob = coroutineScope.launch {
                                 isDecodingImage = true
-                                val activeKey = if (isCroppingGif) existingGifFile else existingImageFile
-                                if (isWidgetCrop) {
-                                    val (croppedWidget, sampledWidget) =
-                                        CourseBackgroundImageStore.createWidgetCroppedPreview(
+                                try {
+                                    if (srcBmp.isRecycled) {
+                                        Toast.makeText(context, "图片已失效，请重新选择", Toast.LENGTH_SHORT).show()
+                                        croppingSourceBitmap = null
+                                        return@launch
+                                    }
+                                    val activeKey = if (isCroppingGif) existingGifFile else existingImageFile
+                                    if (isWidgetCrop) {
+                                        val (croppedWidget, sampledWidget) =
+                                            CourseBackgroundImageStore.createWidgetCroppedPreview(
+                                                source = srcBmp,
+                                                cropParams = params,
+                                                backdropCacheKey = activeKey
+                                            )
+                                        draftWidgetCropParams = params
+                                        draftWidgetPreviewBitmap = croppedWidget.asImageBitmap()
+                                        draftWidgetLuminance = sampledWidget.meanLuminance
+                                        draftWidgetHighVariance = sampledWidget.isHighVariance
+                                    } else if (isCroppingGif) {
+                                        val (croppedSample, sampledGif) =
+                                            CourseBackgroundImageStore.createCroppedPreview(
+                                                source = srcBmp,
+                                                cropParams = params,
+                                                backdropCacheKey = activeKey
+                                            )
+                                        // Pure offscreen sample bitmap (never passed to Compose UI) -> safe to recycle immediately
+                                        if (!croppedSample.isRecycled) {
+                                            croppedSample.recycle()
+                                        }
+                                        draftGifCropParams = params
+                                        draftGifLuminance = sampledGif.meanLuminance
+                                        draftGifHighVariance = sampledGif.isHighVariance
+                                        didEditGifMainCrop = true
+                                        selectedMode = CourseBackgroundMode.GIF
+                                    } else {
+                                        val (cropped, sampled) = CourseBackgroundImageStore.createCroppedPreview(
                                             source = srcBmp,
                                             cropParams = params,
                                             backdropCacheKey = activeKey
                                         )
-                                    draftWidgetCropParams = params
-                                    draftWidgetPreviewBitmap = croppedWidget.asImageBitmap()
-                                    draftWidgetLuminance = sampledWidget.meanLuminance
-                                    draftWidgetHighVariance = sampledWidget.isHighVariance
-                                } else if (isCroppingGif) {
-                                    val (croppedSample, sampledGif) =
-                                        CourseBackgroundImageStore.createCroppedPreview(
-                                            source = srcBmp,
-                                            cropParams = params,
-                                            backdropCacheKey = activeKey
-                                        )
-                                    croppedSample.recycle()
-                                    draftGifCropParams = params
-                                    draftGifLuminance = sampledGif.meanLuminance
-                                    draftGifHighVariance = sampledGif.isHighVariance
-                                    didEditGifMainCrop = true
-                                    selectedMode = CourseBackgroundMode.GIF
-                                } else {
-                                    val (cropped, sampled) = CourseBackgroundImageStore.createCroppedPreview(
-                                        source = srcBmp,
-                                        cropParams = params,
-                                        backdropCacheKey = activeKey
-                                    )
-                                    draftCroppedBitmap = cropped
-                                    draftCroppedImageBitmap = cropped.asImageBitmap()
-                                    draftLuminance = sampled.meanLuminance
-                                    draftHighVariance = sampled.isHighVariance
-                                    draftCropParams = params
-                                    selectedMode = CourseBackgroundMode.IMAGE
+                                        draftCroppedBitmap = cropped
+                                        draftCroppedImageBitmap = cropped.asImageBitmap()
+                                        draftLuminance = sampled.meanLuminance
+                                        draftHighVariance = sampled.isHighVariance
+                                        draftCropParams = params
+                                        selectedMode = CourseBackgroundMode.IMAGE
+                                    }
+                                    // Drop cropper state reference without synchronously recycling srcBmp so
+                                    // AnimatedContent's 270ms exit transition never draws a recycled Bitmap.
+                                    croppingSourceBitmap = null
+                                } catch (e: Throwable) {
+                                    Toast.makeText(context, e.message ?: "裁剪失败，请重试", Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isDecodingImage = false
                                 }
-                                croppingSourceBitmap = null
-                                // Destroy temporary recrop bitmap immediately if not held as active source/cropped draft
-                                if (srcBmp !== draftOriginalSourceBitmap && srcBmp !== draftCroppedBitmap && !srcBmp.isRecycled) {
-                                    runCatching { srcBmp.recycle() }
-                                }
-                                isDecodingImage = false
                             }
                         },
                         modifier = Modifier.weight(1.15f)
@@ -2651,6 +2672,9 @@ private fun InlineCourseImageCropper(
     progressiveBlur: Boolean = true,
     onTransformChange: (scale: Float, offsetX: Float, offsetY: Float, rotationDeg: Float) -> Unit
 ) {
+    if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+        return
+    }
     val imageBitmap = remember(sourceBitmap) { sourceBitmap.asImageBitmap() }
     val currentScale by rememberUpdatedState(scale)
     val currentOx by rememberUpdatedState(offsetX)
@@ -2708,25 +2732,21 @@ private fun InlineCourseImageCropper(
         var edgeBlurBackdrop by remember(sourceBitmap) { mutableStateOf<ExtendedBlurBackdrop?>(null) }
         DisposableEffect(sourceBitmap) {
             onDispose {
-                val prev = edgeBlurBackdrop
+                // Drop temporary backdrop reference without synchronously recycling it while RenderThread
+                // may still be rasterizing the final frame or AnimatedContent exit transition.
                 edgeBlurBackdrop = null
-                prev?.recycleTemporary()
             }
         }
         LaunchedEffect(sourceBitmap, fillMode, progressiveBlur, spanBucket) {
-            if (progressiveBlur) {
+            if (progressiveBlur && !sourceBitmap.isRecycled) {
                 val next = CourseBackgroundEdgeBlurEngine.buildTemporaryCropperBackdrop(
                     sourceBitmap = sourceBitmap,
                     fillMode = fillMode,
                     gradientSpanScale = spanScale
                 )
-                val prev = edgeBlurBackdrop
                 edgeBlurBackdrop = next
-                prev?.recycleTemporary()
             } else {
-                val prev = edgeBlurBackdrop
                 edgeBlurBackdrop = null
-                prev?.recycleTemporary()
             }
         }
 
@@ -2782,6 +2802,9 @@ private fun InlineCourseImageCropper(
                 }
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
+                if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+                    return@Canvas
+                }
                 val geom = CourseBackgroundMath.computeFreeRotatedCropGeometry(
                     sourceWidth = sourceBitmap.width,
                     sourceHeight = sourceBitmap.height,
@@ -2844,8 +2867,8 @@ private fun InlineCourseImageCropper(
                         }
                     }
                 } else {
-                    // Layer 1: Live cached progressive Gaussian blur over active tiling base (REPEAT or MIRROR)
-                    val blurBg = edgeBlurBackdrop
+                    // Layer 1: Live temporary progressive Gaussian blur over active tiling base (REPEAT or MIRROR)
+                    val blurBg = edgeBlurBackdrop?.takeIf { !it.androidBitmap.isRecycled }
                     if (blurBg != null) {
                         val extImg = blurBg.composeImage
                         val stageCoverScale = maxOf(
@@ -3040,7 +3063,11 @@ private fun WidgetSlotBackgroundPreview(
         if (scrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR && widgetBitmap != null) {
             progressiveBlurPreview = withContext(Dispatchers.Default) {
                 runCatching {
-                    val copy = widgetBitmap.asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, true)
+                    val srcAndroid = widgetBitmap.asAndroidBitmap()
+                    if (srcAndroid.isRecycled || srcAndroid.width <= 0 || srcAndroid.height <= 0) {
+                        return@runCatching null
+                    }
+                    val copy = srcAndroid.copy(Bitmap.Config.ARGB_8888, true) ?: return@runCatching null
                     CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurToBitmap(
                         bitmap = copy,
                         meanLuminance = meanLuminance,
@@ -3068,9 +3095,15 @@ private fun WidgetSlotBackgroundPreview(
         } else {
             widgetBitmap
         }
-        if (displayedBitmap != null) {
+        val safeDisplayedBitmap = displayedBitmap?.takeIf { img ->
+            runCatching {
+                val bmp = img.asAndroidBitmap()
+                !bmp.isRecycled && bmp.width > 0 && bmp.height > 0
+            }.getOrDefault(false)
+        }
+        if (safeDisplayedBitmap != null) {
             Image(
-                bitmap = displayedBitmap,
+                bitmap = safeDisplayedBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

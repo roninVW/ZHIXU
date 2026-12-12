@@ -54,9 +54,37 @@ object CourseBackgroundImageStore {
 
     private const val TAG = "CourseBackgroundImg"
     private const val DIR_NAME = "course_backgrounds"
-    private const val MAX_PREVIEW_EDGE_PX = 2048
+    private const val MAX_PREVIEW_EDGE_PX = 1440
     private const val MAX_SAVED_EDGE_PX = 1080
     private const val JPEG_QUALITY = 92
+
+    /** Safe bounded file decoder preventing OOM on unexpectedly huge images stored on disk. */
+    private fun decodeBoundedFile(file: File, maxEdgePx: Int): Bitmap? {
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+        var sample = 1
+        while (max(rawW / sample, rawH / sample) > maxEdgePx * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return try {
+            val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+            downscaleIfNeeded(decoded, maxEdgePx, recycleSource = true)
+        } catch (_: OutOfMemoryError) {
+            opts.inSampleSize = (sample * 2).coerceAtLeast(2)
+            runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to decode bounded file: ${file.name}", e)
+            null
+        }
+    }
 
     // Memory-bounded 24 MB LRU cache (measured in KB) for full-resolution density-matched course backgrounds
     private val memoryCache = object : LruCache<String, ImageBitmap>(24 * 1024) {
@@ -129,10 +157,7 @@ object CourseBackgroundImageStore {
                 return@withContext null
             }
             try {
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@withContext null
+                val bmp = decodeBoundedFile(file, MAX_SAVED_EDGE_PX) ?: return@withContext null
                 val imageBitmap = bmp.asImageBitmap()
                 memoryCache.put(fileName, imageBitmap)
                 imageBitmap
@@ -166,10 +191,7 @@ object CourseBackgroundImageStore {
                 return@withContext null
             }
             try {
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                }
-                val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@withContext null
+                val raw = decodeBoundedFile(file, MAX_PREVIEW_EDGE_PX) ?: return@withContext null
                 try {
                     val cropped = renderCroppedBitmapSync(
                         source = raw,
@@ -181,7 +203,9 @@ object CourseBackgroundImageStore {
                     memoryCache.put(key, imageBitmap)
                     imageBitmap
                 } finally {
-                    raw.recycle()
+                    if (!raw.isRecycled) {
+                        raw.recycle()
+                    }
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed to decode & crop shared course background image: $fname", e)
@@ -190,17 +214,11 @@ object CourseBackgroundImageStore {
         }
     }
 
-    /** Decodes an existing saved background as a mutable/read-only [Bitmap] for re-cropping. */
+    /** Decodes an existing saved background as a memory-bounded [Bitmap] for re-cropping. */
     suspend fun loadRawBitmapForRecrop(context: Context, fileName: String): Bitmap? =
         withContext(Dispatchers.IO) {
             val file = fileForName(context, fileName)
-            if (!file.exists() || !file.isFile) return@withContext null
-            try {
-                BitmapFactory.decodeFile(file.absolutePath)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed to decode existing background for re-crop: $fileName", e)
-                null
-            }
+            decodeBoundedFile(file, MAX_PREVIEW_EDGE_PX)
         }
 
     /**
@@ -213,8 +231,8 @@ object CourseBackgroundImageStore {
         maxDimPx: Int = MAX_PREVIEW_EDGE_PX
     ): Bitmap? = withContext(Dispatchers.IO) {
         val resolver = context.applicationContext.contentResolver
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        fun attempt(limitPx: Int): Bitmap? {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val source = ImageDecoder.createSource(resolver, uri)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                     decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -222,8 +240,8 @@ object CourseBackgroundImageStore {
                     val srcW = info.size.width.coerceAtLeast(1)
                     val srcH = info.size.height.coerceAtLeast(1)
                     val maxEdge = max(srcW, srcH)
-                    if (maxEdge > maxDimPx) {
-                        val ratio = maxDimPx.toFloat() / maxEdge.toFloat()
+                    if (maxEdge > limitPx) {
+                        val ratio = limitPx.toFloat() / maxEdge.toFloat()
                         decoder.setTargetSize(
                             (srcW * ratio).toInt().coerceAtLeast(1),
                             (srcH * ratio).toInt().coerceAtLeast(1)
@@ -233,10 +251,11 @@ object CourseBackgroundImageStore {
             } else {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
                 val srcW = bounds.outWidth.coerceAtLeast(1)
                 val srcH = bounds.outHeight.coerceAtLeast(1)
                 var sample = 1
-                while (max(srcW / sample, srcH / sample) > maxDimPx * 2) {
+                while (max(srcW / sample, srcH / sample) > limitPx * 2) {
                     sample *= 2
                 }
                 val decodeOpts = BitmapFactory.Options().apply {
@@ -245,9 +264,15 @@ object CourseBackgroundImageStore {
                 }
                 val raw = resolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, decodeOpts)
-                } ?: return@withContext null
-                downscaleIfNeeded(raw, maxDimPx)
+                } ?: return null
+                downscaleIfNeeded(raw, limitPx, recycleSource = true)
             }
+        }
+
+        try {
+            attempt(maxDimPx)
+        } catch (_: OutOfMemoryError) {
+            runCatching { attempt((maxDimPx / 2).coerceAtLeast(512)) }.getOrNull()
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to decode gallery image uri=$uri", e)
             null
@@ -264,30 +289,45 @@ object CourseBackgroundImageStore {
         maxEdgePx: Int = MAX_SAVED_EDGE_PX,
         backdropCacheKey: String? = null
     ): Bitmap {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+            throw IllegalStateException("原图不可用或已回收，请重新选择图片")
+        }
         val safeParams = cropParams.normalized()
         val safeAspect = safeParams.aspectRatio
 
-        val outW: Int
-        val outH: Int
-        if (safeAspect >= 1f) {
-            outW = maxEdgePx
-            outH = (maxEdgePx / safeAspect).toInt().coerceAtLeast(64)
-        } else {
-            outH = maxEdgePx
-            outW = (maxEdgePx * safeAspect).toInt().coerceAtLeast(64)
+        fun allocateAndDraw(edgeLimit: Int): Bitmap {
+            val outW: Int
+            val outH: Int
+            if (safeAspect >= 1f) {
+                outW = edgeLimit
+                outH = (edgeLimit / safeAspect).toInt().coerceAtLeast(64)
+            } else {
+                outH = edgeLimit
+                outW = (edgeLimit * safeAspect).toInt().coerceAtLeast(64)
+            }
+            val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(output)
+                CourseBackgroundEdgeBlurEngine.drawCroppedWithSmartEdgeBlur(
+                    canvas = canvas,
+                    source = source,
+                    cropParams = safeParams,
+                    outWidth = outW,
+                    outHeight = outH,
+                    backdropCacheKey = backdropCacheKey
+                )
+                return output
+            } catch (t: Throwable) {
+                if (!output.isRecycled) output.recycle()
+                throw t
+            }
         }
 
-        val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        CourseBackgroundEdgeBlurEngine.drawCroppedWithSmartEdgeBlur(
-            canvas = canvas,
-            source = source,
-            cropParams = safeParams,
-            outWidth = outW,
-            outHeight = outH,
-            backdropCacheKey = backdropCacheKey
-        )
-        return output
+        return try {
+            allocateAndDraw(maxEdgePx)
+        } catch (_: OutOfMemoryError) {
+            allocateAndDraw((maxEdgePx / 2).coerceAtLeast(360))
+        }
     }
 
     /**
@@ -340,40 +380,47 @@ object CourseBackgroundImageStore {
         mainCropParams: CourseBackgroundCropParams,
         preCroppedMainBitmap: Bitmap? = null
     ): CroppedBackgroundSaveResult = withContext(Dispatchers.IO) {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+            throw IllegalStateException("所选原图已失效，请重新选择图片")
+        }
         val dir = backgroundDir(context)
         val fileName = "src_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.jpg"
         val tmpFile = File(dir, "$fileName.tmp")
         val targetFile = File(dir, fileName)
 
         val boundedSource = downscaleIfNeeded(sourceBitmap, MAX_PREVIEW_EDGE_PX)
-        FileOutputStream(tmpFile).use { fos ->
-            if (!boundedSource.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) {
-                throw IllegalStateException("Failed to compress shared source course background JPEG")
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                if (!boundedSource.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) {
+                    throw IllegalStateException("Failed to compress shared source course background JPEG")
+                }
+                fos.flush()
             }
-            fos.flush()
-        }
-        if (targetFile.exists()) {
-            targetFile.delete()
-        }
-        if (!tmpFile.renameTo(targetFile)) {
-            tmpFile.copyTo(targetFile, overwrite = true)
-            tmpFile.delete()
-        }
-        if (boundedSource !== sourceBitmap) {
-            boundedSource.recycle()
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } finally {
+            if (boundedSource !== sourceBitmap && !boundedSource.isRecycled) {
+                boundedSource.recycle()
+            }
         }
 
         val normCrop = mainCropParams.normalized()
-        val croppedForCache = if (preCroppedMainBitmap != null && !preCroppedMainBitmap.isRecycled) {
-            preCroppedMainBitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val copiedPreCropped = if (preCroppedMainBitmap != null && !preCroppedMainBitmap.isRecycled) {
+            runCatching { preCroppedMainBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
         } else {
-            renderCroppedBitmapSync(
-                source = sourceBitmap,
-                cropParams = normCrop,
-                maxEdgePx = targetMainOutputMaxEdgePx(context),
-                backdropCacheKey = fileName
-            )
+            null
         }
+        val croppedForCache = copiedPreCropped ?: renderCroppedBitmapSync(
+            source = sourceBitmap,
+            cropParams = normCrop,
+            maxEdgePx = targetMainOutputMaxEdgePx(context),
+            backdropCacheKey = fileName
+        )
         val sampled = sampleBitmapLuminance(croppedForCache)
         val cachedImage = croppedForCache.asImageBitmap()
         memoryCache.put("$fileName|main|${normCrop.cacheKey}", cachedImage)
@@ -405,6 +452,9 @@ object CourseBackgroundImageStore {
         context: Context,
         croppedBitmap: Bitmap
     ): CroppedBackgroundSaveResult = withContext(Dispatchers.IO) {
+        if (croppedBitmap.isRecycled || croppedBitmap.width <= 0 || croppedBitmap.height <= 0) {
+            throw IllegalStateException("裁剪图片已失效，请重新裁剪")
+        }
         val dir = backgroundDir(context)
         val fileName = "bg_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.jpg"
         val tmpFile = File(dir, "$fileName.tmp")
@@ -413,28 +463,39 @@ object CourseBackgroundImageStore {
         val finalBmp = downscaleIfNeeded(croppedBitmap, MAX_SAVED_EDGE_PX)
         val sampled = sampleBitmapLuminance(finalBmp)
 
-        FileOutputStream(tmpFile).use { fos ->
-            if (!finalBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) {
-                throw IllegalStateException("Failed to compress course background JPEG")
+        try {
+            FileOutputStream(tmpFile).use { fos ->
+                if (!finalBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, fos)) {
+                    throw IllegalStateException("Failed to compress course background JPEG")
+                }
+                fos.flush()
             }
-            fos.flush()
-        }
-        if (targetFile.exists()) {
-            targetFile.delete()
-        }
-        if (!tmpFile.renameTo(targetFile)) {
-            tmpFile.copyTo(targetFile, overwrite = true)
-            tmpFile.delete()
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (t: Throwable) {
+            if (finalBmp !== croppedBitmap && !finalBmp.isRecycled) {
+                finalBmp.recycle()
+            }
+            throw t
         }
 
         // Decode fresh immutable bitmap copy for safe LRU caching independent of UI preview lifecycle
-        val cachedBmp = BitmapFactory.decodeFile(targetFile.absolutePath)?.asImageBitmap()
-            ?: finalBmp.asImageBitmap()
-        memoryCache.put(fileName, cachedBmp)
-
-        if (finalBmp !== croppedBitmap) {
-            finalBmp.recycle()
+        val decodedCopy = decodeBoundedFile(targetFile, MAX_SAVED_EDGE_PX)
+        val cachedBmp = if (decodedCopy != null) {
+            if (finalBmp !== croppedBitmap && !finalBmp.isRecycled) {
+                finalBmp.recycle()
+            }
+            decodedCopy.asImageBitmap()
+        } else {
+            // Keep finalBmp unrecycled when it backs the cached ImageBitmap directly
+            finalBmp.asImageBitmap()
         }
+        memoryCache.put(fileName, cachedBmp)
 
         CroppedBackgroundSaveResult(
             fileName = fileName,
@@ -513,67 +574,76 @@ object CourseBackgroundImageStore {
             }
             CourseBackgroundMode.IMAGE -> {
                 val file = fileForName(context, fileName)
-                if (!file.exists() || !file.isFile || file.length() <= 0L) return null
-                runCatching {
-                    val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-                    BitmapFactory.decodeFile(file.absolutePath, opts)
-                }.getOrNull() ?: return null
+                decodeBoundedFile(file, MAX_SAVED_EDGE_PX) ?: return null
             }
             else -> return null
         }
 
-        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
+        var output: Bitmap? = null
+        return try {
+            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            output = outBmp
+            val canvas = Canvas(outBmp)
 
-        // Preserve exact crop aspect ratio without stretching; extra width/height uses existing fillMode
-        CourseBackgroundEdgeBlurEngine.drawCroppedWithSmartEdgeBlur(
-            canvas = canvas,
-            source = sourceBmp,
-            cropParams = widgetCrop,
-            outWidth = w,
-            outHeight = h,
-            backdropCacheKey = fileName,
-            preserveCropAspect = hasExplicitWidgetCrop
-        )
+            // Preserve exact crop aspect ratio without stretching; extra width/height uses existing fillMode
+            CourseBackgroundEdgeBlurEngine.drawCroppedWithSmartEdgeBlur(
+                canvas = canvas,
+                source = sourceBmp,
+                cropParams = widgetCrop,
+                outWidth = w,
+                outHeight = h,
+                backdropCacheKey = fileName,
+                preserveCropAspect = hasExplicitWidgetCrop
+            )
 
-        // Apply selected left-to-right text readability scrim strictly to background bitmap
-        when (textScrimMode) {
-            WidgetTextScrimMode.GRADIENT_ALPHA -> {
-                val scrimSpec = CourseBackgroundMath.widgetHorizontalScrimSpec(
-                    meanLuminance = config.effectiveWidgetLuminance,
-                    isHighVariance = config.effectiveWidgetHighVariance
-                )
-                val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    shader = LinearGradient(
-                        0f,
-                        0f,
-                        w.toFloat(),
-                        0f,
-                        scrimSpec.stopColors.map { it.toArgb() }.toIntArray(),
-                        scrimSpec.stopPositions.toFloatArray(),
-                        Shader.TileMode.CLAMP
+            // Apply selected left-to-right text readability scrim strictly to background bitmap
+            when (textScrimMode) {
+                WidgetTextScrimMode.GRADIENT_ALPHA -> {
+                    val scrimSpec = CourseBackgroundMath.widgetHorizontalScrimSpec(
+                        meanLuminance = config.effectiveWidgetLuminance,
+                        isHighVariance = config.effectiveWidgetHighVariance
+                    )
+                    val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        shader = LinearGradient(
+                            0f,
+                            0f,
+                            w.toFloat(),
+                            0f,
+                            scrimSpec.stopColors.map { it.toArgb() }.toIntArray(),
+                            scrimSpec.stopPositions.toFloatArray(),
+                            Shader.TileMode.CLAMP
+                        )
+                    }
+                    canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
+                }
+                WidgetTextScrimMode.PROGRESSIVE_BLUR -> {
+                    CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurToBitmap(
+                        bitmap = outBmp,
+                        meanLuminance = config.effectiveWidgetLuminance,
+                        isHighVariance = config.effectiveWidgetHighVariance,
+                        widthFraction = safeBlurWidth
                     )
                 }
-                canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
             }
-            WidgetTextScrimMode.PROGRESSIVE_BLUR -> {
-                CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurToBitmap(
-                    bitmap = output,
-                    meanLuminance = config.effectiveWidgetLuminance,
-                    isHighVariance = config.effectiveWidgetHighVariance,
-                    widthFraction = safeBlurWidth
-                )
-            }
-        }
 
-        // Unified full-card darkening + grayscale desaturation for ended custom-background widget courses
-        // (keeps background texture & composition clearly recognizable while communicating ended state)
-        if (isEnded) {
-            CourseBackgroundEdgeBlurEngine.applyEndedDimDesaturateToBitmap(output)
+            // Unified full-card darkening + grayscale desaturation for ended custom-background widget courses
+            // (keeps background texture & composition clearly recognizable while communicating ended state)
+            if (isEnded) {
+                CourseBackgroundEdgeBlurEngine.applyEndedDimDesaturateToBitmap(outBmp)
+            }
+            widgetSlotCache.put(cacheKey, outBmp)
+            outBmp
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to render widget slot bitmap: $fileName", e)
+            if (output != null && !output.isRecycled) {
+                output.recycle()
+            }
+            null
+        } finally {
+            if (!sourceBmp.isRecycled) {
+                sourceBmp.recycle()
+            }
         }
-        sourceBmp.recycle()
-        widgetSlotCache.put(cacheKey, output)
-        return output
     }
 
     /**
@@ -581,6 +651,9 @@ object CourseBackgroundImageStore {
      * course card so adaptive text ink & left-to-right gradient scrim match what sits behind text.
      */
     fun sampleWidgetLeftZoneLuminance(bitmap: Bitmap): SampledImageLuminance {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return SampledImageLuminance(0.35f, false)
+        }
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
         val cols = 16
@@ -616,6 +689,9 @@ object CourseBackgroundImageStore {
      * render) to compute perceptual mean luminance and luminance variance.
      */
     fun sampleBitmapLuminance(bitmap: Bitmap): SampledImageLuminance {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return SampledImageLuminance(0.35f, false)
+        }
         val w = bitmap.width.coerceAtLeast(1)
         val h = bitmap.height.coerceAtLeast(1)
         val cols = 16
@@ -647,12 +723,25 @@ object CourseBackgroundImageStore {
         )
     }
 
-    private fun downscaleIfNeeded(src: Bitmap, maxEdgePx: Int): Bitmap {
+    private fun downscaleIfNeeded(
+        src: Bitmap,
+        maxEdgePx: Int,
+        recycleSource: Boolean = false
+    ): Bitmap {
+        if (src.isRecycled) return src
         val maxEdge = max(src.width, src.height)
         if (maxEdge <= maxEdgePx) return src
         val ratio = maxEdgePx.toFloat() / maxEdge.toFloat()
         val dstW = (src.width * ratio).toInt().coerceAtLeast(1)
         val dstH = (src.height * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(src, dstW, dstH, true)
+        return try {
+            val scaled = Bitmap.createScaledBitmap(src, dstW, dstH, true)
+            if (recycleSource && scaled !== src && !src.isRecycled) {
+                src.recycle()
+            }
+            scaled
+        } catch (_: OutOfMemoryError) {
+            src
+        }
     }
 }

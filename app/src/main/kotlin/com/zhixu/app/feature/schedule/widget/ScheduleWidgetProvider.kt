@@ -1070,7 +1070,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
                     views.setViewVisibility(slot.containerId, View.VISIBLE)
 
-                    if (customWidgetBitmap != null && syncedBg != null) {
+                    if (customWidgetBitmap != null && !customWidgetBitmap.isRecycled && syncedBg != null) {
                         val adaptive = if (isEnded) {
                             CourseBackgroundMath.endedWidgetForegroundStyle()
                         } else {

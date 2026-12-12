@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -318,6 +319,13 @@ fun CourseBlockImageBackdrop(
     adaptiveStyle: AdaptiveBlockTextStyle,
     modifier: Modifier = Modifier
 ) {
+    val isUsable = remember(imageBitmap) {
+        runCatching {
+            val bmp = imageBitmap.asAndroidBitmap()
+            !bmp.isRecycled && bmp.width > 0 && bmp.height > 0
+        }.getOrDefault(false)
+    }
+    if (!isUsable) return
     Box(modifier = modifier) {
         Image(
             bitmap = imageBitmap,
@@ -435,7 +443,12 @@ fun CourseBlockBlurTransitionSurface(
                     .fillMaxSize()
                     .background(previousSnapshot.solidColor)
             )
-            val prevBmp = previousSnapshot.imageBitmap
+            val prevBmp = previousSnapshot.imageBitmap?.takeIf { img ->
+                runCatching {
+                    val bmp = img.asAndroidBitmap()
+                    !bmp.isRecycled && bmp.width > 0 && bmp.height > 0
+                }.getOrDefault(false)
+            }
             if (prevBmp != null) {
                 val prevStyle = previousSnapshot.imageAdaptiveStyle
                 if (prevStyle != null) {

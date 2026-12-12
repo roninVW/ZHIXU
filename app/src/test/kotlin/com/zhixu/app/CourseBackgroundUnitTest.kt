@@ -1437,12 +1437,19 @@ class CourseBackgroundUnitTest {
         }
 
         // Temporary cropper extended canvas MUST hold at least 1.5x1.5 of original image dimensions
-        for ((sw, sh) in listOf(600 to 800, 1440 to 1080, 1080 to 1920, 2048 to 2048)) {
+        // AND stay strictly bounded against OOM / GPU texture overflow even on huge or panoramic photos
+        for ((sw, sh) in listOf(600 to 800, 1440 to 1080, 1080 to 1920, 2048 to 2048, 4000 to 3000, 4000 to 400)) {
             val (px, py) = CourseBackgroundEdgeBlurEngine.computeTempCropperPadding(sw, sh)
             val extW = sw + px * 2
             val extH = sh + py * 2
             assertTrue("Temp cropper width ($extW) must be >= 1.5x source ($sw)", extW >= kotlin.math.ceil(sw * 1.5).toInt())
             assertTrue("Temp cropper height ($extH) must be >= 1.5x source ($sh)", extH >= kotlin.math.ceil(sh * 1.5).toInt())
+
+            val plan = CourseBackgroundEdgeBlurEngine.computeSafeTempCropperPlan(sw, sh)
+            assertTrue("Safe plan extW (${plan.extW}) must be >= 1.5x workSrcW (${plan.workSrcW})", plan.extW >= kotlin.math.ceil(plan.workSrcW * 1.5).toInt())
+            assertTrue("Safe plan extH (${plan.extH}) must be >= 1.5x workSrcH (${plan.workSrcH})", plan.extH >= kotlin.math.ceil(plan.workSrcH * 1.5).toInt())
+            assertTrue("Safe plan edge must stay <= 1600px (got ${plan.extW}x${plan.extH})", plan.extW <= 1600 && plan.extH <= 1600)
+            assertTrue("Safe plan total pixels must stay <= 2.1M to prevent OOM (got ${plan.extW.toLong() * plan.extH})", plan.extW.toLong() * plan.extH.toLong() <= 2_100_000L)
         }
 
         val w = 120

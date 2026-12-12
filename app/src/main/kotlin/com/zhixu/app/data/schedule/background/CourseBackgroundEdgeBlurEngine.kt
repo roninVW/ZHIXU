@@ -85,12 +85,104 @@ object CourseBackgroundEdgeBlurEngine {
     /** Minimum multiplier per axis for temporary cropper extended canvases (>= 1.5x width & >= 1.5x height). */
     const val MIN_TEMP_CROP_SCALE_FACTOR: Float = 1.5f
     private const val PREFERRED_TEMP_CROP_PAD_RATIO: Float = 0.50f
-    private const val MAX_TEMP_CROP_CANVAS_EDGE_PX: Int = 3072
+    private const val MAX_TEMP_CROP_CANVAS_EDGE_PX: Int = 1600
+    private const val MAX_TEMP_CROP_TOTAL_PIXELS: Int = 2_000_000
+    private const val MAX_FULL_RES_BLUR_PIXELS: Int = 1_800_000
+
+    /**
+     * Memory-safe plan for the temporary cropper extended backdrop:
+     * - Guarantees `extW >= ceil(workSrcW * 1.5)` and `extH >= ceil(workSrcH * 1.5)` so the cropper
+     *   canvas always spans at least `1.5 × 1.5` of the original image area (`padFraction >= 0.25`).
+     * - Caps the temporary extended canvas to `MAX_TEMP_CROP_CANVAS_EDGE_PX` per edge and
+     *   `MAX_TEMP_CROP_TOTAL_PIXELS` total pixels (~8 MB per working buffer) so large photos NEVER
+     *   trigger `OutOfMemoryError` or `Canvas: trying to draw too large bitmap`.
+     */
+    data class TempCropperBackdropPlan(
+        val workSrcW: Int,
+        val workSrcH: Int,
+        val padX: Int,
+        val padY: Int,
+        val extW: Int,
+        val extH: Int
+    )
+
+    fun computeSafeTempCropperPlan(
+        srcW: Int,
+        srcH: Int,
+        maxCanvasEdgePx: Int = MAX_TEMP_CROP_CANVAS_EDGE_PX,
+        maxTotalPixels: Int = MAX_TEMP_CROP_TOTAL_PIXELS
+    ): TempCropperBackdropPlan {
+        val w = srcW.coerceAtLeast(1)
+        val h = srcH.coerceAtLeast(1)
+        val safeMaxEdge = maxCanvasEdgePx.coerceAtLeast(256)
+        val safeMaxPixels = maxTotalPixels.coerceAtLeast(65_536)
+
+        // Start from 1:1 source size and desired >= 1.5x1.5 padding; scale down ONLY if needed to stay within safe memory/GPU limits
+        val targetPadRatio = PREFERRED_TEMP_CROP_PAD_RATIO
+        val fullFactor = 1f + 2f * targetPadRatio // 2.0x (>= 1.5x)
+        val maxEdgeAtPref = max(w, h) * fullFactor
+        val totalPixelsAtPref = (w.toDouble() * fullFactor) * (h.toDouble() * fullFactor)
+
+        var workScale = 1.0
+        if (maxEdgeAtPref > safeMaxEdge) {
+            workScale = min(workScale, safeMaxEdge.toDouble() / maxEdgeAtPref.toDouble())
+        }
+        if (totalPixelsAtPref > safeMaxPixels) {
+            workScale = min(workScale, kotlin.math.sqrt(safeMaxPixels.toDouble() / totalPixelsAtPref))
+        }
+
+        // Prefer keeping workSrc at 1:1 with tighter padding (>= 1.5x) before scaling down workSrc
+        if (workScale < 1.0) {
+            val minFactor = MIN_TEMP_CROP_SCALE_FACTOR.toDouble()
+            val maxEdgeAtMin = max(w, h) * minFactor
+            val totalAtMin = (w.toDouble() * minFactor) * (h.toDouble() * minFactor)
+            var minScale = 1.0
+            if (maxEdgeAtMin > safeMaxEdge) {
+                minScale = min(minScale, safeMaxEdge.toDouble() / maxEdgeAtMin)
+            }
+            if (totalAtMin > safeMaxPixels) {
+                minScale = min(minScale, kotlin.math.sqrt(safeMaxPixels.toDouble() / totalAtMin))
+            }
+            val workW = (w * minScale).toInt().coerceAtLeast(1)
+            val workH = (h * minScale).toInt().coerceAtLeast(1)
+            val minPadX = kotlin.math.ceil(workW * ((MIN_TEMP_CROP_SCALE_FACTOR - 1f) * 0.5f)).toInt().coerceAtLeast(1)
+            val minPadY = kotlin.math.ceil(workH * ((MIN_TEMP_CROP_SCALE_FACTOR - 1f) * 0.5f)).toInt().coerceAtLeast(1)
+            val prefPadX = (workW * targetPadRatio).roundToInt().coerceAtLeast(minPadX)
+            val prefPadY = (workH * targetPadRatio).roundToInt().coerceAtLeast(minPadY)
+            // Expand padding up to preferred while staying inside edge & pixel budgets
+            val maxPadByEdgeX = ((safeMaxEdge - workW) / 2).coerceAtLeast(minPadX)
+            val maxPadByEdgeY = ((safeMaxEdge - workH) / 2).coerceAtLeast(minPadY)
+            var px = prefPadX.coerceIn(minPadX, maxPadByEdgeX)
+            var py = prefPadY.coerceIn(minPadY, maxPadByEdgeY)
+            if ((workW + px * 2).toLong() * (workH + py * 2).toLong() > safeMaxPixels.toLong()) {
+                px = minPadX
+                py = minPadY
+            }
+            return TempCropperBackdropPlan(
+                workSrcW = workW,
+                workSrcH = workH,
+                padX = px,
+                padY = py,
+                extW = workW + px * 2,
+                extH = workH + py * 2
+            )
+        }
+
+        val (px, py) = computeTempCropperPadding(w, h)
+        return TempCropperBackdropPlan(
+            workSrcW = w,
+            workSrcH = h,
+            padX = px,
+            padY = py,
+            extW = w + px * 2,
+            extH = h + py * 2
+        )
+    }
 
     /**
      * Computes temporary cropper extended canvas padding (`padX`, `padY`) from original dimensions
      * (`srcW x srcH`) guaranteeing the extended canvas holds at least `1.5 × 1.5` of the original
-     * image size without downscaling the source image first.
+     * image size.
      */
     fun computeTempCropperPadding(srcW: Int, srcH: Int): Pair<Int, Int> {
         val w = srcW.coerceAtLeast(1)
@@ -105,43 +197,119 @@ object CourseBackgroundEdgeBlurEngine {
     }
 
     /**
-     * Builds a dedicated **temporary** full-resolution progressive-blur extended backdrop for the
+     * Extracts and tiles the source bitmap into a flat opaque extended array in an isolated stack
+     * frame so temporary `srcPixels` / `opaqueSrc` / scaled Bitmaps are eligible for GC BEFORE
+     * allocating the blur working arrays (eliminates peak Java-heap spikes).
+     */
+    private fun extractTiledBaseForTempCropper(
+        sourceBitmap: Bitmap,
+        plan: TempCropperBackdropPlan,
+        fillMode: CourseBackgroundFillMode
+    ): IntArray? {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) return null
+        val workW = plan.workSrcW
+        val workH = plan.workSrcH
+        val needsScale = sourceBitmap.width != workW || sourceBitmap.height != workH
+        val workBmp: Bitmap = if (needsScale) {
+            Bitmap.createScaledBitmap(sourceBitmap, workW, workH, true)
+        } else {
+            sourceBitmap
+        }
+        val opaqueSrc: IntArray = try {
+            if (workBmp.isRecycled) return null
+            val srcPixels = IntArray(workW * workH)
+            workBmp.getPixels(srcPixels, 0, workW, 0, 0, workW, workH)
+            flattenToOpaque(srcPixels, workW, workH)
+        } finally {
+            if (needsScale && workBmp !== sourceBitmap && !workBmp.isRecycled) {
+                workBmp.recycle()
+            }
+        }
+
+        val extW = plan.extW
+        val extH = plan.extH
+        val padX = plan.padX
+        val padY = plan.padY
+        val level0 = IntArray(extW * extH)
+        val useMirror = fillMode == CourseBackgroundFillMode.MIRROR
+        for (ey in 0 until extH) {
+            val ry = if (useMirror) mirrorTileIndex(ey - padY, workH) else repeatIndex(ey - padY, workH)
+            val dstRow = ey * extW
+            val srcRow = ry * workW
+            for (ex in 0 until extW) {
+                val rx = if (useMirror) mirrorTileIndex(ex - padX, workW) else repeatIndex(ex - padX, workW)
+                level0[dstRow + ex] = opaqueSrc[srcRow + rx]
+            }
+        }
+        return level0
+    }
+
+    /**
+     * Builds a dedicated **temporary** memory-safe progressive-blur extended backdrop for the
      * interactive image cropper without polluting the global LRU cache:
-     * - Never downscales the source image prior to extension.
-     * - Allocates a canvas holding at least `1.5 × 1.5` of the original image (`extW >= 1.5 * srcW`,
-     *   `extH >= 1.5 * srcH`).
-     * - Uses memory-halved level-by-level accumulation (peak 3 working buffers instead of 6).
-     * - Caller MUST call [ExtendedBlurBackdrop.recycleTemporary] when replacing or leaving the cropper.
+     * - Allocates a canvas spanning at least `1.5 × 1.5` of the original image area.
+     * - Bounds memory strictly via [computeSafeTempCropperPlan] and isolates source extraction so
+     *   peak Java heap stays compact even on high-MP photos.
+     * - Handles recycled source Bitmaps and [OutOfMemoryError] gracefully with automatic half-res
+     *   retry instead of crashing.
      */
     suspend fun buildTemporaryCropperBackdrop(
         sourceBitmap: Bitmap,
         fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
         gradientSpanScale: Float = 0.78f
-    ): ExtendedBlurBackdrop = withContext(Dispatchers.Default) {
-        val srcW = sourceBitmap.width.coerceAtLeast(1)
-        val srcH = sourceBitmap.height.coerceAtLeast(1)
-        val (padX, padY) = computeTempCropperPadding(srcW, srcH)
-        val extW = srcW + padX * 2
-        val extH = srcH + padY * 2
-
-        val srcPixels = IntArray(srcW * srcH)
-        sourceBitmap.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
-        val opaqueSrc = flattenToOpaque(srcPixels, srcW, srcH)
-
-        val level0 = IntArray(extW * extH)
-        val useMirror = fillMode == CourseBackgroundFillMode.MIRROR
-        for (ey in 0 until extH) {
-            val ry = if (useMirror) mirrorTileIndex(ey - padY, srcH) else repeatIndex(ey - padY, srcH)
-            val dstRow = ey * extW
-            val srcRow = ry * srcW
-            for (ex in 0 until extW) {
-                val rx = if (useMirror) mirrorTileIndex(ex - padX, srcW) else repeatIndex(ex - padX, srcW)
-                level0[dstRow + ex] = opaqueSrc[srcRow + rx]
-            }
+    ): ExtendedBlurBackdrop? = withContext(Dispatchers.Default) {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+            return@withContext null
         }
+        try {
+            buildTemporaryCropperBackdropAttempt(
+                sourceBitmap = sourceBitmap,
+                fillMode = fillMode,
+                gradientSpanScale = gradientSpanScale,
+                maxCanvasEdgePx = MAX_TEMP_CROP_CANVAS_EDGE_PX,
+                maxTotalPixels = MAX_TEMP_CROP_TOTAL_PIXELS
+            )
+        } catch (_: OutOfMemoryError) {
+            // Automatic low-memory retry at 1/4 pixel area before gracefully returning null
+            runCatching {
+                buildTemporaryCropperBackdropAttempt(
+                    sourceBitmap = sourceBitmap,
+                    fillMode = fillMode,
+                    gradientSpanScale = gradientSpanScale,
+                    maxCanvasEdgePx = 800,
+                    maxTotalPixels = 520_000
+                )
+            }.getOrNull()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun buildTemporaryCropperBackdropAttempt(
+        sourceBitmap: Bitmap,
+        fillMode: CourseBackgroundFillMode,
+        gradientSpanScale: Float,
+        maxCanvasEdgePx: Int,
+        maxTotalPixels: Int
+    ): ExtendedBlurBackdrop? {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) return null
+        val plan = computeSafeTempCropperPlan(
+            srcW = sourceBitmap.width,
+            srcH = sourceBitmap.height,
+            maxCanvasEdgePx = maxCanvasEdgePx,
+            maxTotalPixels = maxTotalPixels
+        )
+        val level0 = extractTiledBaseForTempCropper(sourceBitmap, plan, fillMode) ?: return null
+
+        val srcW = plan.workSrcW
+        val srcH = plan.workSrcH
+        val padX = plan.padX
+        val padY = plan.padY
+        val extW = plan.extW
+        val extH = plan.extH
 
         val maxEdge = max(srcW, srcH)
-        val maxRadCap = (max(extW, extH) * 0.14f).roundToInt().coerceIn(10, 56)
+        val maxRadCap = (max(extW, extH) * 0.14f).roundToInt().coerceIn(10, 48)
         val r1 = (maxEdge * 0.024f).roundToInt().coerceIn(2, maxRadCap)
         val r2 = (maxEdge * 0.062f).roundToInt().coerceIn((r1 + 2).coerceAtMost(maxRadCap), maxRadCap)
         val r3 = (maxEdge * 0.125f).roundToInt().coerceIn((r2 + 3).coerceAtMost(maxRadCap), maxRadCap)
@@ -240,7 +408,7 @@ object CourseBackgroundEdgeBlurEngine {
         }
 
         val tempBmp = Bitmap.createBitmap(out, extW, extH, Bitmap.Config.ARGB_8888)
-        ExtendedBlurBackdrop(
+        return ExtendedBlurBackdrop(
             androidBitmap = tempBmp,
             composeImage = tempBmp.asImageBitmap(),
             padFractionX = padX.toFloat() / srcW.toFloat(),
@@ -266,7 +434,8 @@ object CourseBackgroundEdgeBlurEngine {
     ): ExtendedBlurBackdrop? {
         if (cacheKey.isNullOrBlank()) return null
         val bucket = if (progressiveBlur) spanBucket.coerceIn(0, 2) else 0
-        return backdropCache.get("$cacheKey|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket")
+        val cached = backdropCache.get("$cacheKey|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket")
+        return cached?.takeIf { !it.androidBitmap.isRecycled }
     }
 
     fun evict(cacheKeyPrefix: String?) {
@@ -473,20 +642,25 @@ object CourseBackgroundEdgeBlurEngine {
         isHighVariance: Boolean,
         widthFraction: Float = 0.78f
     ) {
+        if (bitmap.isRecycled) return
         val w = bitmap.width
         val h = bitmap.height
         if (w < 4 || h < 4 || !bitmap.isMutable) return
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val blurred = applyHorizontalProgressiveBlurPixels(
-            pixels = pixels,
-            width = w,
-            height = h,
-            meanLuminance = meanLuminance,
-            isHighVariance = isHighVariance,
-            widthFraction = widthFraction
-        )
-        bitmap.setPixels(blurred, 0, w, 0, 0, w, h)
+        runCatching {
+            val pixels = IntArray(w * h)
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            val blurred = applyHorizontalProgressiveBlurPixels(
+                pixels = pixels,
+                width = w,
+                height = h,
+                meanLuminance = meanLuminance,
+                isHighVariance = isHighVariance,
+                widthFraction = widthFraction
+            )
+            if (!bitmap.isRecycled) {
+                bitmap.setPixels(blurred, 0, w, 0, 0, w, h)
+            }
+        }
     }
 
     /**
@@ -519,13 +693,18 @@ object CourseBackgroundEdgeBlurEngine {
 
     /** Applies [applyEndedDimDesaturatePixels] in-place onto a mutable ARGB_8888 [Bitmap]. */
     fun applyEndedDimDesaturateToBitmap(bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
         val w = bitmap.width
         val h = bitmap.height
         if (w <= 0 || h <= 0 || !bitmap.isMutable) return
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val dimmed = applyEndedDimDesaturatePixels(pixels)
-        bitmap.setPixels(dimmed, 0, w, 0, 0, w, h)
+        runCatching {
+            val pixels = IntArray(w * h)
+            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+            val dimmed = applyEndedDimDesaturatePixels(pixels)
+            if (!bitmap.isRecycled) {
+                bitmap.setPixels(dimmed, 0, w, 0, 0, w, h)
+            }
+        }
     }
 
     /**
@@ -547,87 +726,98 @@ object CourseBackgroundEdgeBlurEngine {
     ): IntArray {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        val total = w * h
-        if (total <= 1 || baseTiledPixels.size < total) return baseTiledPixels.copyOf()
+        val totalLong = w.toLong() * h.toLong()
+        if (totalLong <= 1L || totalLong > MAX_FULL_RES_BLUR_PIXELS.toLong() || baseTiledPixels.size < totalLong.toInt()) {
+            return baseTiledPixels.copyOf()
+        }
+        val total = totalLong.toInt()
 
-        val refEdge = max(geom.displayWidth, geom.displayHeight).coerceAtLeast(16f)
-        val maxRadCap = (max(w, h) * 0.16f).roundToInt().coerceIn(10, 64)
-        val r1 = (refEdge * 0.024f).roundToInt().coerceIn(2, maxRadCap)
-        val r2 = (refEdge * 0.062f).roundToInt().coerceIn((r1 + 2).coerceAtMost(maxRadCap), maxRadCap)
-        val r3 = (refEdge * 0.125f).roundToInt().coerceIn((r2 + 3).coerceAtMost(maxRadCap), maxRadCap)
+        return try {
+            val refEdge = max(geom.displayWidth, geom.displayHeight).coerceAtLeast(16f)
+            val maxRadCap = (max(w, h) * 0.16f).roundToInt().coerceIn(10, 64)
+            val r1 = (refEdge * 0.024f).roundToInt().coerceIn(2, maxRadCap)
+            val r2 = (refEdge * 0.062f).roundToInt().coerceIn((r1 + 2).coerceAtMost(maxRadCap), maxRadCap)
+            val r3 = (refEdge * 0.125f).roundToInt().coerceIn((r2 + 3).coerceAtMost(maxRadCap), maxRadCap)
 
-        val cx = w * 0.5f
-        val cy = h * 0.5f
-        val halfDispW = geom.displayWidth.coerceAtLeast(1f) * 0.5f
-        val halfDispH = geom.displayHeight.coerceAtLeast(1f) * 0.5f
-        val invRad = -geom.rotationDeg * (PI / 180.0)
-        val cosR = cos(invRad).toFloat()
-        val sinR = kotlin.math.sin(invRad).toFloat()
-        val gradSpan = (refEdge * 0.55f * gradientSpanScale.coerceIn(0.32f, 1.15f)).coerceAtLeast(12f)
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val halfDispW = geom.displayWidth.coerceAtLeast(1f) * 0.5f
+            val halfDispH = geom.displayHeight.coerceAtLeast(1f) * 0.5f
+            val invRad = -geom.rotationDeg * (PI / 180.0)
+            val cosR = cos(invRad).toFloat()
+            val sinR = kotlin.math.sin(invRad).toFloat()
+            val gradSpan = (refEdge * 0.55f * gradientSpanScale.coerceIn(0.32f, 1.15f)).coerceAtLeast(12f)
 
-        // Memory-halved 3-pass accumulation: keeps peak allocations to 3 working buffers instead of 6
-        val out = IntArray(total) { baseTiledPixels[it] or (0xFF shl 24) }
-        val work = IntArray(total)
-        val scratch = IntArray(total)
-
-        // Precompute smoothT once per pixel (0f inside subject, >0f outside)
-        val smoothMap = FloatArray(total)
-        for (y in 0 until h) {
-            val vy = y + 0.5f - cy
-            val rowOff = y * w
-            val vyCos = vy * cosR
-            val vySin = vy * sinR
-            for (x in 0 until w) {
-                val vx = x + 0.5f - cx
-                val rx = vx * cosR - vySin - geom.localShiftX
-                val ry = vx * sinR + vyCos - geom.localShiftY
-                val dx = (abs(rx) - halfDispW).coerceAtLeast(0f)
-                val dy = (abs(ry) - halfDispH).coerceAtLeast(0f)
-                if (dx > 0f || dy > 0f) {
-                    val dist = hypot(dx, dy)
-                    smoothMap[rowOff + x] = smoothstep((dist / gradSpan).coerceIn(0f, 1f)).pow(0.92f)
+            // Memory-halved 3-pass accumulation + compact 1-byte quantized mask (75% smaller than FloatArray)
+            val out = IntArray(total) { baseTiledPixels[it] or (0xFF shl 24) }
+            val work = IntArray(total)
+            val scratch = IntArray(total)
+            val smoothByteMap = ByteArray(total)
+            for (y in 0 until h) {
+                val vy = y + 0.5f - cy
+                val rowOff = y * w
+                val vyCos = vy * cosR
+                val vySin = vy * sinR
+                for (x in 0 until w) {
+                    val vx = x + 0.5f - cx
+                    val rx = vx * cosR - vySin - geom.localShiftX
+                    val ry = vx * sinR + vyCos - geom.localShiftY
+                    val dx = (abs(rx) - halfDispW).coerceAtLeast(0f)
+                    val dy = (abs(ry) - halfDispH).coerceAtLeast(0f)
+                    if (dx > 0f || dy > 0f) {
+                        val dist = hypot(dx, dy)
+                        val st = smoothstep((dist / gradSpan).coerceIn(0f, 1f)).pow(0.92f)
+                        smoothByteMap[rowOff + x] = (st * 255f).roundToInt().coerceIn(1, 255).toByte()
+                    }
                 }
             }
-        }
 
-        // Pass 1 (r1): blend Zone 1 & seed Zone 2
-        baseTiledPixels.copyInto(work, endIndex = total)
-        boxBlur3PassWithScratch(work, scratch, w, h, r1)
-        for (idx in 0 until total) {
-            val st = smoothMap[idx]
-            if (st <= 0f) continue
-            if (st <= 0.24f) {
-                val local = (st / 0.24f).coerceIn(0f, 1f)
-                out[idx] = blendRgb(baseTiledPixels[idx], work[idx], smoothstep(local))
-            } else if (st <= 0.60f) {
-                out[idx] = work[idx]
+            // Pass 1 (r1): blend Zone 1 & seed Zone 2
+            baseTiledPixels.copyInto(work, endIndex = total)
+            boxBlur3PassWithScratch(work, scratch, w, h, r1)
+            for (idx in 0 until total) {
+                val b = smoothByteMap[idx].toInt() and 0xFF
+                if (b == 0) continue
+                val st = b / 255f
+                if (st <= 0.24f) {
+                    val local = (st / 0.24f).coerceIn(0f, 1f)
+                    out[idx] = blendRgb(baseTiledPixels[idx], work[idx], smoothstep(local))
+                } else if (st <= 0.60f) {
+                    out[idx] = work[idx]
+                }
             }
-        }
 
-        // Pass 2 (r2): blend Zone 2 & seed Zone 3
-        baseTiledPixels.copyInto(work, endIndex = total)
-        boxBlur3PassWithScratch(work, scratch, w, h, r2)
-        for (idx in 0 until total) {
-            val st = smoothMap[idx]
-            if (st > 0.24f && st <= 0.60f) {
-                val local = ((st - 0.24f) / 0.36f).coerceIn(0f, 1f)
-                out[idx] = blendRgb(out[idx], work[idx], smoothstep(local))
-            } else if (st > 0.60f) {
-                out[idx] = work[idx]
+            // Pass 2 (r2): blend Zone 2 & seed Zone 3
+            baseTiledPixels.copyInto(work, endIndex = total)
+            boxBlur3PassWithScratch(work, scratch, w, h, r2)
+            for (idx in 0 until total) {
+                val b = smoothByteMap[idx].toInt() and 0xFF
+                if (b == 0) continue
+                val st = b / 255f
+                if (st > 0.24f && st <= 0.60f) {
+                    val local = ((st - 0.24f) / 0.36f).coerceIn(0f, 1f)
+                    out[idx] = blendRgb(out[idx], work[idx], smoothstep(local))
+                } else if (st > 0.60f) {
+                    out[idx] = work[idx]
+                }
             }
-        }
 
-        // Pass 3 (r3): blend Zone 3
-        baseTiledPixels.copyInto(work, endIndex = total)
-        boxBlur3PassWithScratch(work, scratch, w, h, r3)
-        for (idx in 0 until total) {
-            val st = smoothMap[idx]
-            if (st > 0.60f) {
-                val local = ((st - 0.60f) / 0.40f).coerceIn(0f, 1f)
-                out[idx] = blendRgb(out[idx], work[idx], smoothstep(local))
+            // Pass 3 (r3): blend Zone 3
+            baseTiledPixels.copyInto(work, endIndex = total)
+            boxBlur3PassWithScratch(work, scratch, w, h, r3)
+            for (idx in 0 until total) {
+                val b = smoothByteMap[idx].toInt() and 0xFF
+                if (b == 0) continue
+                val st = b / 255f
+                if (st > 0.60f) {
+                    val local = ((st - 0.60f) / 0.40f).coerceIn(0f, 1f)
+                    out[idx] = blendRgb(out[idx], work[idx], smoothstep(local))
+                }
             }
+            out
+        } catch (_: OutOfMemoryError) {
+            baseTiledPixels
         }
-        return out
     }
 
     private fun boxBlur3PassWithScratch(pixels: IntArray, scratch: IntArray, width: Int, height: Int, radius: Int) {
@@ -1067,57 +1257,69 @@ object CourseBackgroundEdgeBlurEngine {
         progressiveBlur: Boolean = true,
         spanBucket: Int = 1,
         gradientSpanScale: Float = 0.78f
-    ): ExtendedBlurBackdrop {
+    ): ExtendedBlurBackdrop? {
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) return null
         val baseKey = cacheKey?.takeIf { it.isNotBlank() }
             ?: "bmp_${System.identityHashCode(sourceBitmap)}_${sourceBitmap.width}x${sourceBitmap.height}"
         val bucket = if (progressiveBlur) spanBucket.coerceIn(0, 2) else 0
         val effectiveKey = "$baseKey|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket"
-        backdropCache.get(effectiveKey)?.let { return it }
+        backdropCache.get(effectiveKey)?.takeIf { !it.androidBitmap.isRecycled }?.let { return it }
 
-        val targetMaxEdge = if (progressiveBlur) BLUR_WORK_MAX_EDGE_PX else STITCH_WORK_MAX_EDGE_PX
-        val srcW = sourceBitmap.width.coerceAtLeast(1)
-        val srcH = sourceBitmap.height.coerceAtLeast(1)
-        val maxEdge = max(srcW, srcH)
-        val scaled: Bitmap
-        val shouldRecycleScaled: Boolean
-        if (maxEdge > targetMaxEdge) {
-            val ratio = targetMaxEdge.toFloat() / maxEdge.toFloat()
-            val dstW = (srcW * ratio).roundToInt().coerceAtLeast(1)
-            val dstH = (srcH * ratio).roundToInt().coerceAtLeast(1)
-            scaled = Bitmap.createScaledBitmap(sourceBitmap, dstW, dstH, true)
-            shouldRecycleScaled = scaled !== sourceBitmap
-        } else {
-            scaled = sourceBitmap
-            shouldRecycleScaled = false
+        return try {
+            val targetMaxEdge = if (progressiveBlur) BLUR_WORK_MAX_EDGE_PX else STITCH_WORK_MAX_EDGE_PX
+            val srcW = sourceBitmap.width.coerceAtLeast(1)
+            val srcH = sourceBitmap.height.coerceAtLeast(1)
+            val maxEdge = max(srcW, srcH)
+            val scaled: Bitmap
+            val shouldRecycleScaled: Boolean
+            if (maxEdge > targetMaxEdge) {
+                val ratio = targetMaxEdge.toFloat() / maxEdge.toFloat()
+                val dstW = (srcW * ratio).roundToInt().coerceAtLeast(1)
+                val dstH = (srcH * ratio).roundToInt().coerceAtLeast(1)
+                scaled = Bitmap.createScaledBitmap(sourceBitmap, dstW, dstH, true)
+                shouldRecycleScaled = scaled !== sourceBitmap
+            } else {
+                scaled = sourceBitmap
+                shouldRecycleScaled = false
+            }
+
+            val w: Int
+            val h: Int
+            val pixels: IntArray
+            try {
+                if (scaled.isRecycled) return null
+                w = scaled.width.coerceAtLeast(1)
+                h = scaled.height.coerceAtLeast(1)
+                pixels = IntArray(w * h)
+                scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            } finally {
+                if (shouldRecycleScaled && !scaled.isRecycled) {
+                    scaled.recycle()
+                }
+            }
+
+            val raw = buildExtendedPixels(
+                sourcePixels = pixels,
+                sourceWidth = w,
+                sourceHeight = h,
+                fillMode = fillMode,
+                progressiveBlur = progressiveBlur,
+                gradientSpanScale = gradientSpanScale
+            )
+            val extBmp = Bitmap.createBitmap(raw.pixelsArgb, raw.width, raw.height, Bitmap.Config.ARGB_8888)
+            val backdrop = ExtendedBlurBackdrop(
+                androidBitmap = extBmp,
+                composeImage = extBmp.asImageBitmap(),
+                padFractionX = raw.padFractionX,
+                padFractionY = raw.padFractionY,
+                fillMode = fillMode,
+                progressiveBlur = progressiveBlur
+            )
+            backdropCache.put(effectiveKey, backdrop)
+            backdrop
+        } catch (_: Throwable) {
+            null
         }
-
-        val w = scaled.width.coerceAtLeast(1)
-        val h = scaled.height.coerceAtLeast(1)
-        val pixels = IntArray(w * h)
-        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
-        if (shouldRecycleScaled) {
-            scaled.recycle()
-        }
-
-        val raw = buildExtendedPixels(
-            sourcePixels = pixels,
-            sourceWidth = w,
-            sourceHeight = h,
-            fillMode = fillMode,
-            progressiveBlur = progressiveBlur,
-            gradientSpanScale = gradientSpanScale
-        )
-        val extBmp = Bitmap.createBitmap(raw.pixelsArgb, raw.width, raw.height, Bitmap.Config.ARGB_8888)
-        val backdrop = ExtendedBlurBackdrop(
-            androidBitmap = extBmp,
-            composeImage = extBmp.asImageBitmap(),
-            padFractionX = raw.padFractionX,
-            padFractionY = raw.padFractionY,
-            fillMode = fillMode,
-            progressiveBlur = progressiveBlur
-        )
-        backdropCache.put(effectiveKey, backdrop)
-        return backdrop
     }
 
     /** Suspending off-main-thread backdrop builder for interactive Compose cropper & previews. */
@@ -1128,7 +1330,7 @@ object CourseBackgroundEdgeBlurEngine {
         progressiveBlur: Boolean = true,
         spanBucket: Int = 1,
         gradientSpanScale: Float = 0.78f
-    ): ExtendedBlurBackdrop = withContext(Dispatchers.Default) {
+    ): ExtendedBlurBackdrop? = withContext(Dispatchers.Default) {
         getOrBuildBackdropSync(
             cacheKey = cacheKey,
             sourceBitmap = sourceBitmap,
@@ -1156,6 +1358,7 @@ object CourseBackgroundEdgeBlurEngine {
         backdropCacheKey: String? = null,
         preserveCropAspect: Boolean = false
     ) {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return
         val w = outWidth.coerceAtLeast(1)
         val h = outHeight.coerceAtLeast(1)
         val safeParams = cropParams.normalized()
@@ -1216,14 +1419,16 @@ object CourseBackgroundEdgeBlurEngine {
         }
 
         // Full-resolution progressive outward Gaussian blur computed DIRECTLY at output resolution
-        // (`w x h`) over the full-resolution tiled image — ZERO thumbnail downscaling or upscaling!
+        // (`w x h`) over the full-resolution tiled image, with OOM-safe fallback to crisp tiling.
         val (_, spanScale) = computeDynamicSpanBucket(geom, w.toFloat(), h.toFloat())
-        val fullResTileBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        var fullResTileBmp: Bitmap? = null
         try {
-            val tileCanvas = Canvas(fullResTileBmp)
+            val tileBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            fullResTileBmp = tileBmp
+            val tileCanvas = Canvas(tileBmp)
             tileCanvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), tilePaint)
             val basePixels = IntArray(w * h)
-            fullResTileBmp.getPixels(basePixels, 0, w, 0, 0, w, h)
+            tileBmp.getPixels(basePixels, 0, w, 0, 0, w, h)
             val blurredPixels = applyFullResProgressiveBlurPixels(
                 baseTiledPixels = basePixels,
                 width = w,
@@ -1231,10 +1436,16 @@ object CourseBackgroundEdgeBlurEngine {
                 geom = geom,
                 gradientSpanScale = spanScale
             )
-            fullResTileBmp.setPixels(blurredPixels, 0, w, 0, 0, w, h)
-            canvas.drawBitmap(fullResTileBmp, 0f, 0f, null)
+            tileBmp.setPixels(blurredPixels, 0, w, 0, 0, w, h)
+            canvas.drawBitmap(tileBmp, 0f, 0f, null)
+        } catch (_: OutOfMemoryError) {
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), tilePaint)
+        } catch (_: Throwable) {
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), tilePaint)
         } finally {
-            fullResTileBmp.recycle()
+            if (fullResTileBmp != null && !fullResTileBmp.isRecycled) {
+                fullResTileBmp.recycle()
+            }
         }
     }
 
