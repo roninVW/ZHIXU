@@ -136,7 +136,7 @@ fun LiquidGlassScaffold(
     // Automatically release one-shot blur transition & pre-save snapshots once all blocks finish
     LaunchedEffect(activeBackgroundTransition?.eventId) {
         val currentId = activeBackgroundTransition?.eventId ?: return@LaunchedEffect
-        delay(1_400L)
+        delay(1_650L)
         if (activeBackgroundTransition?.eventId == currentId) {
             activeBackgroundTransition = null
         }

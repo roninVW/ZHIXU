@@ -28,6 +28,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import com.zhixu.app.data.schedule.background.AdaptiveBlockTextStyle
+import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
+import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
+import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
+import com.zhixu.app.data.schedule.background.CourseBackgroundMath
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
+import com.zhixu.app.feature.schedule.model.CourseItem
+import com.zhixu.app.feature.schedule.model.CoursePalette
+import com.zhixu.app.feature.schedule.model.TrackedWeekCourseSlot
 import com.zhixu.app.navigation.PageMotionController
 import kotlinx.coroutines.delay
 import java.util.concurrent.ConcurrentHashMap
@@ -45,16 +54,135 @@ data class PreviousBlockBackgroundSnapshot(
 )
 
 /**
- * One-shot transition event emitted ONLY when the user confirms saving a background change
- * (solid color, image, or restore default) and returns to the Schedule screen.
+ * One-shot transition event emitted when a course block's background changes (either on saving
+ * background settings or when switching weeks across courses with differing backgrounds).
  */
 @Immutable
 data class CourseBackgroundTransitionEvent(
     val eventId: Long,
     val affectedInstanceKeys: Set<String>,
     val staggerOrderByInstanceKey: Map<String, Int>,
-    val previousByInstanceKey: Map<String, PreviousBlockBackgroundSnapshot>
+    val previousByInstanceKey: Map<String, PreviousBlockBackgroundSnapshot>,
+    val initialDelayMs: Long = CourseBackgroundBlurTransitionMath.SHEET_REVEAL_DELAY_MS
 )
+
+/**
+ * Canonical visual signature for a resolved [CourseBlockBackground], used to detect genuine
+ * background transitions (e.g., default -> custom solid/image/GIF) during week switches without
+ * false positives on unchanged courses.
+ */
+fun backgroundVisualSignature(bg: CourseBlockBackground?): String {
+    if (bg == null || bg.mode == CourseBackgroundMode.DEFAULT) return "DEFAULT"
+    return when (bg.mode) {
+        CourseBackgroundMode.DEFAULT -> "DEFAULT"
+        CourseBackgroundMode.SOLID -> "SOLID|${CoursePalette.normalizeHex(bg.colorHex).orEmpty()}"
+        CourseBackgroundMode.IMAGE -> "IMAGE|${bg.imageFileName.orEmpty()}|${bg.cropParams.cacheKey}"
+        CourseBackgroundMode.GIF -> "GIF|${bg.imageFileName.orEmpty()}|${bg.cropParams.cacheKey}"
+    }
+}
+
+/**
+ * Returns `true` when transitioning between [prevBg] and [nextBg] involves at least one custom
+ * background (`SOLID` / `IMAGE` / `GIF`) and the two visual backgrounds actually differ.
+ * Switching between two default-background courses returns `false` to preserve standard motion.
+ */
+fun shouldTriggerWeekSwitchBackgroundBlur(
+    prevBg: CourseBlockBackground?,
+    nextBg: CourseBlockBackground?
+): Boolean {
+    val prevEff = prevBg?.takeIf { it.mode != CourseBackgroundMode.DEFAULT }
+    val nextEff = nextBg?.takeIf { it.mode != CourseBackgroundMode.DEFAULT }
+    if (prevEff == null && nextEff == null) return false
+    return backgroundVisualSignature(prevEff) != backgroundVisualSignature(nextEff)
+}
+
+/**
+ * Builds a zero-delay [CourseBackgroundTransitionEvent] for week switches whenever a tracked slot
+ * transitions between an uncustomized-background course and a custom-background course (or between
+ * two different custom backgrounds), reusing the exact 1.2s 3-phase 20px Gaussian blur crossfade.
+ */
+fun buildWeekSwitchBackgroundTransitionEvent(
+    eventId: Long,
+    previousSlots: List<TrackedWeekCourseSlot>,
+    reconciledSlots: List<TrackedWeekCourseSlot>,
+    courseBackgrounds: Map<String, CourseBlockBackground>,
+    resolveDefaultFill: (CourseItem) -> Color,
+    resolveCachedImage: (CourseBlockBackground) -> ImageBitmap? = { cfg ->
+        when (cfg.mode) {
+            CourseBackgroundMode.IMAGE -> CourseBackgroundImageStore.getCachedForConfig(cfg)
+            CourseBackgroundMode.GIF -> CourseBackgroundGifEngine.getCachedFirstFrame(cfg.imageFileName)
+            else -> null
+        }
+    }
+): CourseBackgroundTransitionEvent? {
+    val prevBySlotKey = HashMap<String, TrackedWeekCourseSlot>(previousSlots.size)
+    for (slot in previousSlots) {
+        if (slot.isVisible) {
+            prevBySlotKey[slot.slotKey] = slot
+        }
+    }
+    if (prevBySlotKey.isEmpty()) return null
+
+    val affectedKeys = LinkedHashSet<String>()
+    val staggerOrder = LinkedHashMap<String, Int>()
+    val previousSnapshots = LinkedHashMap<String, PreviousBlockBackgroundSnapshot>()
+
+    val visibleNextSorted = reconciledSlots
+        .filter { it.isVisible }
+        .sortedWith(
+            compareBy<TrackedWeekCourseSlot> { it.occurrence.day.dayOfWeek }
+                .thenBy { it.occurrence.startMinuteOnDay }
+        )
+
+    for (nextSlot in visibleNextSorted) {
+        val prevSlot = prevBySlotKey[nextSlot.slotKey] ?: continue
+        val prevCourse = prevSlot.occurrence.course
+        val nextCourse = nextSlot.occurrence.course
+        val prevEff = CourseBackgroundIdentity.resolve(prevCourse, courseBackgrounds).effectiveConfig
+        val nextEff = CourseBackgroundIdentity.resolve(nextCourse, courseBackgrounds).effectiveConfig
+        if (!shouldTriggerWeekSwitchBackgroundBlur(prevEff, nextEff)) continue
+
+        val nextInstKey = CourseBackgroundIdentity.instanceKey(nextCourse)
+        if (nextInstKey in affectedKeys) continue
+
+        val prevSolid = if (prevEff?.mode == CourseBackgroundMode.SOLID) {
+            CourseBackgroundMath.parseHexToArgb(prevEff.colorHex)?.let { Color(it) }
+                ?: resolveDefaultFill(prevCourse)
+        } else {
+            resolveDefaultFill(prevCourse)
+        }
+        val prevImg = if (prevEff?.mode == CourseBackgroundMode.IMAGE || prevEff?.mode == CourseBackgroundMode.GIF) {
+            resolveCachedImage(prevEff)
+        } else {
+            null
+        }
+        val prevImgStyle = if (prevEff != null && prevImg != null) {
+            CourseBackgroundMath.adaptiveTextStyleForImage(
+                meanLuminance = prevEff.imageLuminance,
+                isHighVariance = prevEff.imageHighVariance
+            )
+        } else {
+            null
+        }
+
+        staggerOrder[nextInstKey] = affectedKeys.size
+        affectedKeys.add(nextInstKey)
+        previousSnapshots[nextInstKey] = PreviousBlockBackgroundSnapshot(
+            solidColor = prevSolid,
+            imageBitmap = prevImg,
+            imageAdaptiveStyle = prevImgStyle
+        )
+    }
+
+    if (affectedKeys.isEmpty()) return null
+    return CourseBackgroundTransitionEvent(
+        eventId = eventId,
+        affectedInstanceKeys = affectedKeys,
+        staggerOrderByInstanceKey = staggerOrder,
+        previousByInstanceKey = previousSnapshots,
+        initialDelayMs = 0L
+    )
+}
 
 enum class BlurTransitionPhase {
     BLUR_IN,
@@ -272,7 +400,7 @@ fun CourseBlockBlurTransitionSurface(
             return@LaunchedEffect
         }
         progress.snapTo(0f)
-        val totalDelay = CourseBackgroundBlurTransitionMath.SHEET_REVEAL_DELAY_MS + staggerDelayMs
+        val totalDelay = transitionEvent.initialDelayMs + staggerDelayMs
         if (totalDelay > 0L) {
             delay(totalDelay)
         }

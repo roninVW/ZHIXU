@@ -102,7 +102,8 @@ object CourseIdentityMatcher {
     fun reconcileWeekSlots(
         previousActiveSlots: List<TrackedWeekCourseSlot>,
         nextOccurrences: List<DayCourseOccurrence>,
-        allocateSlotKey: () -> String
+        allocateSlotKey: () -> String,
+        canReuseSlotOnOverlap: (previous: DayCourseOccurrence, next: DayCourseOccurrence) -> Boolean = { _, _ -> false }
     ): List<TrackedWeekCourseSlot> {
         val oldVisible = previousActiveSlots.filter { it.isVisible }
         val matchedOldIndices = HashSet<Int>()
@@ -170,6 +171,48 @@ object CourseIdentityMatcher {
                         occurrence = nextOcc,
                         isVisible = true,
                         movedFromPrevious = true
+                    )
+                )
+            }
+        }
+
+        // Pass 2.5: Same-day overlapping slot replacement opted-in by caller (e.g. default-background
+        // course transitioning into a custom-background course at the same slot across weeks).
+        for (ni in nextOccurrences.indices) {
+            if (ni in matchedNewIndices) continue
+            val nextOcc = nextOccurrences[ni]
+            val nextDur = (nextOcc.endMinuteOnDay - nextOcc.startMinuteOnDay).coerceAtLeast(1)
+            var bestOi: Int? = null
+            var bestOverlapRatio = -1f
+            for (oi in oldVisible.indices) {
+                if (oi in matchedOldIndices) continue
+                val prevOcc = oldVisible[oi].occurrence
+                if (prevOcc.day.dayOfWeek != nextOcc.day.dayOfWeek) continue
+                val overlapStart = maxOf(prevOcc.startMinuteOnDay, nextOcc.startMinuteOnDay)
+                val overlapEnd = minOf(prevOcc.endMinuteOnDay, nextOcc.endMinuteOnDay)
+                val overlapMins = overlapEnd - overlapStart
+                if (overlapMins <= 0) continue
+                val prevDur = (prevOcc.endMinuteOnDay - prevOcc.startMinuteOnDay).coerceAtLeast(1)
+                val overlapRatio = overlapMins.toFloat() / maxOf(prevDur, nextDur).toFloat()
+                if (overlapRatio < 0.5f) continue
+                if (!canReuseSlotOnOverlap(prevOcc, nextOcc)) continue
+                if (overlapRatio > bestOverlapRatio) {
+                    bestOverlapRatio = overlapRatio
+                    bestOi = oi
+                }
+            }
+            if (bestOi != null) {
+                matchedOldIndices.add(bestOi)
+                matchedNewIndices.add(ni)
+                val prevOcc = oldVisible[bestOi].occurrence
+                val moved = prevOcc.startMinuteOnDay != nextOcc.startMinuteOnDay ||
+                    prevOcc.endMinuteOnDay != nextOcc.endMinuteOnDay
+                result.add(
+                    TrackedWeekCourseSlot(
+                        slotKey = oldVisible[bestOi].slotKey,
+                        occurrence = nextOcc,
+                        isVisible = true,
+                        movedFromPrevious = moved
                     )
                 )
             }

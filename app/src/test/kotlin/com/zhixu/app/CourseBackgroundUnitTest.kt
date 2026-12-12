@@ -15,9 +15,14 @@ import com.zhixu.app.data.schedule.background.GifPlaybackCoordinator
 import com.zhixu.app.feature.schedule.components.BlurTransitionPhase
 import com.zhixu.app.feature.schedule.components.CourseBackgroundBlurTransitionMath
 import com.zhixu.app.feature.schedule.components.buildBackgroundTransitionEvent
+import com.zhixu.app.feature.schedule.components.buildWeekSwitchBackgroundTransitionEvent
+import com.zhixu.app.feature.schedule.components.shouldTriggerWeekSwitchBackgroundBlur
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
+import com.zhixu.app.feature.schedule.model.CourseIdentityMatcher
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CourseSource
+import com.zhixu.app.feature.schedule.model.DayCourseOccurrence
+import com.zhixu.app.feature.schedule.model.TrackedWeekCourseSlot
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
@@ -1193,6 +1198,130 @@ class CourseBackgroundUnitTest {
         assertNotEquals("Switching text scrim mode must invalidate fingerprint", fpAlpha7, fpBlur7)
         assertNotEquals("Changing progressive blur width must invalidate fingerprint", fpBlur7, fpBlurNarrow)
         assertNotEquals("Hiding empty weekend must invalidate fingerprint", fpAlpha7, fpAlpha5)
+    }
+
+    @Test
+    fun weekSwitchBackgroundTransition_reuses20pxBlurCrossfadeForDefaultToCustomAndSparesUnchanged() {
+        val imgA = CourseBlockBackground(
+            targetKey = "kA",
+            scope = CourseBackgroundScope.INSTANCE,
+            mode = CourseBackgroundMode.IMAGE,
+            imageFileName = "bg_a.jpg"
+        )
+        val imgB = CourseBlockBackground(
+            targetKey = "kB",
+            scope = CourseBackgroundScope.INSTANCE,
+            mode = CourseBackgroundMode.IMAGE,
+            imageFileName = "bg_b.jpg"
+        )
+        val solidA = CourseBlockBackground(
+            targetKey = "kS",
+            scope = CourseBackgroundScope.INSTANCE,
+            mode = CourseBackgroundMode.SOLID,
+            colorHex = "#E91E63"
+        )
+
+        // Pure predicate checks
+        assertFalse(shouldTriggerWeekSwitchBackgroundBlur(null, null))
+        assertTrue(shouldTriggerWeekSwitchBackgroundBlur(null, imgA))
+        assertTrue(shouldTriggerWeekSwitchBackgroundBlur(null, solidA))
+        assertTrue(shouldTriggerWeekSwitchBackgroundBlur(imgA, null))
+        assertFalse(shouldTriggerWeekSwitchBackgroundBlur(imgA, imgA.copy(targetKey = "otherKey")))
+        assertTrue(shouldTriggerWeekSwitchBackgroundBlur(imgA, imgB))
+
+        val mon = CalendarDayInfo(2026, 12, 14, 1, false)
+        val tue = CalendarDayInfo(2026, 12, 15, 2, false)
+        val wed = CalendarDayInfo(2026, 12, 16, 3, false)
+        val thu = CalendarDayInfo(2026, 12, 17, 4, false)
+
+        // Slot 0 (Mon 1-2): Default-bg Physics -> Custom-image Math (different course, same slot)
+        val prevPhys = sampleCourse(id = "p1", title = "大学物理", location = "教一 101", dayOfWeek = 1, remoteId = "R_P1")
+        val nextMathCustom = sampleCourse(id = "m1", title = "高等数学", location = "教二 202", dayOfWeek = 1, remoteId = "R_M1")
+
+        // Slot 1 (Tue 1-2 -> Wed 3-4): Same course identity moving across weeks, default -> custom solid
+        val prevOsDefault = sampleCourse(id = "o1", title = "操作系统", location = "教三 301", dayOfWeek = 2, remoteId = "R_O1")
+        val nextOsSolid = sampleCourse(id = "o2", title = "操作系统", location = "教三 301", dayOfWeek = 3, remoteId = "R_O2")
+
+        // Slot 2 (Thu 1-2): Default -> Default different course (MUST keep standard exit/enter, NOT blur-swap)
+        val prevEngDefault = sampleCourse(id = "e1", title = "大学英语", location = "外语楼 102", dayOfWeek = 4, remoteId = "R_E1")
+        val nextHistDefault = sampleCourse(id = "h1", title = "近代史", location = "人文楼 201", dayOfWeek = 4, remoteId = "R_H1")
+
+        // Slot 3 (Thu 3-4): Same custom background across both weeks (MUST NOT replay blur)
+        val staticCustom = sampleCourse(id = "s1", title = "数据结构", location = "信息楼 401", dayOfWeek = 4, remoteId = "R_S1")
+
+        val nextMathKey = CourseBackgroundIdentity.instanceKey(nextMathCustom)
+        val nextOsKey = CourseBackgroundIdentity.instanceKey(nextOsSolid)
+        val staticCustomKey = CourseBackgroundIdentity.instanceKey(staticCustom)
+        val bgMap = mapOf(
+            nextMathKey to imgA.copy(targetKey = nextMathKey),
+            nextOsKey to solidA.copy(targetKey = nextOsKey),
+            staticCustomKey to imgB.copy(targetKey = staticCustomKey)
+        )
+
+        val prevSlots = listOf(
+            TrackedWeekCourseSlot("s0", DayCourseOccurrence(prevPhys, mon, false, 480, 580), true),
+            TrackedWeekCourseSlot("s1", DayCourseOccurrence(prevOsDefault, tue, false, 480, 580), true),
+            TrackedWeekCourseSlot("s2", DayCourseOccurrence(prevEngDefault, thu, false, 480, 580), true),
+            TrackedWeekCourseSlot("s3", DayCourseOccurrence(staticCustom, thu, false, 600, 700), true)
+        )
+        val nextOccurrences = listOf(
+            DayCourseOccurrence(nextMathCustom, mon, false, 480, 580),
+            DayCourseOccurrence(nextOsSolid, wed, false, 600, 700),
+            DayCourseOccurrence(nextHistDefault, thu, false, 480, 580),
+            DayCourseOccurrence(staticCustom, thu, false, 600, 700)
+        )
+
+        var seq = 10
+        val reconciled = CourseIdentityMatcher.reconcileWeekSlots(
+            previousActiveSlots = prevSlots,
+            nextOccurrences = nextOccurrences,
+            allocateSlotKey = { "s${seq++}" },
+            canReuseSlotOnOverlap = { prevOcc, nextOcc ->
+                val prevBg = CourseBackgroundIdentity.resolve(prevOcc.course, bgMap).effectiveConfig
+                val nextBg = CourseBackgroundIdentity.resolve(nextOcc.course, bgMap).effectiveConfig
+                shouldTriggerWeekSwitchBackgroundBlur(prevBg, nextBg)
+            }
+        )
+
+        // Slot 0 reused in-place for default -> custom-image replacement
+        val mathSlot = reconciled.first { it.occurrence.course.id == "m1" }
+        assertEquals("Default -> custom background at same slot must reuse slotKey", "s0", mathSlot.slotKey)
+        assertTrue(mathSlot.isVisible)
+
+        // Slot 1 reused for moved same-identity course (default -> custom-solid)
+        val osSlot = reconciled.first { it.occurrence.course.id == "o2" }
+        assertEquals("s1", osSlot.slotKey)
+        assertTrue(osSlot.movedFromPrevious)
+
+        // Slot 2 (default -> default different course) must NOT reuse s2
+        val histSlot = reconciled.first { it.occurrence.course.id == "h1" }
+        assertNotEquals("Default -> default swap keeps standard enter/exit", "s2", histSlot.slotKey)
+        assertFalse(reconciled.first { it.slotKey == "s2" }.isVisible)
+
+        val defaultFillPhys = Color(0xFF2196F3)
+        val defaultFillOs = Color(0xFF4CAF50)
+        val event = buildWeekSwitchBackgroundTransitionEvent(
+            eventId = 7777L,
+            previousSlots = prevSlots,
+            reconciledSlots = reconciled,
+            courseBackgrounds = bgMap,
+            resolveDefaultFill = { c ->
+                when (c.id) {
+                    "p1" -> defaultFillPhys
+                    "o1" -> defaultFillOs
+                    else -> Color(0xFF607D8B)
+                }
+            },
+            resolveCachedImage = { null }
+        )
+
+        assertNotNull(event)
+        event!!
+        assertEquals("Week switch blur transition must start immediately with zero sheet delay", 0L, event.initialDelayMs)
+        assertEquals(setOf(nextMathKey, nextOsKey), event.affectedInstanceKeys)
+        assertEquals(defaultFillPhys, event.previousByInstanceKey[nextMathKey]?.solidColor)
+        assertEquals(defaultFillOs, event.previousByInstanceKey[nextOsKey]?.solidColor)
+        assertFalse("Unchanged custom background must not replay blur", staticCustomKey in event.affectedInstanceKeys)
     }
 
     /**

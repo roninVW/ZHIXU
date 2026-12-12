@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,9 +73,12 @@ import com.zhixu.app.data.schedule.background.CourseBackgroundMode
 import com.zhixu.app.data.schedule.background.CourseBlockBackground
 import com.zhixu.app.data.schedule.background.CourseBlockGifBackdrop
 import com.zhixu.app.data.schedule.background.ResolvedCourseBackground
+import com.zhixu.app.feature.schedule.components.CourseBackgroundBlurTransitionMath
 import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.CourseBlockBlurTransitionSurface
 import com.zhixu.app.feature.schedule.components.CourseBlockImageBackdrop
+import com.zhixu.app.feature.schedule.components.buildWeekSwitchBackgroundTransitionEvent
+import com.zhixu.app.feature.schedule.components.shouldTriggerWeekSwitchBackgroundBlur
 import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
@@ -684,6 +688,29 @@ private fun AnimatedWeekCourseOverlay(
         )
     }
     var initialized by remember { mutableStateOf(false) }
+    var weekBackgroundTransition by remember { mutableStateOf<CourseBackgroundTransitionEvent?>(null) }
+    val latestCourseBackgrounds by rememberUpdatedState(courseBackgrounds)
+    val latestIsDark by rememberUpdatedState(isDark)
+
+    // Clear week-switch transition automatically once finished so temporary snapshots release promptly
+    LaunchedEffect(weekBackgroundTransition?.eventId) {
+        val activeId = weekBackgroundTransition?.eventId ?: return@LaunchedEffect
+        delay(
+            CourseBackgroundBlurTransitionMath.TOTAL_DURATION_MS +
+                CourseBackgroundBlurTransitionMath.MAX_STAGGER_MS +
+                200L
+        )
+        if (weekBackgroundTransition?.eventId == activeId) {
+            weekBackgroundTransition = null
+        }
+    }
+
+    // Explicit save transition from CourseBackgroundConfigSheet always takes priority
+    LaunchedEffect(backgroundTransitionEvent?.eventId) {
+        if (backgroundTransitionEvent != null) {
+            weekBackgroundTransition = null
+        }
+    }
 
     // Synchronously reconcile whenever the active week's occurrences change
     val occurrencesSignature = remember(occurrences) {
@@ -696,11 +723,29 @@ private fun AnimatedWeekCourseOverlay(
             initialized = true
             return@LaunchedEffect
         }
-        trackedSlots = CourseIdentityMatcher.reconcileWeekSlots(
-            previousActiveSlots = trackedSlots,
+        val previousSlots = trackedSlots
+        val bgMap = latestCourseBackgrounds
+        val reconciled = CourseIdentityMatcher.reconcileWeekSlots(
+            previousActiveSlots = previousSlots,
             nextOccurrences = occurrences,
-            allocateSlotKey = { "slot_${nextSlotCounter++}" }
+            allocateSlotKey = { "slot_${nextSlotCounter++}" },
+            canReuseSlotOnOverlap = { prevOcc, nextOcc ->
+                val prevBg = CourseBackgroundIdentity.resolve(prevOcc.course, bgMap).effectiveConfig
+                val nextBg = CourseBackgroundIdentity.resolve(nextOcc.course, bgMap).effectiveConfig
+                shouldTriggerWeekSwitchBackgroundBlur(prevBg, nextBg)
+            }
         )
+        val weekEvent = buildWeekSwitchBackgroundTransitionEvent(
+            eventId = System.nanoTime(),
+            previousSlots = previousSlots,
+            reconciledSlots = reconciled,
+            courseBackgrounds = bgMap,
+            resolveDefaultFill = { target -> state.resolveColorStyleFor(target, latestIsDark).solidFill }
+        )
+        trackedSlots = reconciled
+        if (weekEvent != null) {
+            weekBackgroundTransition = weekEvent
+        }
     }
 
     // Compute per-day horizontal overlap lanes so long exams or overlapping courses
@@ -713,6 +758,14 @@ private fun AnimatedWeekCourseOverlay(
         trackedSlots.forEach { slot ->
             key(slot.slotKey) {
                 val (laneIndex, laneCount) = overlapLanes[slot.slotKey] ?: (0 to 1)
+                val slotInstanceKey = CourseBackgroundIdentity.instanceKey(slot.occurrence.course)
+                val activeSlotTransition = when {
+                    backgroundTransitionEvent != null && slotInstanceKey in backgroundTransitionEvent.affectedInstanceKeys ->
+                        backgroundTransitionEvent
+                    weekBackgroundTransition != null && slotInstanceKey in weekBackgroundTransition!!.affectedInstanceKeys ->
+                        weekBackgroundTransition
+                    else -> null
+                }
                 AnimatedIdentityCourseBlock(
                     slot = slot,
                     animateInitialEnter = initialized,
@@ -722,7 +775,7 @@ private fun AnimatedWeekCourseOverlay(
                     laneCount = laneCount,
                     palette = state.resolveColorStyleFor(slot.occurrence.course, isDark),
                     customBackground = CourseBackgroundIdentity.resolve(slot.occurrence.course, courseBackgrounds),
-                    backgroundTransitionEvent = backgroundTransitionEvent,
+                    backgroundTransitionEvent = activeSlotTransition,
                     isPageVisible = isPageVisible,
                     isWideScreen = isWideScreen,
                     showTeacher = showTeacher,
