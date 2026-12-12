@@ -47,9 +47,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.core.ScheduleViewMode
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
 import com.zhixu.app.domain.auth.AuthStatus
 import com.zhixu.app.navigation.AppDestination
 import com.zhixu.app.feature.schedule.auth.authStatusAccentColor
+import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.CourseEditorDraft
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
 import com.zhixu.app.feature.schedule.easteregg.rememberEasterEggSoundPlayer
@@ -80,6 +82,9 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 fun ScheduleScreen(
     scheduleState: ScheduleUiState,
     authStatus: AuthStatus,
+    courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isAppForeground: Boolean = true,
     onOpenAuthSheet: () -> Unit,
     onInspectCourse: (CourseItem) -> Unit,
     onOpenCourseEditor: (CourseEditorDraft) -> Unit = {},
@@ -337,6 +342,9 @@ fun ScheduleScreen(
                     listState = traditionalListState,
                     topBarInset = topBarInset,
                     dockBottomPadding = dockBottomPadding,
+                    courseBackgrounds = courseBackgrounds,
+                    backgroundTransitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isScheduleActive && isAppForeground,
                     easterEggPrefs = easterEggPrefs,
                     onPlayEasterEggSound = { easterEggSoundPlayer?.play(it) },
                     onCourseClick = onInspectCourse,
@@ -363,6 +371,9 @@ fun ScheduleScreen(
                     collapseProgress = collapseProgress,
                     dockBottomPadding = dockBottomPadding,
                     showTeacherOnCards = showTeacherOnCards,
+                    courseBackgrounds = courseBackgrounds,
+                    backgroundTransitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isScheduleActive && isAppForeground,
                     easterEggPrefs = easterEggPrefs,
                     onPlayEasterEggSound = { easterEggSoundPlayer?.play(it) },
                     onCourseClick = onInspectCourse,

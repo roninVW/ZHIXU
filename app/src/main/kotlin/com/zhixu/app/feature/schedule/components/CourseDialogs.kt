@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MeetingRoom
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.ui.text.font.FontFamily
@@ -55,12 +56,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.data.homework.AttachmentFileType
 import com.zhixu.app.data.homework.LocalSavedFile
+import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
+import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
+import com.zhixu.app.data.schedule.background.CourseBackgroundMath
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBackgroundScope
+import com.zhixu.app.data.schedule.background.ResolvedCourseBackground
 import com.zhixu.app.feature.homework.ChaoxingImageLoader
 import com.zhixu.app.feature.homework.LocalFileImageThumbnail
 import com.zhixu.app.feature.homework.attachmentIconFor
@@ -100,11 +108,13 @@ fun CourseDetailSheet(
     timeConfig: ScheduleTimeConfigState,
     resolvedColorHex: String? = null,
     isCustomColor: Boolean = false,
+    resolvedBackground: ResolvedCourseBackground? = null,
     linkedFiles: List<LocalSavedFile> = emptyList(),
     imageLoader: ChaoxingImageLoader? = null,
     onOpenLinkedFile: ((LocalSavedFile) -> Unit)? = null,
     onViewAllLinkedFiles: ((CourseItem) -> Unit)? = null,
     onAddLocalFileForCourse: ((CourseItem) -> Unit)? = null,
+    onOpenBackgroundConfig: ((CourseItem) -> Unit)? = null,
     onSelectColorForTitle: ((title: String, hex: String) -> Unit)? = null,
     onResetColorForTitle: ((title: String) -> Unit)? = null,
     onDismiss: () -> Unit,
@@ -112,6 +122,7 @@ fun CourseDetailSheet(
     onDelete: (CourseItem) -> Unit
 ) {
     val isDark = LocalAppState.current.isDarkTheme
+    val context = LocalContext.current
 
     // Retain last displayed course while the exit animation slides the full panel off-screen
     var retainedCourse by remember { mutableStateOf(course) }
@@ -496,7 +507,111 @@ fun CourseDetailSheet(
                     }
                 }
 
-                if (onSelectColorForTitle != null) {
+                if (onOpenBackgroundConfig != null) {
+                    val effBg = resolvedBackground?.effectiveConfig
+                    val thumbMode = effBg?.mode ?: CourseBackgroundMode.DEFAULT
+                    val thumbSolidArgb = CourseBackgroundMath.parseHexToArgb(effBg?.colorHex)
+                        ?: CourseBackgroundMath.parseHexToArgb(resolvedColorHex)
+                        ?: 0xFF3A82F6.toInt()
+                    val thumbImageConfig = effBg?.takeIf { it.mode == CourseBackgroundMode.IMAGE }
+                    val thumbCacheKey = CourseBackgroundImageStore.cacheKeyFor(thumbImageConfig)
+                    val thumbGifFile = effBg?.takeIf { it.mode == CourseBackgroundMode.GIF }?.imageFileName
+                    var thumbImage by remember(thumbCacheKey) {
+                        mutableStateOf(CourseBackgroundImageStore.getCachedForConfig(thumbImageConfig))
+                    }
+                    var thumbGifAsset by remember(thumbGifFile) {
+                        mutableStateOf(CourseBackgroundGifEngine.getCached(thumbGifFile))
+                    }
+                    LaunchedEffect(thumbCacheKey) {
+                        if (thumbImageConfig != null && thumbImage == null) {
+                            thumbImage = CourseBackgroundImageStore.loadImageBitmapForConfig(context, thumbImageConfig)
+                        }
+                    }
+                    LaunchedEffect(thumbGifFile) {
+                        if (!thumbGifFile.isNullOrBlank() && thumbGifAsset == null) {
+                            thumbGifAsset = CourseBackgroundGifEngine.loadGifAsset(context, thumbGifFile)
+                        }
+                    }
+                    val widgetBadge = if (effBg?.syncToWidget == true) " · 同步桌面组件" else ""
+                    val statusSummary = when {
+                        effBg == null -> "默认配色 · 支持纯色色轮、静态图片与 GIF 动图"
+                        effBg.mode == CourseBackgroundMode.SOLID -> {
+                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                            "自定义纯色（${effBg.colorHex ?: ""}）· $scopeTxt$widgetBadge"
+                        }
+                        effBg.mode == CourseBackgroundMode.GIF -> {
+                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                            "自定义 GIF 动图 · $scopeTxt$widgetBadge"
+                        }
+                        else -> {
+                            val scopeTxt = if (effBg.scope == CourseBackgroundScope.GROUP) "整个同类课程" else "仅当前方块"
+                            "自定义图片背景 · $scopeTxt$widgetBadge"
+                        }
+                    }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onOpenBackgroundConfig(displayCourse) },
+                        colors = CardDefaults.defaultColors(
+                            color = MiuixTheme.colorScheme.secondaryContainer
+                        ),
+                        insideMargin = PaddingValues(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CourseBlockBackgroundPreview(
+                                course = displayCourse,
+                                mode = thumbMode,
+                                defaultPalette = palette,
+                                solidArgb = thumbSolidArgb,
+                                imageBitmap = thumbImage,
+                                gifAsset = thumbGifAsset,
+                                imageLuminance = effBg?.imageLuminance ?: 0.35f,
+                                imageHighVariance = effBg?.imageHighVariance ?: false,
+                                modifier = Modifier
+                                    .width(38.dp)
+                                    .height(48.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Palette,
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "课程方块背景",
+                                        style = MiuixTheme.textStyles.body1,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MiuixTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Text(
+                                    text = statusSummary,
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            SmallStepPill("自定义背景") {
+                                onOpenBackgroundConfig(displayCourse)
+                            }
+                        }
+                    }
+                } else if (onSelectColorForTitle != null) {
                     val activeSwatchIdx = CoursePalette.swatchIndexForHex(resolvedColorHex)
                     val activeColorLabel = if (activeSwatchIdx >= 0) {
                         CoursePalette.swatchNames[activeSwatchIdx]

@@ -49,6 +49,8 @@ import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.data.homework.normalizeCourseLinkKey
+import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
+import com.zhixu.app.data.schedule.background.CourseBackgroundRepository
 import com.zhixu.app.feature.files.DocumentPreviewReaderOverlay
 import com.zhixu.app.feature.files.FilesScreen
 import com.zhixu.app.feature.files.HomeworkCollectionDetailSheet
@@ -64,6 +66,8 @@ import com.zhixu.app.feature.homework.HomeworkViewModel
 import com.zhixu.app.feature.homework.rememberHomeworkBoardTokens
 import com.zhixu.app.feature.schedule.ScheduleScreen
 import com.zhixu.app.feature.schedule.auth.ScheduleAuthHalfSheet
+import com.zhixu.app.feature.schedule.components.CourseBackgroundConfigSheet
+import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.CourseDetailSheet
 import com.zhixu.app.feature.schedule.components.CourseEditorDraft
 import com.zhixu.app.feature.schedule.components.CourseEditorSheet
@@ -125,6 +129,18 @@ fun LiquidGlassScaffold(
     val chaoxingCourseOptions by homeworkViewModel.chaoxingCourseOptions.collectAsState()
     val hitokotoUiState by hitokotoViewModel.uiState.collectAsState()
     val updateScreenState by updateViewModel.state.collectAsState()
+    val courseBackgroundRepo = remember(context) { CourseBackgroundRepository.getInstance(context) }
+    val courseBackgroundsMap by courseBackgroundRepo.backgrounds.collectAsState()
+    var activeBackgroundTransition by remember { mutableStateOf<CourseBackgroundTransitionEvent?>(null) }
+
+    // Automatically release one-shot blur transition & pre-save snapshots once all blocks finish
+    LaunchedEffect(activeBackgroundTransition?.eventId) {
+        val currentId = activeBackgroundTransition?.eventId ?: return@LaunchedEffect
+        delay(1_400L)
+        if (activeBackgroundTransition?.eventId == currentId) {
+            activeBackgroundTransition = null
+        }
+    }
 
     val syncRangeSummary = remember(syncMonthCount) {
         syncViewModel.formatSyncRangeSummary(syncMonthCount)
@@ -133,6 +149,7 @@ fun LiquidGlassScaffold(
 
     // Unified TIER 3 Half-Sheet states (all floating above Liquid Glass Dock with swipe-to-dismiss)
     var inspectingCourse by remember { mutableStateOf<CourseItem?>(null) }
+    var configuringBackgroundCourse by remember { mutableStateOf<CourseItem?>(null) }
     var editingCourseDraft by remember { mutableStateOf<CourseEditorDraft?>(null) }
     var showTimeConfigSheet by rememberSaveable { mutableStateOf(false) }
     var showTeachingWeekSheet by rememberSaveable { mutableStateOf(false) }
@@ -163,6 +180,7 @@ fun LiquidGlassScaffold(
         showSystemCalendarSheet = false
         showAuthHalfSheet = false
         inspectingCourse = null
+        configuringBackgroundCourse = null
         inspectingCollectionId = null
         activeReaderState = null
 
@@ -272,6 +290,7 @@ fun LiquidGlassScaffold(
     val idleTakeoverAnim = remember { Animatable(0f) }
 
     val anySheetOpen = inspectingCourse != null ||
+        configuringBackgroundCourse != null ||
         editingCourseDraft != null ||
         showTimeConfigSheet ||
         showTeachingWeekSheet ||
@@ -378,6 +397,9 @@ fun LiquidGlassScaffold(
                             AppDestination.Schedule -> ScheduleScreen(
                                 scheduleState = syncViewModel.scheduleState,
                                 authStatus = syncState.authStatus,
+                                courseBackgrounds = courseBackgroundsMap,
+                                backgroundTransitionEvent = activeBackgroundTransition,
+                                isAppForeground = isAppForeground,
                                 onOpenAuthSheet = { showAuthHalfSheet = true },
                                 onInspectCourse = { inspectingCourse = it },
                                 onOpenCourseEditor = { editingCourseDraft = it },
@@ -505,6 +527,7 @@ fun LiquidGlassScaffold(
                         timeConfig = syncViewModel.timeConfigState,
                         resolvedColorHex = inspectingCourse?.let { syncViewModel.scheduleState.resolveColorHexFor(it) },
                         isCustomColor = inspectingCourse?.let { syncViewModel.scheduleState.hasUserCustomColor(it.title) } ?: false,
+                        resolvedBackground = inspectingCourse?.let { CourseBackgroundIdentity.resolve(it, courseBackgroundsMap) },
                         linkedFiles = linkedFilesForInspecting,
                         imageLoader = homeworkViewModel.imageLoader,
                         onOpenLinkedFile = { file ->
@@ -539,6 +562,10 @@ fun LiquidGlassScaffold(
                                 Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
                             }
                         },
+                        onOpenBackgroundConfig = { course ->
+                            inspectingCourse = null
+                            configuringBackgroundCourse = course
+                        },
                         onSelectColorForTitle = { title, hex ->
                             syncViewModel.scheduleState.setUserColorForTitle(title, hex)
                         },
@@ -554,6 +581,23 @@ fun LiquidGlassScaffold(
                             syncViewModel.scheduleState.deleteCourse(course.id)
                             inspectingCourse = null
                         }
+                    )
+
+                    // TIER 3A1: Single-Course Custom Background Half-Sheet (color wheel + inline free-rotation cropper)
+                    CourseBackgroundConfigSheet(
+                        course = configuringBackgroundCourse,
+                        allCourses = scheduleCoursesSnapshot,
+                        timeConfig = syncViewModel.timeConfigState,
+                        defaultResolvedHex = configuringBackgroundCourse?.let { syncViewModel.scheduleState.resolveColorHexFor(it) },
+                        resolveDefaultFillForCourse = { target ->
+                            syncViewModel.scheduleState.resolveColorStyleFor(target, appState.isDarkTheme).solidFill
+                        },
+                        backgroundsMap = courseBackgroundsMap,
+                        repository = courseBackgroundRepo,
+                        onBackgroundTransitionTriggered = { event ->
+                            activeBackgroundTransition = event
+                        },
+                        onDismiss = { configuringBackgroundCourse = null }
                     )
 
                     // TIER 3A2: Course Editor Half-Sheet (unified swipe-to-dismiss above Dock)

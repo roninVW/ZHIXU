@@ -18,9 +18,16 @@ import com.zhixu.app.MainActivity
 import com.zhixu.app.R
 import com.zhixu.app.data.homework.HomeworkDatabase
 import com.zhixu.app.data.homework.ScheduleWidgetStateEntity
+import com.zhixu.app.data.homework.toDomain
 import com.zhixu.app.data.schedule.ActiveScheduleSnapshot
 import com.zhixu.app.data.schedule.ResolvedCourseOccurrence
 import com.zhixu.app.data.schedule.ScheduleOccurrenceResolver
+import com.zhixu.app.data.schedule.background.CourseBackgroundCropParams
+import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
+import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
+import com.zhixu.app.data.schedule.background.CourseBackgroundMath
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
 import com.zhixu.app.feature.schedule.model.CalendarDayInfo
 import com.zhixu.app.feature.schedule.model.CoursePalette
 import kotlinx.coroutines.CoroutineScope
@@ -32,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 /**
  * Dynamic visual status of each course occurrence rendered in the 2x3 desktop widget:
@@ -306,6 +314,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         const val EXTRA_APP_WIDGET_ID = "extra_app_widget_id"
         const val EXTRA_DAY_OF_WEEK = "extra_day_of_week"
+        const val DEFAULT_WIDGET_WIDTH_DP: Int = 164
+        const val DEFAULT_SLOT_HEIGHT_DP: Int = 40
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val widgetLocks = ConcurrentHashMap<Int, Mutex>()
@@ -315,10 +325,74 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             lastRenderFingerprints.clear()
         }
 
+        /** Computes the actual course slot width/height aspect ratio for a widget of [minWidthDp]. */
+        fun estimateSlotAspectRatioForWidthDp(minWidthDp: Int): Float {
+            val contentWidthDp = (minWidthDp - 20).coerceIn(110, 460).toFloat()
+            return (contentWidthDp / DEFAULT_SLOT_HEIGHT_DP.toFloat()).coerceIn(2.2f, 7.5f)
+        }
+
+        /** Computes compact, aspect-exact Bitmap pixel dimensions for a course slot on a widget of [minWidthDp]. */
+        fun computeSlotBitmapSize(minWidthDp: Int): Pair<Int, Int> {
+            val aspect = estimateSlotAspectRatioForWidthDp(minWidthDp)
+            val contentWidthDp = (minWidthDp - 20).coerceIn(110, 460).toFloat()
+            val targetW = (contentWidthDp * 2.4f).roundToInt().coerceIn(260, 640)
+            val targetH = (targetW / aspect).roundToInt().coerceIn(72, 168)
+            return targetW to targetH
+        }
+
+        /** Queries the real placed desktop schedule widget's slot aspect ratio for 1:1 crop preview. */
+        fun estimateActiveSlotAspectRatio(context: Context): Float {
+            return runCatching {
+                val appContext = context.applicationContext
+                val ids = getActiveWidgetIds(appContext)
+                if (ids.isEmpty()) return@runCatching CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO
+                val manager = AppWidgetManager.getInstance(appContext)
+                val opts = manager.getAppWidgetOptions(ids.first())
+                val minW = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
+                if (minW > 0) {
+                    estimateSlotAspectRatioForWidthDp(minW)
+                } else {
+                    CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO
+                }
+            }.getOrDefault(CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO)
+        }
+
+        /**
+         * Formats the streamlined second line of a desktop widget course card:
+         * - Omits the redundant "已结束" status tag so ended courses stay uncluttered and leave
+         *   right-side breathing room for custom backgrounds.
+         * - Guarantees zero leading dot/bullet decoration (`·`, `•`, etc.) at the start of line 2.
+         * - Preserves active status tags ("进行中" / "即将开始"), start time, and location cleanly.
+         */
+        fun formatCourseMetaLine(
+            status: WidgetCourseVisualStatus,
+            formattedStartTime: String,
+            location: String
+        ): String {
+            val statusTag: String? = when (status) {
+                WidgetCourseVisualStatus.ONGOING -> "进行中"
+                WidgetCourseVisualStatus.UPCOMING_NEXT -> "即将开始"
+                WidgetCourseVisualStatus.UPCOMING_LATER -> null
+                WidgetCourseVisualStatus.ENDED -> null
+            }
+            fun cleanSegment(raw: String): String =
+                raw.trim().trimStart('·', '•', '・', '●', '◦', '.', ' ').trim()
+
+            val parts = buildList {
+                statusTag?.let { add(it) }
+                val timePart = cleanSegment(formattedStartTime)
+                if (timePart.isNotEmpty()) add(timePart)
+                val locPart = cleanSegment(location)
+                if (locPart.isNotEmpty()) add(locPart)
+            }
+            return parts.joinToString(" · ")
+        }
+
         /**
          * Pure render-fingerprint builder encoding every visible field of a schedule widget instance
-         * (date, teaching week, theme, capacity, course details, and dynamically computed 4-tier
-         * course visual statuses) so background sweeps skip RemoteViews IPC when nothing changed.
+         * (date, teaching week, theme, width/height capacity, course details, independent widget
+         * background crop signature, and dynamically computed 4-tier course visual statuses) so
+         * background sweeps skip RemoteViews IPC when nothing changed.
          */
         fun computeRenderFingerprint(
             appWidgetId: Int,
@@ -331,7 +405,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             statusMap: Map<String, WidgetCourseVisualStatus>,
             minHeightDp: Int,
             isDark: Boolean,
-            targetPage: Int
+            targetPage: Int,
+            courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+            minWidthDp: Int = DEFAULT_WIDGET_WIDTH_DP
         ): String {
             val sb = StringBuilder(256)
             sb.append(appWidgetId).append('|')
@@ -340,12 +416,13 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 .append(teachingWeek).append('|')
                 .append(todayIso).append('|')
                 .append(selectedDayIso).append('|')
-                .append(minHeightDp).append('|')
+                .append(minWidthDp).append('x').append(minHeightDp).append('|')
                 .append(if (isDark) 'D' else 'L').append('|')
                 .append(targetPage).append('|')
                 .append(occurrences.size)
             for (occ in occurrences) {
                 val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
+                val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds)
                 sb.append(';')
                     .append(occ.instanceKey).append(',')
                     .append(status.ordinal).append(',')
@@ -353,6 +430,15 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     .append(occ.course.location).append(',')
                     .append(occ.formattedStartTime).append(',')
                     .append(occ.colorHex.ifBlank { occ.course.colorIndex.toString() })
+                if (syncedBg != null) {
+                    // include synced background + independent widget crop signature so updates always refresh
+                    sb.append(',')
+                    sb.append(syncedBg.mode.wire).append(':')
+                        .append(syncedBg.colorHex.orEmpty()).append(':')
+                        .append(syncedBg.imageFileName.orEmpty()).append(':')
+                        .append(syncedBg.widgetCropParams?.cacheKey.orEmpty()).append(':')
+                        .append(syncedBg.updatedAt)
+                }
             }
             return sb.toString()
         }
@@ -633,8 +719,17 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     timeZone = timeZone
                 )
                 val statusMap = classifyCourseStatuses(occurrences, nowMillis, timeZone)
+                val courseBackgrounds = runCatching {
+                    HomeworkDatabase.getInstance(context).courseBackgroundDao().getAll()
+                        .associate { entity ->
+                            val domain = entity.toDomain()
+                            domain.targetKey to domain
+                        }
+                }.getOrDefault(emptyMap())
 
                 val options = optionsOverride ?: appWidgetManager.getAppWidgetOptions(appWidgetId)
+                val minWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, DEFAULT_WIDGET_WIDTH_DP)
+                    .takeIf { it > 0 } ?: DEFAULT_WIDGET_WIDTH_DP
                 val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 180)
                     .takeIf { it > 0 } ?: 180
                 val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -651,7 +746,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     statusMap = statusMap,
                     minHeightDp = minHeightDp,
                     isDark = isDark,
-                    targetPage = targetPage
+                    targetPage = targetPage,
+                    courseBackgrounds = courseBackgrounds,
+                    minWidthDp = minWidthDp
                 )
                 if (allowSkipIfUnchanged && !didTransition && lastRenderFingerprints[appWidgetId] == fingerprint) {
                     return
@@ -741,6 +838,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     appWidgetId = appWidgetId,
                     occurrences = occurrences,
                     statusMap = statusMap,
+                    courseBackgrounds = courseBackgrounds,
+                    minWidthDp = minWidthDp,
                     minHeightDp = minHeightDp,
                     isDark = isDark,
                     openScheduleIntent = openScheduleIntent
@@ -759,6 +858,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             appWidgetId: Int,
             occurrences: List<ResolvedCourseOccurrence>,
             statusMap: Map<String, WidgetCourseVisualStatus>,
+            courseBackgrounds: Map<String, CourseBlockBackground>,
+            minWidthDp: Int,
             minHeightDp: Int,
             isDark: Boolean,
             openScheduleIntent: PendingIntent
@@ -805,6 +906,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             val endedTitle = ContextCompat.getColor(context, R.color.widget_course_ended_title)
             val endedMeta = ContextCompat.getColor(context, R.color.widget_course_ended_meta)
 
+            val (slotBitmapW, slotBitmapH) = computeSlotBitmapSize(minWidthDp)
+            val slotCornerRadiusPx = (slotBitmapH * 0.18f).coerceIn(14f, 24f)
+
             for (i in pageIds.slots.indices) {
                 val slot = pageIds.slots[i]
                 if (i < visibleCount) {
@@ -812,64 +916,103 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     val style = CoursePalette.styleForHex(occ.colorHex, isDark)
                         ?: CoursePalette.styleFor(occ.course.colorIndex, isDark)
                     val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
+                    val syncedBg = CourseBackgroundIdentity.resolveForWidget(occ.course, courseBackgrounds)
                     val fillArgb = style.solidFill.toArgb()
                     val accentArgb = style.accent.toArgb()
 
-                    val bgArgb: Int
-                    val barArgb: Int
-                    val titleArgb: Int
-                    val metaArgb: Int
-                    val statusTag: String?
-
-                    when (status) {
-                        WidgetCourseVisualStatus.ONGOING -> {
-                            // Active ongoing class: deep accent solid card + high-contrast white bar & tag
-                            bgArgb = accentArgb
-                            barArgb = 0xFFFFFFFF.toInt()
-                            titleArgb = style.solidTitle.toArgb()
-                            metaArgb = style.solidSubtitle.toArgb()
-                            statusTag = "进行中"
-                        }
-                        WidgetCourseVisualStatus.UPCOMING_NEXT -> {
-                            // Immediate upcoming class: vivid solid CoursePalette card as primary visual focus
-                            bgArgb = fillArgb
-                            barArgb = 0xE6FFFFFF.toInt()
-                            titleArgb = style.solidTitle.toArgb()
-                            metaArgb = style.solidSubtitle.toArgb()
-                            statusTag = "即将开始"
-                        }
-                        WidgetCourseVisualStatus.UPCOMING_LATER -> {
-                            // Later future class: calm soft tinted card (NOT heavy solid highlight) + course accent bar
-                            bgArgb = ColorUtils.blendARGB(surfaceColor, fillArgb, if (isDark) 0.22f else 0.13f)
-                            barArgb = accentArgb
-                            titleArgb = textPrimary
-                            metaArgb = textSecondary
-                            statusTag = null
-                        }
-                        WidgetCourseVisualStatus.ENDED -> {
-                            // Ended class: low-saturation gray card with reduced visual weight
-                            bgArgb = endedBg
-                            barArgb = endedBar
-                            titleArgb = endedTitle
-                            metaArgb = endedMeta
-                            statusTag = "已结束"
-                        }
+                    // Try synced custom image/GIF static background adapted to live widget dimensions
+                    val customWidgetBitmap = if (
+                        syncedBg != null &&
+                        (syncedBg.mode == CourseBackgroundMode.IMAGE || syncedBg.mode == CourseBackgroundMode.GIF)
+                    ) {
+                        CourseBackgroundImageStore.renderWidgetSlotBitmap(
+                            context = context,
+                            config = syncedBg,
+                            widthPx = slotBitmapW,
+                            heightPx = slotBitmapH,
+                            cornerRadiusPx = slotCornerRadiusPx,
+                            isEnded = status == WidgetCourseVisualStatus.ENDED
+                        )
+                    } else {
+                        null
                     }
 
                     views.setViewVisibility(slot.containerId, View.VISIBLE)
-                    views.setInt(slot.bgId, "setColorFilter", bgArgb)
-                    views.setInt(slot.barId, "setColorFilter", barArgb)
-                    views.setTextViewText(slot.titleId, occ.course.title)
-                    views.setTextColor(slot.titleId, titleArgb)
 
-                    val loc = occ.course.location.trim()
-                    val metaParts = buildList {
-                        if (statusTag != null) add(statusTag)
-                        add(occ.formattedStartTime)
-                        if (loc.isNotEmpty()) add(loc)
+                    if (customWidgetBitmap != null && syncedBg != null) {
+                        val adaptive = CourseBackgroundMath.adaptiveTextStyleForImage(
+                            meanLuminance = syncedBg.effectiveWidgetLuminance,
+                            isHighVariance = syncedBg.effectiveWidgetHighVariance
+                        )
+                        views.setInt(slot.bgId, "setColorFilter", 0)
+                        views.setImageViewBitmap(slot.bgId, customWidgetBitmap)
+                        views.setInt(slot.barId, "setColorFilter", adaptive.examBarColor.toArgb())
+                        views.setTextColor(slot.titleId, adaptive.titleColor.toArgb())
+                        views.setTextColor(slot.metaId, adaptive.subtitleColor.toArgb())
+                    } else if (syncedBg?.mode == CourseBackgroundMode.SOLID &&
+                        CourseBackgroundMath.parseHexToArgb(syncedBg.colorHex) != null
+                    ) {
+                        val rawSolid = CourseBackgroundMath.parseHexToArgb(syncedBg.colorHex)!!
+                        val effectiveSolid = if (status == WidgetCourseVisualStatus.ENDED) {
+                            ColorUtils.blendARGB(rawSolid, endedBg, 0.45f)
+                        } else {
+                            rawSolid
+                        }
+                        val adaptive = CourseBackgroundMath.adaptiveTextStyleForSolid(effectiveSolid)
+                        views.setImageViewResource(slot.bgId, R.drawable.widget_course_block_bg)
+                        views.setInt(slot.bgId, "setColorFilter", effectiveSolid)
+                        views.setInt(slot.barId, "setColorFilter", adaptive.examBarColor.toArgb())
+                        views.setTextColor(slot.titleId, adaptive.titleColor.toArgb())
+                        views.setTextColor(slot.metaId, adaptive.subtitleColor.toArgb())
+                    } else {
+                        val bgArgb: Int
+                        val barArgb: Int
+                        val titleArgb: Int
+                        val metaArgb: Int
+
+                        when (status) {
+                            WidgetCourseVisualStatus.ONGOING -> {
+                                bgArgb = accentArgb
+                                barArgb = 0xFFFFFFFF.toInt()
+                                titleArgb = style.solidTitle.toArgb()
+                                metaArgb = style.solidSubtitle.toArgb()
+                            }
+                            WidgetCourseVisualStatus.UPCOMING_NEXT -> {
+                                bgArgb = fillArgb
+                                barArgb = 0xE6FFFFFF.toInt()
+                                titleArgb = style.solidTitle.toArgb()
+                                metaArgb = style.solidSubtitle.toArgb()
+                            }
+                            WidgetCourseVisualStatus.UPCOMING_LATER -> {
+                                bgArgb = ColorUtils.blendARGB(surfaceColor, fillArgb, if (isDark) 0.22f else 0.13f)
+                                barArgb = accentArgb
+                                titleArgb = textPrimary
+                                metaArgb = textSecondary
+                            }
+                            WidgetCourseVisualStatus.ENDED -> {
+                                bgArgb = endedBg
+                                barArgb = endedBar
+                                titleArgb = endedTitle
+                                metaArgb = endedMeta
+                            }
+                        }
+                        views.setImageViewResource(slot.bgId, R.drawable.widget_course_block_bg)
+                        views.setInt(slot.bgId, "setColorFilter", bgArgb)
+                        views.setInt(slot.barId, "setColorFilter", barArgb)
+                        views.setTextColor(slot.titleId, titleArgb)
+                        views.setTextColor(slot.metaId, metaArgb)
                     }
-                    views.setTextViewText(slot.metaId, metaParts.joinToString(" · "))
-                    views.setTextColor(slot.metaId, metaArgb)
+
+                    views.setTextViewText(slot.titleId, occ.course.title)
+
+                    views.setTextViewText(
+                        slot.metaId,
+                        formatCourseMetaLine(
+                            status = status,
+                            formattedStartTime = occ.formattedStartTime,
+                            location = occ.course.location
+                        )
+                    )
 
                     views.setOnClickPendingIntent(
                         slot.containerId,

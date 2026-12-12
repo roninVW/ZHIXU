@@ -1,5 +1,6 @@
 package com.zhixu.app.feature.schedule.view
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,15 +24,32 @@ import androidx.compose.material.icons.rounded.AccessTime
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
+import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
+import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
+import com.zhixu.app.data.schedule.background.CourseBackgroundMath
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
+import com.zhixu.app.data.schedule.background.CourseBlockGifBackdrop
+import com.zhixu.app.data.schedule.background.ResolvedCourseBackground
+import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
+import com.zhixu.app.feature.schedule.components.CourseBlockBlurTransitionSurface
 import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
@@ -63,6 +81,9 @@ fun TraditionalScheduleView(
     listState: LazyListState,
     topBarInset: Dp,
     dockBottomPadding: Dp,
+    courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
     onPlayEasterEggSound: (ScheduleEasterEggCharacter) -> Unit = {},
     onCourseClick: (CourseItem) -> Unit,
@@ -178,6 +199,9 @@ fun TraditionalScheduleView(
                     TraditionalScheduleItemCard(
                         occurrence = occurrence,
                         palette = state.resolveColorStyleFor(occurrence.course, isDark),
+                        customBackground = CourseBackgroundIdentity.resolve(occurrence.course, courseBackgrounds),
+                        backgroundTransitionEvent = backgroundTransitionEvent,
+                        isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
                         onClick = { onCourseClick(occurrence.course) }
                     )
@@ -200,6 +224,9 @@ fun TraditionalScheduleView(
                     TraditionalScheduleItemCard(
                         occurrence = occurrence,
                         palette = state.resolveColorStyleFor(occurrence.course, isDark),
+                        customBackground = CourseBackgroundIdentity.resolve(occurrence.course, courseBackgrounds),
+                        backgroundTransitionEvent = backgroundTransitionEvent,
+                        isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
                         onClick = { onCourseClick(occurrence.course) }
                     )
@@ -221,10 +248,41 @@ fun TraditionalScheduleView(
 private fun TraditionalScheduleItemCard(
     occurrence: DayCourseOccurrence,
     palette: CourseColorStyle,
+    customBackground: ResolvedCourseBackground? = null,
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isPageVisible: Boolean = true,
     timeConfig: ScheduleTimeConfigState,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val course = occurrence.course
+    val instanceKey = remember(course) { CourseBackgroundIdentity.instanceKey(course) }
+    val effBg = customBackground?.effectiveConfig
+    val customSolidColor = if (effBg?.mode == CourseBackgroundMode.SOLID) {
+        CourseBackgroundMath.parseHexToArgb(effBg.colorHex)?.let { Color(it) }
+    } else {
+        null
+    }
+    val customImgConfig = effBg?.takeIf { it.mode == CourseBackgroundMode.IMAGE }
+    val customImgCacheKey = CourseBackgroundImageStore.cacheKeyFor(customImgConfig)
+    val customGifFile = if (effBg?.mode == CourseBackgroundMode.GIF) effBg.imageFileName else null
+    var customImgBitmap by remember(customImgCacheKey) {
+        mutableStateOf(CourseBackgroundImageStore.getCachedForConfig(customImgConfig))
+    }
+    var customGifAsset by remember(customGifFile) {
+        mutableStateOf(CourseBackgroundGifEngine.getCached(customGifFile))
+    }
+    LaunchedEffect(customImgCacheKey) {
+        if (customImgConfig != null && customImgBitmap == null) {
+            customImgBitmap = CourseBackgroundImageStore.loadImageBitmapForConfig(context, customImgConfig)
+        }
+    }
+    LaunchedEffect(customGifFile) {
+        if (!customGifFile.isNullOrBlank() && customGifAsset == null) {
+            customGifAsset = CourseBackgroundGifEngine.loadGifAsset(context, customGifFile)
+        }
+    }
+    val accentColor = customSolidColor ?: palette.accent
     val timeSummary = if (occurrence.renderAsAllDay) {
         buildString {
             append(course.formattedDateTimeSummary(timeConfig))
@@ -251,13 +309,62 @@ private fun TraditionalScheduleItemCard(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .height(58.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(palette.solidFill)
-            )
+            if (effBg?.mode == CourseBackgroundMode.IMAGE && customImgBitmap != null) {
+                CourseBlockBlurTransitionSurface(
+                    instanceKey = instanceKey,
+                    transitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isPageVisible,
+                    modifier = Modifier
+                        .width(42.dp)
+                        .height(58.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                ) {
+                    Image(
+                        bitmap = customImgBitmap!!,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            } else if (effBg?.mode == CourseBackgroundMode.GIF && customGifAsset?.firstFrame != null) {
+                val gifAdaptive = remember(effBg.imageLuminance, effBg.imageHighVariance) {
+                    CourseBackgroundMath.adaptiveTextStyleForImage(effBg.imageLuminance, effBg.imageHighVariance)
+                }
+                CourseBlockBlurTransitionSurface(
+                    instanceKey = instanceKey,
+                    transitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isPageVisible,
+                    modifier = Modifier
+                        .width(42.dp)
+                        .height(58.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                ) {
+                    CourseBlockGifBackdrop(
+                        slotKey = "trad_${instanceKey}_${occurrence.day.isoDate}",
+                        gifAsset = customGifAsset!!,
+                        adaptiveStyle = gifAdaptive,
+                        isPageVisible = isPageVisible,
+                        cropParams = effBg.cropParams,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            } else {
+                CourseBlockBlurTransitionSurface(
+                    instanceKey = instanceKey,
+                    transitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isPageVisible,
+                    modifier = Modifier
+                        .width(4.dp)
+                        .height(58.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(customSolidColor ?: palette.solidFill)
+                    )
+                }
+            }
 
             Column(
                 modifier = Modifier.weight(1f),
@@ -277,7 +384,7 @@ private fun TraditionalScheduleItemCard(
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    MiuixTagBadge(text = course.displayTypeName, accent = palette.accent)
+                    MiuixTagBadge(text = course.displayTypeName, accent = accentColor)
                 }
 
                 Row(
@@ -287,7 +394,7 @@ private fun TraditionalScheduleItemCard(
                     Icon(
                         imageVector = Icons.Rounded.AccessTime,
                         contentDescription = null,
-                        tint = palette.accent,
+                        tint = accentColor,
                         modifier = Modifier.size(14.dp)
                     )
                     Text(

@@ -1,0 +1,349 @@
+package com.zhixu.app.data.schedule.background
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.zhixu.app.data.homework.HomeworkDatabase
+import com.zhixu.app.data.homework.toDomain
+import com.zhixu.app.data.homework.toEntity
+import com.zhixu.app.feature.schedule.model.CourseItem
+import com.zhixu.app.feature.schedule.model.CoursePalette
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
+import com.zhixu.app.feature.schedule.widget.WidgetRefreshTarget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Independent repository managing persisted custom course-block backgrounds (`course_block_backgrounds`
+ * Room table + `filesDir/course_backgrounds/` image/GIF files).
+ *
+ * Completely decoupled from course records and schedule sync so user customizations survive
+ * recompositions, restarts, week switches, and remote timetable syncs cleanly.
+ * Automatically triggers an immediate desktop schedule widget refresh whenever a background
+ * configuration changes.
+ */
+class CourseBackgroundRepository private constructor(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val dao = HomeworkDatabase.getInstance(appContext).courseBackgroundDao()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _backgrounds = MutableStateFlow<Map<String, CourseBlockBackground>>(emptyMap())
+    val backgrounds: StateFlow<Map<String, CourseBlockBackground>> = _backgrounds.asStateFlow()
+
+    init {
+        scope.launch {
+            dao.observeAll().collect { entities ->
+                val map = LinkedHashMap<String, CourseBlockBackground>(entities.size)
+                for (entity in entities) {
+                    val domain = entity.toDomain()
+                    map[domain.targetKey] = domain
+                }
+                _backgrounds.value = map
+            }
+        }
+    }
+
+    /**
+     * Saves a custom solid-color background for either the selected [course] instance or its
+     * entire stable course group.
+     */
+    suspend fun saveSolidBackground(
+        course: CourseItem,
+        applyScope: CourseBackgroundScope,
+        colorHex: String,
+        syncToWidget: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedHex = CoursePalette.normalizeHex(colorHex)
+                ?: throw IllegalArgumentException("无效的颜色值：$colorHex")
+            val instKey = CourseBackgroundIdentity.instanceKey(course)
+            val grpKey = CourseBackgroundIdentity.groupKey(course)
+            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+
+            val oldFiles = mutableSetOf<String>()
+            dao.getByTargetKey(targetKey)?.imageFileName?.let { oldFiles.add(it) }
+            if (applyScope == CourseBackgroundScope.GROUP) {
+                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                dao.deleteByTargetKey(instKey)
+            }
+
+            val config = CourseBlockBackground(
+                targetKey = targetKey,
+                scope = applyScope,
+                mode = CourseBackgroundMode.SOLID,
+                colorHex = normalizedHex,
+                imageFileName = null,
+                syncToWidget = syncToWidget,
+                updatedAt = System.currentTimeMillis()
+            )
+            dao.upsert(config.toEntity())
+            cleanupUnreferencedImages(oldFiles)
+            notifyScheduleWidgetsImmediately()
+        }
+    }
+
+    /**
+     * Persists a static image background with ONE shared original image file on disk and
+     * completely independent crop parameters for main page ([cropParams]) and desktop widget
+     * ([widgetCropParams]).
+     */
+    suspend fun saveImageBackground(
+        course: CourseItem,
+        applyScope: CourseBackgroundScope,
+        newSourceBitmap: Bitmap?,
+        croppedBitmap: Bitmap?,
+        existingImageFileName: String?,
+        existingIsSharedSource: Boolean,
+        existingLuminance: Float,
+        existingHighVariance: Boolean,
+        cropParams: CourseBackgroundCropParams,
+        syncToWidget: Boolean = false,
+        widgetCropParams: CourseBackgroundCropParams? = null,
+        widgetLuminance: Float? = null,
+        widgetHighVariance: Boolean? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val instKey = CourseBackgroundIdentity.instanceKey(course)
+            val grpKey = CourseBackgroundIdentity.groupKey(course)
+            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+
+            val normMainCrop = cropParams.normalized()
+            val savedFileName: String
+            val meanLum: Float
+            val highVar: Boolean
+            val isSharedSource: Boolean
+
+            when {
+                newSourceBitmap != null -> {
+                    // Persist ONE shared original source file on disk (no duplicate storage)
+                    val persisted = CourseBackgroundImageStore.persistSharedSourceBitmap(
+                        context = appContext,
+                        sourceBitmap = newSourceBitmap,
+                        mainCropParams = normMainCrop,
+                        preCroppedMainBitmap = croppedBitmap
+                    )
+                    savedFileName = persisted.fileName
+                    meanLum = persisted.meanLuminance
+                    highVar = persisted.isHighVariance
+                    isSharedSource = true
+                }
+                !existingImageFileName.isNullOrBlank() && existingIsSharedSource -> {
+                    // Reuse the exact same shared original file on disk; only update crop params & warm cache
+                    savedFileName = existingImageFileName
+                    isSharedSource = true
+                    if (croppedBitmap != null && !croppedBitmap.isRecycled) {
+                        val sampled = CourseBackgroundImageStore.sampleBitmapLuminance(croppedBitmap)
+                        meanLum = sampled.meanLuminance
+                        highVar = sampled.isHighVariance
+                        CourseBackgroundImageStore.warmSharedCropCache(savedFileName, normMainCrop, croppedBitmap)
+                    } else {
+                        meanLum = existingLuminance.coerceIn(0f, 1f)
+                        highVar = existingHighVariance
+                    }
+                }
+                croppedBitmap != null -> {
+                    // Legacy pre-cropped image being re-cropped on main page
+                    val persisted = CourseBackgroundImageStore.persistCroppedBitmap(appContext, croppedBitmap)
+                    savedFileName = persisted.fileName
+                    meanLum = persisted.meanLuminance
+                    highVar = persisted.isHighVariance
+                    isSharedSource = false
+                }
+                else -> {
+                    savedFileName = existingImageFileName?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalArgumentException("请先选择并裁剪背景图片")
+                    meanLum = existingLuminance.coerceIn(0f, 1f)
+                    highVar = existingHighVariance
+                    isSharedSource = existingIsSharedSource
+                }
+            }
+
+            val oldFiles = mutableSetOf<String>()
+            dao.getByTargetKey(targetKey)?.imageFileName
+                ?.takeIf { it != savedFileName }
+                ?.let { oldFiles.add(it) }
+
+            if (applyScope == CourseBackgroundScope.GROUP) {
+                dao.getByTargetKey(instKey)?.imageFileName
+                    ?.takeIf { it != savedFileName }
+                    ?.let { oldFiles.add(it) }
+                dao.deleteByTargetKey(instKey)
+            }
+
+            val config = CourseBlockBackground(
+                targetKey = targetKey,
+                scope = applyScope,
+                mode = CourseBackgroundMode.IMAGE,
+                colorHex = null,
+                imageFileName = savedFileName,
+                cropParams = normMainCrop,
+                imageLuminance = meanLum,
+                imageHighVariance = highVar,
+                syncToWidget = syncToWidget,
+                isSharedSource = isSharedSource,
+                widgetCropParams = widgetCropParams?.normalized(),
+                widgetImageLuminance = widgetLuminance?.coerceIn(0f, 1f),
+                widgetImageHighVariance = widgetHighVariance,
+                updatedAt = System.currentTimeMillis()
+            )
+            dao.upsert(config.toEntity())
+            cleanupUnreferencedImages(oldFiles)
+            notifyScheduleWidgetsImmediately()
+        }
+    }
+
+    /**
+     * Persists an animated GIF background (preserving original animated GIF file in local storage)
+     * for either the single instance or entire stable course group, alongside optional independent
+     * desktop-widget crop parameters for its static frame 0 preview.
+     */
+    suspend fun saveGifBackground(
+        course: CourseItem,
+        applyScope: CourseBackgroundScope,
+        gifDraft: GifPreviewDraft?,
+        existingGifFileName: String?,
+        existingLuminance: Float,
+        existingHighVariance: Boolean,
+        cropParams: CourseBackgroundCropParams = CourseBackgroundCropParams(),
+        syncToWidget: Boolean = false,
+        widgetCropParams: CourseBackgroundCropParams? = null,
+        widgetLuminance: Float? = null,
+        widgetHighVariance: Boolean? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val instKey = CourseBackgroundIdentity.instanceKey(course)
+            val grpKey = CourseBackgroundIdentity.groupKey(course)
+            val targetKey = if (applyScope == CourseBackgroundScope.INSTANCE) instKey else grpKey
+
+            val savedFileName: String
+            val meanLum: Float
+            val highVar: Boolean
+            if (gifDraft != null) {
+                val persisted = CourseBackgroundGifEngine.persistGifDraft(appContext, gifDraft)
+                savedFileName = persisted.fileName
+                meanLum = existingLuminance.coerceIn(0f, 1f)
+                highVar = existingHighVariance
+            } else {
+                savedFileName = existingGifFileName?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("请先选择 GIF 动图")
+                meanLum = existingLuminance.coerceIn(0f, 1f)
+                highVar = existingHighVariance
+            }
+
+            val oldFiles = mutableSetOf<String>()
+            dao.getByTargetKey(targetKey)?.imageFileName
+                ?.takeIf { it != savedFileName }
+                ?.let { oldFiles.add(it) }
+
+            if (applyScope == CourseBackgroundScope.GROUP) {
+                dao.getByTargetKey(instKey)?.imageFileName
+                    ?.takeIf { it != savedFileName }
+                    ?.let { oldFiles.add(it) }
+                dao.deleteByTargetKey(instKey)
+            }
+
+            val config = CourseBlockBackground(
+                targetKey = targetKey,
+                scope = applyScope,
+                mode = CourseBackgroundMode.GIF,
+                colorHex = null,
+                imageFileName = savedFileName,
+                cropParams = cropParams.normalized(),
+                imageLuminance = meanLum,
+                imageHighVariance = highVar,
+                syncToWidget = syncToWidget,
+                widgetCropParams = widgetCropParams?.normalized(),
+                widgetImageLuminance = widgetLuminance?.coerceIn(0f, 1f),
+                widgetImageHighVariance = widgetHighVariance,
+                updatedAt = System.currentTimeMillis()
+            )
+            dao.upsert(config.toEntity())
+            cleanupUnreferencedImages(oldFiles)
+            notifyScheduleWidgetsImmediately()
+        }
+    }
+
+    /**
+     * Restores the default course color rules for the chosen [applyScope] and refreshes widgets.
+     */
+    suspend fun resetToDefault(
+        course: CourseItem,
+        applyScope: CourseBackgroundScope
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val instKey = CourseBackgroundIdentity.instanceKey(course)
+            val grpKey = CourseBackgroundIdentity.groupKey(course)
+            val oldFiles = mutableSetOf<String>()
+
+            if (applyScope == CourseBackgroundScope.INSTANCE) {
+                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                val groupExists = dao.getByTargetKey(grpKey)
+                    ?.let { CourseBackgroundMode.fromWire(it.mode) != CourseBackgroundMode.DEFAULT }
+                    ?: false
+                if (groupExists) {
+                    dao.upsert(
+                        CourseBlockBackground(
+                            targetKey = instKey,
+                            scope = CourseBackgroundScope.INSTANCE,
+                            mode = CourseBackgroundMode.DEFAULT,
+                            syncToWidget = false,
+                            updatedAt = System.currentTimeMillis()
+                        ).toEntity()
+                    )
+                } else {
+                    dao.deleteByTargetKey(instKey)
+                }
+            } else {
+                dao.getByTargetKey(grpKey)?.imageFileName?.let { oldFiles.add(it) }
+                dao.getByTargetKey(instKey)?.imageFileName?.let { oldFiles.add(it) }
+                dao.deleteByTargetKey(grpKey)
+                dao.deleteByTargetKey(instKey)
+            }
+
+            cleanupUnreferencedImages(oldFiles)
+            notifyScheduleWidgetsImmediately()
+        }
+    }
+
+    private suspend fun cleanupUnreferencedImages(candidates: Set<String>) {
+        for (fileName in candidates) {
+            if (fileName.isBlank()) continue
+            val refs = dao.countImageReferences(fileName)
+            if (refs <= 0) {
+                CourseBackgroundImageStore.deleteImageFile(appContext, fileName)
+            }
+        }
+    }
+
+    private fun notifyScheduleWidgetsImmediately() {
+        runCatching {
+            ScheduleWidgetProvider.clearRenderFingerprints()
+            if (ScheduleWidgetProvider.getActiveWidgetIds(appContext).isNotEmpty()) {
+                ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
+                    context = appContext,
+                    reason = WidgetRefreshReason.DATA_CHANGED,
+                    force = true,
+                    target = WidgetRefreshTarget.SCHEDULE_ONLY
+                )
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: CourseBackgroundRepository? = null
+
+        fun getInstance(context: Context): CourseBackgroundRepository =
+            instance ?: synchronized(this) {
+                instance ?: CourseBackgroundRepository(context.applicationContext).also { instance = it }
+            }
+    }
+}

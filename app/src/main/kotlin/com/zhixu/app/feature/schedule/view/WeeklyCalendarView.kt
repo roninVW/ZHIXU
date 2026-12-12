@@ -45,10 +45,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +64,17 @@ import androidx.compose.ui.zIndex
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.zhixu.app.core.LocalAppState
+import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
+import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
+import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
+import com.zhixu.app.data.schedule.background.CourseBackgroundMath
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
+import com.zhixu.app.data.schedule.background.CourseBlockGifBackdrop
+import com.zhixu.app.data.schedule.background.ResolvedCourseBackground
+import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
+import com.zhixu.app.feature.schedule.components.CourseBlockBlurTransitionSurface
+import com.zhixu.app.feature.schedule.components.CourseBlockImageBackdrop
 import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
@@ -108,6 +122,9 @@ fun WeeklyCalendarView(
     collapseProgress: Float,
     dockBottomPadding: Dp,
     showTeacherOnCards: Boolean,
+    courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
     onPlayEasterEggSound: (ScheduleEasterEggCharacter) -> Unit = {},
     onCourseClick: (CourseItem) -> Unit,
@@ -452,6 +469,9 @@ fun WeeklyCalendarView(
                                     isDark = isDark,
                                     isWideScreen = isWideScreen,
                                     showTeacher = showTeacherOnCards,
+                                    courseBackgrounds = courseBackgrounds,
+                                    backgroundTransitionEvent = backgroundTransitionEvent,
+                                    isPageVisible = isPageVisible,
                                     onCourseClick = { occ ->
                                         state.selectDay(occ.day.dayOfWeek)
                                         onCourseClick(occ.course)
@@ -609,6 +629,9 @@ fun WeeklyCalendarView(
                                                 AllDayEventPill(
                                                     occurrence = occ,
                                                     palette = state.resolveColorStyleFor(occ.course, isDark),
+                                                    customBackground = CourseBackgroundIdentity.resolve(occ.course, courseBackgrounds),
+                                                    backgroundTransitionEvent = backgroundTransitionEvent,
+                                                    isPageVisible = isPageVisible,
                                                     onClick = {
                                                         state.selectDay(day.dayOfWeek)
                                                         onCourseClick(occ.course)
@@ -642,6 +665,9 @@ private fun AnimatedWeekCourseOverlay(
     isDark: Boolean,
     isWideScreen: Boolean,
     showTeacher: Boolean,
+    courseBackgrounds: Map<String, CourseBlockBackground>,
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
+    isPageVisible: Boolean,
     onCourseClick: (DayCourseOccurrence) -> Unit
 ) {
     var nextSlotCounter by remember { mutableIntStateOf(0) }
@@ -695,6 +721,9 @@ private fun AnimatedWeekCourseOverlay(
                     laneIndex = laneIndex,
                     laneCount = laneCount,
                     palette = state.resolveColorStyleFor(slot.occurrence.course, isDark),
+                    customBackground = CourseBackgroundIdentity.resolve(slot.occurrence.course, courseBackgrounds),
+                    backgroundTransitionEvent = backgroundTransitionEvent,
+                    isPageVisible = isPageVisible,
                     isWideScreen = isWideScreen,
                     showTeacher = showTeacher,
                     onClick = { onCourseClick(slot.occurrence) },
@@ -778,6 +807,9 @@ private fun AnimatedIdentityCourseBlock(
     laneIndex: Int,
     laneCount: Int,
     palette: CourseColorStyle,
+    customBackground: ResolvedCourseBackground,
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
+    isPageVisible: Boolean,
     isWideScreen: Boolean,
     showTeacher: Boolean,
     onClick: () -> Unit,
@@ -837,6 +869,9 @@ private fun AnimatedIdentityCourseBlock(
     SolidCourseBlock(
         course = occ.course,
         palette = palette,
+        customBackground = customBackground,
+        backgroundTransitionEvent = backgroundTransitionEvent,
+        isPageVisible = isPageVisible,
         spanLabel = occ.spanPositionLabel,
         height = animatedHeightDp,
         isWideScreen = isWideScreen,
@@ -966,9 +1001,48 @@ private fun SectionAxisCell(
 private fun AllDayEventPill(
     occurrence: DayCourseOccurrence,
     palette: CourseColorStyle,
+    customBackground: ResolvedCourseBackground? = null,
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isPageVisible: Boolean = true,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val course = occurrence.course
+    val instanceKey = remember(course) { CourseBackgroundIdentity.instanceKey(course) }
+    val eff = customBackground?.effectiveConfig
+    val solidArgb = if (eff?.mode == CourseBackgroundMode.SOLID) {
+        CourseBackgroundMath.parseHexToArgb(eff.colorHex)
+    } else {
+        null
+    }
+    val imgConfig = eff?.takeIf { it.mode == CourseBackgroundMode.IMAGE }
+    val imgCacheKey = CourseBackgroundImageStore.cacheKeyFor(imgConfig)
+    val gifFile = if (eff?.mode == CourseBackgroundMode.GIF) eff.imageFileName else null
+    var cachedImg by remember(imgCacheKey) { mutableStateOf(CourseBackgroundImageStore.getCachedForConfig(imgConfig)) }
+    var cachedGif by remember(gifFile) { mutableStateOf(CourseBackgroundGifEngine.getCached(gifFile)) }
+    LaunchedEffect(imgCacheKey) {
+        if (imgConfig != null && cachedImg == null) {
+            cachedImg = CourseBackgroundImageStore.loadImageBitmapForConfig(context, imgConfig)
+        }
+    }
+    LaunchedEffect(gifFile) {
+        if (!gifFile.isNullOrBlank() && cachedGif == null) {
+            cachedGif = CourseBackgroundGifEngine.loadGifAsset(context, gifFile)
+        }
+    }
+    val hasMediaBackdrop = (eff?.mode == CourseBackgroundMode.IMAGE && cachedImg != null) ||
+        (eff?.mode == CourseBackgroundMode.GIF && cachedGif?.firstFrame != null)
+    val adaptive = when {
+        hasMediaBackdrop ->
+            CourseBackgroundMath.adaptiveTextStyleForImage(
+                eff.imageLuminance,
+                eff.imageHighVariance
+            )
+        solidArgb != null -> CourseBackgroundMath.adaptiveTextStyleForSolid(solidArgb)
+        else -> null
+    }
+    val fillColor = solidArgb?.let { Color(it) } ?: palette.solidFill
+
     val prefix = when (course.eventType) {
         ScheduleEventType.EXAM -> "[考]"
         ScheduleEventType.OTHER -> "[${course.displayTypeName.take(1)}]"
@@ -979,19 +1053,53 @@ private fun AllDayEventPill(
             .fillMaxWidth()
             .height(20.dp)
             .clip(RoundedCornerShape(4.dp))
-            .background(palette.solidFill)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 3.dp),
+            .clickable(onClick = onClick),
         contentAlignment = Alignment.CenterStart
     ) {
+        CourseBlockBlurTransitionSurface(
+            instanceKey = instanceKey,
+            transitionEvent = backgroundTransitionEvent,
+            isPageVisible = isPageVisible,
+            modifier = Modifier.matchParentSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(fillColor)
+            )
+            if (eff?.mode == CourseBackgroundMode.IMAGE && cachedImg != null && adaptive != null) {
+                CourseBlockImageBackdrop(
+                    imageBitmap = cachedImg!!,
+                    adaptiveStyle = adaptive,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (eff?.mode == CourseBackgroundMode.GIF && cachedGif != null && adaptive != null) {
+                CourseBlockGifBackdrop(
+                    slotKey = "allday_${instanceKey}_${occurrence.day.isoDate}",
+                    gifAsset = cachedGif!!,
+                    adaptiveStyle = adaptive,
+                    isPageVisible = isPageVisible,
+                    cropParams = eff.cropParams,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
         Text(
             text = if (prefix.isNotEmpty()) "$prefix${course.title}" else course.title,
-            fontSize = 9.sp,
-            lineHeight = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.solidTitle,
+            style = TextStyle(
+                fontSize = 9.sp,
+                lineHeight = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = adaptive?.titleColor ?: palette.solidTitle,
+                shadow = if (hasMediaBackdrop && adaptive != null) {
+                    Shadow(adaptive.shadowColor, Offset(0f, 1f), 2.5f)
+                } else {
+                    null
+                }
+            ),
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 3.dp)
         )
     }
 }
@@ -1000,6 +1108,9 @@ private fun AllDayEventPill(
 private fun SolidCourseBlock(
     course: CourseItem,
     palette: CourseColorStyle,
+    customBackground: ResolvedCourseBackground? = null,
+    backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
+    isPageVisible: Boolean = true,
     spanLabel: String?,
     height: Dp,
     isWideScreen: Boolean,
@@ -1007,6 +1118,64 @@ private fun SolidCourseBlock(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val instanceKey = remember(course) { CourseBackgroundIdentity.instanceKey(course) }
+    val effBg = customBackground?.effectiveConfig
+    val customSolidArgb = if (effBg?.mode == CourseBackgroundMode.SOLID) {
+        CourseBackgroundMath.parseHexToArgb(effBg.colorHex)
+    } else {
+        null
+    }
+    val customImageConfig = effBg?.takeIf { it.mode == CourseBackgroundMode.IMAGE }
+    val customImageCacheKey = CourseBackgroundImageStore.cacheKeyFor(customImageConfig)
+    val customGifFile = if (effBg?.mode == CourseBackgroundMode.GIF) effBg.imageFileName else null
+    var customImageBitmap by remember(customImageCacheKey) {
+        mutableStateOf(CourseBackgroundImageStore.getCachedForConfig(customImageConfig))
+    }
+    var customGifAsset by remember(customGifFile) {
+        mutableStateOf(CourseBackgroundGifEngine.getCached(customGifFile))
+    }
+    LaunchedEffect(customImageCacheKey) {
+        if (customImageConfig != null && customImageBitmap == null) {
+            customImageBitmap = CourseBackgroundImageStore.loadImageBitmapForConfig(context, customImageConfig)
+        }
+    }
+    LaunchedEffect(customGifFile) {
+        if (!customGifFile.isNullOrBlank() && customGifAsset == null) {
+            customGifAsset = CourseBackgroundGifEngine.loadGifAsset(context, customGifFile)
+        }
+    }
+
+    val usingCustomImage = effBg?.mode == CourseBackgroundMode.IMAGE && customImageBitmap != null
+    val usingCustomGif = effBg?.mode == CourseBackgroundMode.GIF && customGifAsset?.firstFrame != null
+    val usingMediaBackdrop = usingCustomImage || usingCustomGif
+    val adaptiveStyle = when {
+        usingMediaBackdrop -> CourseBackgroundMath.adaptiveTextStyleForImage(
+            meanLuminance = effBg.imageLuminance,
+            isHighVariance = effBg.imageHighVariance
+        )
+        customSolidArgb != null -> CourseBackgroundMath.adaptiveTextStyleForSolid(customSolidArgb)
+        else -> null
+    }
+    val blockFillColor = when {
+        customSolidArgb != null -> Color(customSolidArgb)
+        else -> palette.solidFill
+    }
+    val titleColor = adaptiveStyle?.titleColor ?: palette.solidTitle
+    val subtitleColor = adaptiveStyle?.subtitleColor ?: palette.solidSubtitle
+    val teacherColor = adaptiveStyle?.teacherColor ?: palette.solidSubtitle.copy(alpha = 0.85f)
+    val badgeBgColor = adaptiveStyle?.badgeBgColor ?: Color.White.copy(alpha = if (course.eventType == ScheduleEventType.EXAM) 0.28f else 0.20f)
+    val examBarColor = adaptiveStyle?.examBarColor ?: Color.White.copy(alpha = 0.85f)
+    val textShadow = if (usingMediaBackdrop && adaptiveStyle != null) {
+        Shadow(
+            color = adaptiveStyle.shadowColor,
+            offset = Offset(0f, 1f),
+            blurRadius = 3f
+        )
+    } else {
+        null
+    }
+
     val isExam = course.eventType == ScheduleEventType.EXAM
     val isOtherType = course.eventType == ScheduleEventType.OTHER
     val showTypeBadge = isExam || isOtherType
@@ -1063,98 +1232,144 @@ private fun SolidCourseBlock(
         .toInt()
         .coerceIn(if (height >= 44.dp) 2 else 1, 6)
 
-    Row(
+    Box(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(4.dp))
-            .background(palette.solidFill)
             .clickable(onClick = onClick)
     ) {
-        if (isExam) {
+        // Lightweight 3-phase 20px Gaussian blur crossfade surface (zero overhead when idle)
+        CourseBlockBlurTransitionSurface(
+            instanceKey = instanceKey,
+            transitionEvent = backgroundTransitionEvent,
+            isPageVisible = isPageVisible,
+            modifier = Modifier.matchParentSize()
+        ) {
             Box(
                 modifier = Modifier
-                    .width(2.5.dp)
-                    .fillMaxHeight()
-                    .background(Color.White.copy(alpha = 0.85f))
+                    .fillMaxSize()
+                    .background(blockFillColor)
             )
+            if (usingCustomImage && customImageBitmap != null && adaptiveStyle != null) {
+                CourseBlockImageBackdrop(
+                    imageBitmap = customImageBitmap!!,
+                    adaptiveStyle = adaptiveStyle,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else if (usingCustomGif && customGifAsset != null && adaptiveStyle != null) {
+                CourseBlockGifBackdrop(
+                    slotKey = "grid_${instanceKey}_${course.dayOfWeek}_${course.startMinute}",
+                    gifAsset = customGifAsset!!,
+                    adaptiveStyle = adaptiveStyle,
+                    isPageVisible = isPageVisible,
+                    cropParams = effBg.cropParams,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
 
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .padding(
-                    horizontal = if (isWideScreen) 4.5.dp else 2.5.dp,
-                    vertical = verticalPadDp
-                ),
-            verticalArrangement = Arrangement.spacedBy(1.5.dp)
-        ) {
-            if (showTypeBadge || !spanLabel.isNullOrBlank()) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (showTypeBadge) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(Color.White.copy(alpha = if (isExam) 0.28f else 0.20f))
-                                .padding(horizontal = 3.dp, vertical = 0.5.dp)
-                        ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isExam) {
+                Box(
+                    modifier = Modifier
+                        .width(2.5.dp)
+                        .fillMaxHeight()
+                        .background(examBarColor)
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(
+                        horizontal = if (isWideScreen) 4.5.dp else 2.5.dp,
+                        vertical = verticalPadDp
+                    ),
+                verticalArrangement = Arrangement.spacedBy(1.5.dp)
+            ) {
+                if (showTypeBadge || !spanLabel.isNullOrBlank()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (showTypeBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(badgeBgColor)
+                                    .padding(horizontal = 3.dp, vertical = 0.5.dp)
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    style = TextStyle(
+                                        fontSize = 8.sp,
+                                        lineHeight = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = titleColor,
+                                        shadow = textShadow
+                                    ),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        if (!spanLabel.isNullOrBlank() && isWideScreen) {
                             Text(
-                                text = badgeText,
-                                fontSize = 8.sp,
-                                lineHeight = 9.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.solidTitle,
-                                maxLines = 1
+                                text = spanLabel,
+                                style = TextStyle(
+                                    fontSize = 8.sp,
+                                    lineHeight = 9.5.sp,
+                                    color = subtitleColor,
+                                    shadow = textShadow
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    if (!spanLabel.isNullOrBlank() && isWideScreen) {
-                        Text(
-                            text = spanLabel,
-                            fontSize = 8.sp,
-                            lineHeight = 9.5.sp,
-                            color = palette.solidSubtitle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
-            }
 
-            Text(
-                text = course.title,
-                fontSize = titleFontSize,
-                lineHeight = titleLineHeight,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.solidTitle,
-                maxLines = titleMaxLines,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            if (showLocation) {
                 Text(
-                    text = course.location,
-                    fontSize = locationFontSize,
-                    lineHeight = locationLineHeight,
-                    color = palette.solidSubtitle,
-                    softWrap = true,
-                    maxLines = locationMaxLines,
-                    overflow = TextOverflow.Clip
-                )
-            }
-
-            if (showTeacherLine) {
-                Text(
-                    text = course.teacher,
-                    fontSize = if (isWideScreen) 9.sp else 8.sp,
-                    lineHeight = 10.sp,
-                    color = palette.solidSubtitle.copy(alpha = 0.85f),
-                    maxLines = 1,
+                    text = course.title,
+                    style = TextStyle(
+                        fontSize = titleFontSize,
+                        lineHeight = titleLineHeight,
+                        fontWeight = FontWeight.SemiBold,
+                        color = titleColor,
+                        shadow = textShadow
+                    ),
+                    maxLines = titleMaxLines,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                if (showLocation) {
+                    Text(
+                        text = course.location,
+                        style = TextStyle(
+                            fontSize = locationFontSize,
+                            lineHeight = locationLineHeight,
+                            color = subtitleColor,
+                            shadow = textShadow
+                        ),
+                        softWrap = true,
+                        maxLines = locationMaxLines,
+                        overflow = TextOverflow.Clip
+                    )
+                }
+
+                if (showTeacherLine) {
+                    Text(
+                        text = course.teacher,
+                        style = TextStyle(
+                            fontSize = if (isWideScreen) 9.sp else 8.sp,
+                            lineHeight = 10.sp,
+                            color = teacherColor,
+                            shadow = textShadow
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }

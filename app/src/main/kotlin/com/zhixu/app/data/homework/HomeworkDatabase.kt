@@ -19,6 +19,11 @@ import androidx.room.Transaction
 import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.zhixu.app.data.schedule.background.CourseBackgroundCropParams
+import com.zhixu.app.data.schedule.background.CourseBackgroundFillMode
+import com.zhixu.app.data.schedule.background.CourseBackgroundMode
+import com.zhixu.app.data.schedule.background.CourseBackgroundScope
+import com.zhixu.app.data.schedule.background.CourseBlockBackground
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -316,6 +321,68 @@ data class CalendarExportEventEntity(
     val contentHash: String,
     val exportedAt: Long
 )
+
+/**
+ * Independent persistent store for per-block (`instance`) and per-course-identity (`group`)
+ * custom backgrounds. Stores only local file names & normalized crop parameters — never raw image
+ * bytes and never mutating [com.zhixu.app.feature.schedule.model.CourseItem].
+ */
+@Entity(
+    tableName = "course_block_backgrounds",
+    indices = [
+        Index("scope"),
+        Index("imageFileName")
+    ]
+)
+data class CourseBlockBackgroundEntity(
+    @PrimaryKey val targetKey: String,
+    val scope: String,
+    val mode: String,
+    val colorHex: String? = null,
+    val imageFileName: String? = null,
+    val cropScale: Float = 1f,
+    val cropOffsetX: Float = 0f,
+    val cropOffsetY: Float = 0f,
+    val cropAspectRatio: Float = 0.62f,
+    val cropRotationDeg: Float = 0f,
+    val cropFillMode: String = "gradient_blur",
+    val imageLuminance: Float = 0.35f,
+    val imageHighVariance: Int = 0,
+    val syncToWidget: Int = 0,
+    val isSharedSource: Int = 0,
+    val widgetCropScale: Float = 1f,
+    val widgetCropOffsetX: Float = 0f,
+    val widgetCropOffsetY: Float = 0f,
+    val widgetCropAspectRatio: Float = 3.6f,
+    val widgetCropRotationDeg: Float = 0f,
+    val widgetCropFillMode: String = "gradient_blur",
+    val widgetImageLuminance: Float = -1f,
+    val widgetImageHighVariance: Int = -1,
+    val hasCustomWidgetCrop: Int = 0,
+    val updatedAt: Long = 0L
+)
+
+@Dao
+interface CourseBackgroundDao {
+
+    @Query("SELECT * FROM course_block_backgrounds")
+    fun observeAll(): Flow<List<CourseBlockBackgroundEntity>>
+
+    @Query("SELECT * FROM course_block_backgrounds")
+    suspend fun getAll(): List<CourseBlockBackgroundEntity>
+
+    @Query("SELECT * FROM course_block_backgrounds WHERE targetKey = :targetKey LIMIT 1")
+    suspend fun getByTargetKey(targetKey: String): CourseBlockBackgroundEntity?
+
+    @Upsert
+    suspend fun upsert(entity: CourseBlockBackgroundEntity)
+
+    @Query("DELETE FROM course_block_backgrounds WHERE targetKey = :targetKey")
+    suspend fun deleteByTargetKey(targetKey: String)
+
+    @Query("SELECT COUNT(*) FROM course_block_backgrounds WHERE imageFileName = :imageFileName")
+    suspend fun countImageReferences(imageFileName: String): Int
+}
 
 @Dao
 interface HomeworkDao {
@@ -650,13 +717,15 @@ interface HomeworkDao {
         TriggeredCourseReminderEntity::class,
         ScheduledCourseAlarmEntity::class,
         ScheduleWidgetStateEntity::class,
-        CalendarExportEventEntity::class
+        CalendarExportEventEntity::class,
+        CourseBlockBackgroundEntity::class
     ],
-    version = 6,
+    version = 10,
     exportSchema = false
 )
 abstract class HomeworkDatabase : RoomDatabase() {
     abstract fun dao(): HomeworkDao
+    abstract fun courseBackgroundDao(): CourseBackgroundDao
 
     companion object {
         const val DB_NAME = "chaoxing_homework.db"
@@ -1031,6 +1100,77 @@ abstract class HomeworkDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Safe, non-destructive migration from v6 to v7 adding independent `course_block_backgrounds`
+         * storage for per-instance and per-course-identity custom solid/image backgrounds.
+         */
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `course_block_backgrounds` (
+                        `targetKey` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `mode` TEXT NOT NULL,
+                        `colorHex` TEXT,
+                        `imageFileName` TEXT,
+                        `cropScale` REAL NOT NULL,
+                        `cropOffsetX` REAL NOT NULL,
+                        `cropOffsetY` REAL NOT NULL,
+                        `cropAspectRatio` REAL NOT NULL,
+                        `imageLuminance` REAL NOT NULL,
+                        `imageHighVariance` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`targetKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_course_block_backgrounds_scope` ON `course_block_backgrounds` (`scope`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_course_block_backgrounds_imageFileName` ON `course_block_backgrounds` (`imageFileName`)")
+            }
+        }
+
+        /**
+         * Safe, non-destructive migration from v7 to v8 adding desktop-widget sync toggle column
+         * (`syncToWidget`) to `course_block_backgrounds`.
+         */
+        val MIGRATION_7_8: Migration = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN syncToWidget INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /**
+         * Safe, non-destructive migration from v8 to v9 adding shared-source flag, main-page free
+         * rotation persistence, and independent desktop-widget crop & left-zone readability fields
+         * to `course_block_backgrounds`.
+         */
+        val MIGRATION_8_9: Migration = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN cropRotationDeg REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN isSharedSource INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropScale REAL NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropOffsetX REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropOffsetY REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropAspectRatio REAL NOT NULL DEFAULT 3.6")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropRotationDeg REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetImageLuminance REAL NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetImageHighVariance INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN hasCustomWidgetCrop INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /**
+         * Safe, non-destructive migration from v9 to v10 adding independent out-of-bounds fill mode
+         * columns (`cropFillMode` & `widgetCropFillMode`: `gradient_blur` / `image_stitch`).
+         */
+        val MIGRATION_9_10: Migration = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN cropFillMode TEXT NOT NULL DEFAULT 'gradient_blur'")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropFillMode TEXT NOT NULL DEFAULT 'gradient_blur'")
+            }
+        }
+
         @Volatile
         private var instance: HomeworkDatabase? = null
 
@@ -1041,7 +1181,17 @@ abstract class HomeworkDatabase : RoomDatabase() {
                     HomeworkDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
+                    )
                     .build()
                     .also { instance = it }
             }
@@ -1275,3 +1425,78 @@ fun HomeworkCollectionEntity.toDomain(attachments: List<CollectionAttachmentItem
         updatedAt = updatedAt,
         attachments = attachments.sortedWith(compareBy<CollectionAttachmentItem> { it.orderIndex }.thenBy { it.createdAt })
     )
+
+fun CourseBlockBackgroundEntity.toDomain(): CourseBlockBackground = CourseBlockBackground(
+    targetKey = targetKey,
+    scope = CourseBackgroundScope.fromWire(scope),
+    mode = CourseBackgroundMode.fromWire(mode),
+    colorHex = colorHex,
+    imageFileName = imageFileName,
+    cropParams = CourseBackgroundCropParams(
+        scale = cropScale,
+        offsetX = cropOffsetX,
+        offsetY = cropOffsetY,
+        aspectRatio = cropAspectRatio,
+        rotationDeg = cropRotationDeg,
+        fillMode = CourseBackgroundFillMode.fromWire(cropFillMode)
+    ).normalized(),
+    imageLuminance = imageLuminance.coerceIn(0f, 1f),
+    imageHighVariance = imageHighVariance != 0,
+    syncToWidget = syncToWidget != 0,
+    isSharedSource = isSharedSource != 0,
+    widgetCropParams = if (hasCustomWidgetCrop != 0) {
+        CourseBackgroundCropParams(
+            scale = widgetCropScale,
+            offsetX = widgetCropOffsetX,
+            offsetY = widgetCropOffsetY,
+            aspectRatio = widgetCropAspectRatio,
+            rotationDeg = widgetCropRotationDeg,
+            fillMode = CourseBackgroundFillMode.fromWire(widgetCropFillMode)
+        ).normalized()
+    } else {
+        null
+    },
+    widgetImageLuminance = widgetImageLuminance.takeIf { it in 0f..1f },
+    widgetImageHighVariance = when (widgetImageHighVariance) {
+        0 -> false
+        1 -> true
+        else -> null
+    },
+    updatedAt = updatedAt
+)
+
+fun CourseBlockBackground.toEntity(): CourseBlockBackgroundEntity {
+    val normMain = cropParams.normalized()
+    val normWidget = widgetCropParams?.normalized()
+    return CourseBlockBackgroundEntity(
+        targetKey = targetKey,
+        scope = scope.wire,
+        mode = mode.wire,
+        colorHex = colorHex,
+        imageFileName = imageFileName,
+        cropScale = normMain.scale,
+        cropOffsetX = normMain.offsetX,
+        cropOffsetY = normMain.offsetY,
+        cropAspectRatio = normMain.aspectRatio,
+        cropRotationDeg = normMain.rotationDeg,
+        cropFillMode = normMain.fillMode.wire,
+        imageLuminance = imageLuminance,
+        imageHighVariance = if (imageHighVariance) 1 else 0,
+        syncToWidget = if (syncToWidget) 1 else 0,
+        isSharedSource = if (isSharedSource) 1 else 0,
+        widgetCropScale = normWidget?.scale ?: 1f,
+        widgetCropOffsetX = normWidget?.offsetX ?: 0f,
+        widgetCropOffsetY = normWidget?.offsetY ?: 0f,
+        widgetCropAspectRatio = normWidget?.aspectRatio ?: CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO,
+        widgetCropRotationDeg = normWidget?.rotationDeg ?: 0f,
+        widgetCropFillMode = (normWidget?.fillMode ?: CourseBackgroundFillMode.GRADIENT_BLUR).wire,
+        widgetImageLuminance = widgetImageLuminance?.coerceIn(0f, 1f) ?: -1f,
+        widgetImageHighVariance = when (widgetImageHighVariance) {
+            true -> 1
+            false -> 0
+            null -> -1
+        },
+        hasCustomWidgetCrop = if (normWidget != null) 1 else 0,
+        updatedAt = updatedAt
+    )
+}
