@@ -432,28 +432,32 @@ fun CourseBlockGifBackdrop(
 
     val currentFrame = gifAsset.frames.getOrNull(frameIndex.coerceIn(0, (gifAsset.frames.size - 1).coerceAtLeast(0)))
     val safeCrop = cropParams.normalized()
-    var activeFillBackdrop by remember(gifAsset.fileName, safeCrop.fillMode) {
+    var activeFillBackdrop by remember(gifAsset.fileName, safeCrop.fillMode, safeCrop.progressiveBlur) {
         mutableStateOf(
-            if (safeCrop.fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) {
-                CourseBackgroundEdgeBlurEngine.getCachedBackdrop(gifAsset.fileName, CourseBackgroundFillMode.GRADIENT_BLUR)
-                    ?: gifAsset.edgeBlurBackdrop
+            if (safeCrop.progressiveBlur) {
+                CourseBackgroundEdgeBlurEngine.getCachedBackdrop(
+                    cacheKey = gifAsset.fileName,
+                    fillMode = safeCrop.fillMode,
+                    progressiveBlur = true
+                ) ?: gifAsset.edgeBlurBackdrop?.takeIf { it.fillMode == safeCrop.fillMode }
             } else {
                 null
             }
         )
     }
-    LaunchedEffect(gifAsset.fileName, safeCrop.fillMode, safeCrop.isDefaultIdentity) {
+    LaunchedEffect(gifAsset.fileName, safeCrop.fillMode, safeCrop.progressiveBlur, safeCrop.isDefaultIdentity) {
         if (
             !safeCrop.isDefaultIdentity &&
-            safeCrop.fillMode == CourseBackgroundFillMode.GRADIENT_BLUR &&
-            activeFillBackdrop == null
+            safeCrop.progressiveBlur &&
+            activeFillBackdrop?.fillMode != safeCrop.fillMode
         ) {
             val firstBmp = gifAsset.firstFrameBitmap
             if (firstBmp != null && !firstBmp.isRecycled) {
                 activeFillBackdrop = CourseBackgroundEdgeBlurEngine.getOrBuildBackdrop(
                     cacheKey = gifAsset.fileName.takeIf { it.isNotBlank() },
                     sourceBitmap = firstBmp,
-                    fillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+                    fillMode = safeCrop.fillMode,
+                    progressiveBlur = true
                 )
             }
         }
@@ -494,8 +498,8 @@ fun CourseBlockGifBackdrop(
                     val dispWInt = geom.displayWidth.roundToInt().coerceAtLeast(1)
                     val dispHInt = geom.displayHeight.roundToInt().coerceAtLeast(1)
 
-                    if (geom.hasOutOfBoundsArea && safeCrop.fillMode == CourseBackgroundFillMode.IMAGE_STITCH) {
-                        // Direct normal-order live GIF repeat (1234 -> 1234-1234-1234), zero mirroring or softening
+                    if (geom.hasOutOfBoundsArea && !safeCrop.progressiveBlur) {
+                        // Crisp live GIF tiling in REPEAT (1234-1234-1234) or MIRROR (4321-1234-4321) order
                         val halfDiag = hypot(size.width, size.height) * 0.5f
                         val dw = geom.displayWidth.coerceAtLeast(1f)
                         val dh = geom.displayHeight.coerceAtLeast(1f)
@@ -503,6 +507,7 @@ fun CourseBlockGifBackdrop(
                         val maxTx = ceil((halfDiag - geom.localShiftX - dw * 0.5f) / dw).toInt().coerceIn(0, 5)
                         val minTy = floor((-halfDiag - geom.localShiftY + dh * 0.5f) / dh).toInt().coerceIn(-5, 0)
                         val maxTy = ceil((halfDiag - geom.localShiftY - dh * 0.5f) / dh).toInt().coerceIn(0, 5)
+                        val useMirror = safeCrop.fillMode == CourseBackgroundFillMode.MIRROR
                         withTransform({
                             translate(left = cx, top = cy)
                             rotate(degrees = geom.rotationDeg, pivot = Offset.Zero)
@@ -513,13 +518,31 @@ fun CourseBlockGifBackdrop(
                         }) {
                             for (ty in minTy..maxTy) {
                                 val oy = (ty * dh).roundToInt()
+                                val flipY = useMirror && ((ty and 1) != 0)
                                 for (tx in minTx..maxTx) {
                                     val ox = (tx * dw).roundToInt()
-                                    drawImage(
-                                        image = currentFrame,
-                                        dstOffset = IntOffset(ox, oy),
-                                        dstSize = IntSize(dispWInt, dispHInt)
-                                    )
+                                    val flipX = useMirror && ((tx and 1) != 0)
+                                    if (flipX || flipY) {
+                                        withTransform({
+                                            scale(
+                                                scaleX = if (flipX) -1f else 1f,
+                                                scaleY = if (flipY) -1f else 1f,
+                                                pivot = Offset(ox + dw * 0.5f, oy + dh * 0.5f)
+                                            )
+                                        }) {
+                                            drawImage(
+                                                image = currentFrame,
+                                                dstOffset = IntOffset(ox, oy),
+                                                dstSize = IntSize(dispWInt, dispHInt)
+                                            )
+                                        }
+                                    } else {
+                                        drawImage(
+                                            image = currentFrame,
+                                            dstOffset = IntOffset(ox, oy),
+                                            dstSize = IntSize(dispWInt, dispHInt)
+                                        )
+                                    }
                                 }
                             }
                         }

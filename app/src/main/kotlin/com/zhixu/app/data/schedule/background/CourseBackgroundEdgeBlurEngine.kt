@@ -26,10 +26,9 @@ import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin pixel buffer representing a source image extended outward on all 4 sides using
- * normal-order tiling (`1234 -> 1234-1234-1234`, strictly NO mirroring or flipping):
- * - [CourseBackgroundFillMode.IMAGE_STITCH]: crisp unmodified normal-order repeat.
- * - [CourseBackgroundFillMode.GRADIENT_BLUR]: progressive outward Gaussian blur built directly
- *   on top of the exact same normal-order repeated base.
+ * either [CourseBackgroundFillMode.REPEAT] (`1234-1234-1234`) or [CourseBackgroundFillMode.MIRROR]
+ * (`4321-1234-4321`), optionally layered with progressive outward Gaussian blur when
+ * [progressiveBlur] is `true`.
  */
 data class ExtendedBlurRaw(
     val width: Int,
@@ -38,7 +37,8 @@ data class ExtendedBlurRaw(
     val sourceWorkHeight: Int,
     val padPx: Int,
     val pixelsArgb: IntArray,
-    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+    val progressiveBlur: Boolean = true
 ) {
     val padFractionX: Float
         get() = padPx.toFloat() / sourceWorkWidth.coerceAtLeast(1).toFloat()
@@ -57,21 +57,22 @@ data class ExtendedBlurBackdrop(
     val composeImage: ImageBitmap,
     val padFractionX: Float,
     val padFractionY: Float,
-    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+    val progressiveBlur: Boolean = true
 )
 
 /**
  * Unified lightweight out-of-bounds background fill engine shared across main-page course blocks,
  * desktop schedule widgets, inline crop previews, and animated GIF backgrounds.
  *
- * Both fill modes share the exact same normal-order repeating base (`1234 -> 1234-1234-1234` along
- * both horizontal and vertical axes, with ZERO mirroring, flipping, or distortion):
- * 1. **[CourseBackgroundFillMode.IMAGE_STITCH]**: Direct crisp normal-order repetition via
- *    `Shader.TileMode.REPEAT` (no extra softening or warping).
- * 2. **[CourseBackgroundFillMode.GRADIENT_BLUR]**: Builds a 4-level separable Gaussian blur
- *    pyramid directly over the normal-order repeated canvas and blends continuously outward by
- *    Euclidean distance outside the original image rect so the subject remains crisp while blur
- *    smoothly deepens outward.
+ * Out-of-bounds tiling arrangement ([CourseBackgroundFillMode]) and outward progressive blur
+ * (`progressiveBlur: Boolean`) are orthogonal:
+ * 1. **[CourseBackgroundFillMode.REPEAT]**: Normal-order repetition (`1234 -> 1234-1234-1234`).
+ * 2. **[CourseBackgroundFillMode.MIRROR]**: Alternating mirrored repetition (`1234 -> 4321-1234-4321`),
+ *    matching `Shader.TileMode.MIRROR` 1:1.
+ * 3. **`progressiveBlur` toggle**: When enabled, builds a 4-level separable Gaussian blur pyramid
+ *    directly over the chosen tiled base and blends continuously outward by Euclidean distance
+ *    outside the original image rect; when disabled, renders the crisp tiled base directly.
  */
 object CourseBackgroundEdgeBlurEngine {
 
@@ -89,12 +90,13 @@ object CourseBackgroundEdgeBlurEngine {
 
     fun getCachedBackdrop(
         cacheKey: String?,
-        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+        progressiveBlur: Boolean = true,
         spanBucket: Int = 1
     ): ExtendedBlurBackdrop? {
         if (cacheKey.isNullOrBlank()) return null
-        val bucket = if (fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) spanBucket.coerceIn(0, 2) else 0
-        return backdropCache.get("$cacheKey|${fillMode.wire}|b$bucket")
+        val bucket = if (progressiveBlur) spanBucket.coerceIn(0, 2) else 0
+        return backdropCache.get("$cacheKey|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket")
     }
 
     fun evict(cacheKeyPrefix: String?) {
@@ -116,6 +118,219 @@ object CourseBackgroundEdgeBlurEngine {
         if (length <= 1) return 0
         val mod = coord % length
         return if (mod < 0) mod + length else mod
+    }
+
+    /**
+     * Wraps any integer coordinate cleanly into `[0 until length]` in alternating mirrored tile
+     * order (`1234 -> ...4321-1234-4321...`), matching Android `Shader.TileMode.MIRROR` 1:1.
+     */
+    fun mirrorTileIndex(coord: Int, length: Int): Int {
+        if (length <= 1) return 0
+        val tile = Math.floorDiv(coord, length)
+        val rem = Math.floorMod(coord, length)
+        return if ((tile and 1) == 0) rem else (length - 1 - rem)
+    }
+
+    /**
+     * Fits a saved crop viewport of aspect ratio [cropAspectRatio] strictly inside
+     * ([outputWidth], [outputHeight]) without stretching or compressing. Any leftover width/height
+     * is seamlessly padded by the active [CourseBackgroundFillMode].
+     */
+    fun computeAspectLockedViewport(
+        outputWidth: Float,
+        outputHeight: Float,
+        cropAspectRatio: Float
+    ): Pair<Float, Float> {
+        val ow = outputWidth.coerceAtLeast(1f)
+        val oh = outputHeight.coerceAtLeast(1f)
+        val targetAspect = cropAspectRatio.coerceIn(0.32f, 8.0f)
+        val outAspect = ow / oh
+        return if (outAspect >= targetAspect) {
+            (oh * targetAspect) to oh
+        } else {
+            ow to (ow / targetAspect)
+        }
+    }
+
+    /**
+     * Returns `true` when any corner of the full viewport ([viewportWidth] x [viewportHeight])
+     * extends outside the rotated/shifted source rectangle defined by [geom].
+     */
+    fun hasOutOfBoundsForViewport(
+        geom: FreeRotatedCropGeometry,
+        viewportWidth: Float,
+        viewportHeight: Float
+    ): Boolean {
+        val halfVw = viewportWidth.coerceAtLeast(1f) * 0.5f
+        val halfVh = viewportHeight.coerceAtLeast(1f) * 0.5f
+        val halfDispW = geom.displayWidth.coerceAtLeast(1f) * 0.5f
+        val halfDispH = geom.displayHeight.coerceAtLeast(1f) * 0.5f
+        val rad = -geom.rotationDeg * (PI / 180.0)
+        val c = cos(rad).toFloat()
+        val s = kotlin.math.sin(rad).toFloat()
+        val signsX = floatArrayOf(-1f, 1f, 1f, -1f)
+        val signsY = floatArrayOf(-1f, -1f, 1f, 1f)
+        for (i in 0 until 4) {
+            val vx = signsX[i] * halfVw
+            val vy = signsY[i] * halfVh
+            val rx = vx * c - vy * s - geom.localShiftX
+            val ry = vx * s + vy * c - geom.localShiftY
+            if (abs(rx) > halfDispW + 0.5f || abs(ry) > halfDispH + 0.5f) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Smooth left-to-right blur weight (`[0f..1f]`) for the desktop widget's progressive Gaussian
+     * blur text scrim across a configurable coverage [widthFraction] (`[0.30f..1.00f]`, default
+     * `0.78f`): stays full-strength behind left-aligned course text (`x <= fullEnd`), then tapers
+     * smoothly via cubic smoothstep to `0f` (100% crisp unblurred background) by `x >= widthFraction`.
+     */
+    fun horizontalProgressiveBlurWeight(
+        xFrac: Float,
+        widthFraction: Float = 0.78f
+    ): Float {
+        val x = xFrac.coerceIn(0f, 1f)
+        val endX = if (widthFraction.isFinite()) widthFraction.coerceIn(0.30f, 1.00f) else 0.78f
+        val fullEnd = (endX * (0.22f / 0.78f)).coerceIn(0.08f, endX - 0.12f)
+        val fadeSpan = (endX - fullEnd).coerceAtLeast(0.01f)
+        return when {
+            x <= fullEnd -> 1f
+            x >= endX -> 0f
+            else -> 1f - smoothstep((x - fullEnd) / fadeSpan)
+        }
+    }
+
+    /**
+     * Pure-Kotlin left-to-right progressive Gaussian blur text-zone scrim applied strictly to a
+     * desktop widget background pixel buffer (never blurring foreground text or icons).
+     * Computes a compact half-resolution 2-level blur pyramid (< 2 ms) and bilinearly interpolates
+     * across `x` so there is zero banding, zero hard seam, and zero large intermediate blur layers.
+     */
+    fun applyHorizontalProgressiveBlurPixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        meanLuminance: Float,
+        isHighVariance: Boolean,
+        widthFraction: Float = 0.78f
+    ): IntArray {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        val out = pixels.copyOf()
+        if (w < 4 || h < 4 || pixels.size < w * h) return out
+
+        val bw = (w / 2).coerceAtLeast(16).coerceAtMost(w)
+        val bh = (h / 2).coerceAtLeast(12).coerceAtMost(h)
+        val halfBuf = IntArray(bw * bh)
+        for (y in 0 until bh) {
+            val sy = ((y + 0.5f) * h / bh).toInt().coerceIn(0, h - 1)
+            val sRow = sy * w
+            val dRow = y * bw
+            for (x in 0 until bw) {
+                val sx = ((x + 0.5f) * w / bw).toInt().coerceIn(0, w - 1)
+                halfBuf[dRow + x] = pixels[sRow + sx] or (0xFF shl 24)
+            }
+        }
+
+        val rLight = (bh * 0.08f).roundToInt().coerceIn(2, 5)
+        val rStrong = (bh * 0.22f).roundToInt().coerceIn(rLight + 3, 14)
+        val blurLight = halfBuf.copyOf().also { boxBlur3PassOpaqueArgb(it, bw, bh, rLight) }
+        val blurStrong = halfBuf.also { boxBlur3PassOpaqueArgb(it, bw, bh, rStrong) }
+
+        val lum = meanLuminance.coerceIn(0f, 1f)
+        val useDarkInk = lum >= 0.64f && !isHighVariance
+        val tintRgb = if (useDarkInk) 0xFFFFFFFF.toInt() else 0xFF0A0D12.toInt()
+        val maxTintAlpha = if (useDarkInk) {
+            if (lum < 0.76f) 0.30f else 0.22f
+        } else {
+            when {
+                isHighVariance && lum >= 0.45f -> 0.34f
+                isHighVariance -> 0.26f
+                lum >= 0.45f -> 0.28f
+                else -> 0.18f
+            }
+        }
+
+        val maxX = (w - 1).coerceAtLeast(1).toFloat()
+        val maxY = (h - 1).coerceAtLeast(1).toFloat()
+        val maxBx = (bw - 1).coerceAtLeast(0).toFloat()
+        val maxBy = (bh - 1).coerceAtLeast(0).toFloat()
+
+        // Precompute per-column blur & tint weights once
+        val colBlur = FloatArray(w) { x ->
+            horizontalProgressiveBlurWeight(x / maxX, widthFraction = widthFraction)
+        }
+
+        for (y in 0 until h) {
+            val fy = (y / maxY) * maxBy
+            val y0 = fy.toInt().coerceIn(0, bh - 1)
+            val y1 = (y0 + 1).coerceAtMost(bh - 1)
+            val wy = fy - y0
+            val rowOff = y * w
+            val bRow0 = y0 * bw
+            val bRow1 = y1 * bw
+
+            for (x in 0 until w) {
+                val b = colBlur[x]
+                if (b <= 0.001f) continue
+                val fx = (x / maxX) * maxBx
+                val x0 = fx.toInt().coerceIn(0, bw - 1)
+                val x1 = (x0 + 1).coerceAtMost(bw - 1)
+                val wx = fx - x0
+
+                val sharpPx = pixels[rowOff + x]
+                val lightPx = sampleBilinear(blurLight, bRow0, bRow1, x0, x1, wx, wy)
+                val blurredPx = if (b >= 0.45f) {
+                    val strongPx = sampleBilinear(blurStrong, bRow0, bRow1, x0, x1, wx, wy)
+                    blendRgb(lightPx, strongPx, smoothstep((b - 0.45f) / 0.55f))
+                } else {
+                    blendRgb(sharpPx, lightPx, smoothstep(b / 0.45f))
+                }
+                val tintW = (maxTintAlpha * b).coerceIn(0f, 0.45f)
+                out[rowOff + x] = blendRgb(blurredPx, tintRgb, tintW)
+            }
+        }
+        return out
+    }
+
+    /** Applies [applyHorizontalProgressiveBlurPixels] in-place onto a mutable ARGB_8888 [Bitmap]. */
+    fun applyHorizontalProgressiveBlurToBitmap(
+        bitmap: Bitmap,
+        meanLuminance: Float,
+        isHighVariance: Boolean,
+        widthFraction: Float = 0.78f
+    ) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 4 || h < 4 || !bitmap.isMutable) return
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val blurred = applyHorizontalProgressiveBlurPixels(
+            pixels = pixels,
+            width = w,
+            height = h,
+            meanLuminance = meanLuminance,
+            isHighVariance = isHighVariance,
+            widthFraction = widthFraction
+        )
+        bitmap.setPixels(blurred, 0, w, 0, 0, w, h)
+    }
+
+    private fun sampleBilinear(
+        buf: IntArray,
+        row0: Int,
+        row1: Int,
+        x0: Int,
+        x1: Int,
+        wx: Float,
+        wy: Float
+    ): Int {
+        val top = blendRgb(buf[row0 + x0], buf[row0 + x1], wx)
+        val bot = blendRgb(buf[row1 + x0], buf[row1 + x1], wx)
+        return blendRgb(top, bot, wy)
     }
 
     /**
@@ -159,83 +374,93 @@ object CourseBackgroundEdgeBlurEngine {
     }
 
     /**
-     * Pure-Kotlin unified dispatcher building extended out-of-bounds pixels for either
-     * [CourseBackgroundFillMode.GRADIENT_BLUR] or [CourseBackgroundFillMode.IMAGE_STITCH] on top
-     * of the exact same normal-order repeated pixel grid (`1234 -> 1234-1234-1234`).
+     * Pure-Kotlin unified dispatcher building extended out-of-bounds pixels using either
+     * [CourseBackgroundFillMode.REPEAT] (`1234-1234-1234`) or [CourseBackgroundFillMode.MIRROR]
+     * (`4321-1234-4321`), optionally followed by outward progressive Gaussian blur when
+     * [progressiveBlur] is `true`.
      */
     fun buildExtendedPixels(
         sourcePixels: IntArray,
         sourceWidth: Int,
         sourceHeight: Int,
-        fillMode: CourseBackgroundFillMode,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+        progressiveBlur: Boolean = true,
         padRatio: Float = DEFAULT_PAD_RATIO,
         gradientSpanScale: Float = 0.78f
-    ): ExtendedBlurRaw = when (fillMode) {
-        CourseBackgroundFillMode.GRADIENT_BLUR -> buildProgressiveBlurPixels(
+    ): ExtendedBlurRaw = if (progressiveBlur) {
+        buildProgressiveBlurPixels(
             sourcePixels = sourcePixels,
             sourceWidth = sourceWidth,
             sourceHeight = sourceHeight,
+            fillMode = fillMode,
             padRatio = padRatio,
             gradientSpanScale = gradientSpanScale
         )
-        CourseBackgroundFillMode.IMAGE_STITCH -> buildStitchedExtensionPixels(
+    } else {
+        buildStitchedExtensionPixels(
             sourcePixels = sourcePixels,
             sourceWidth = sourceWidth,
             sourceHeight = sourceHeight,
+            fillMode = fillMode,
             padRatio = padRatio
         )
     }
 
-    /** Convenience entry point defaulting to progressive gradient blur over normal-order repeat. */
+    /** Convenience entry point defaulting to progressive gradient blur over [fillMode]. */
     fun buildExtendedBlurredPixels(
         sourcePixels: IntArray,
         sourceWidth: Int,
         sourceHeight: Int,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
         padRatio: Float = DEFAULT_PAD_RATIO,
         gradientSpanScale: Float = 0.78f
     ): ExtendedBlurRaw = buildProgressiveBlurPixels(
         sourcePixels = sourcePixels,
         sourceWidth = sourceWidth,
         sourceHeight = sourceHeight,
+        fillMode = fillMode,
         padRatio = padRatio,
         gradientSpanScale = gradientSpanScale
     )
 
     /**
-     * Shared normal-order repeat canvas builder (`1234 -> 1234-1234-1234` horizontally & vertically).
-     * Strictly preserves original pixel order and orientation with ZERO mirroring, flipping, or blur.
+     * Shared tiled base canvas builder supporting BOTH orthogonal arrangements:
+     * - [CourseBackgroundFillMode.REPEAT]: `1234 -> 1234-1234-1234`
+     * - [CourseBackgroundFillMode.MIRROR]: `1234 -> 4321-1234-4321`
      */
-    private fun buildNormalRepeatCanvas(
+    private fun buildTiledCanvas(
         opaqueSrc: IntArray,
         w: Int,
         h: Int,
-        padPx: Int
+        padPx: Int,
+        fillMode: CourseBackgroundFillMode
     ): IntArray {
         val extW = w + padPx * 2
         val extH = h + padPx * 2
-        val repeated = IntArray(extW * extH)
+        val tiled = IntArray(extW * extH)
+        val useMirror = fillMode == CourseBackgroundFillMode.MIRROR
         for (ey in 0 until extH) {
-            val ry = repeatIndex(ey - padPx, h)
+            val ry = if (useMirror) mirrorTileIndex(ey - padPx, h) else repeatIndex(ey - padPx, h)
             val dstRow = ey * extW
             val srcRow = ry * w
             for (ex in 0 until extW) {
-                val rx = repeatIndex(ex - padPx, w)
-                repeated[dstRow + ex] = opaqueSrc[srcRow + rx]
+                val rx = if (useMirror) mirrorTileIndex(ex - padPx, w) else repeatIndex(ex - padPx, w)
+                tiled[dstRow + ex] = opaqueSrc[srcRow + rx]
             }
         }
-        return repeated
+        return tiled
     }
 
     /**
-     * Normal-Order Direct Repeat Stitching (`IMAGE_STITCH`):
-     * Extends out-of-bounds margins by directly repeating the original image in normal order
-     * (`1234 -> 1234-1234-1234`) both horizontally and vertically, with NO mirroring, NO flipping,
-     * and NO extra softening or distortion.
+     * Crisp Tiled Extension (`progressiveBlur = false`):
+     * Extends out-of-bounds margins using [fillMode] (`1234-1234-1234` for [CourseBackgroundFillMode.REPEAT]
+     * or `4321-1234-4321` for [CourseBackgroundFillMode.MIRROR]) with zero extra blur or distortion.
      */
     fun buildStitchedExtensionPixels(
         sourcePixels: IntArray,
         sourceWidth: Int,
         sourceHeight: Int,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
         padRatio: Float = DEFAULT_PAD_RATIO
     ): ExtendedBlurRaw {
         val w = sourceWidth.coerceAtLeast(1)
@@ -247,7 +472,7 @@ object CourseBackgroundEdgeBlurEngine {
         val extH = h + padPx * 2
 
         val opaqueSrc = flattenToOpaque(sourcePixels, w, h)
-        val repeated = buildNormalRepeatCanvas(opaqueSrc, w, h, padPx)
+        val tiled = buildTiledCanvas(opaqueSrc, w, h, padPx, fillMode)
 
         return ExtendedBlurRaw(
             width = extW,
@@ -255,15 +480,15 @@ object CourseBackgroundEdgeBlurEngine {
             sourceWorkWidth = w,
             sourceWorkHeight = h,
             padPx = padPx,
-            pixelsArgb = repeated,
-            fillMode = CourseBackgroundFillMode.IMAGE_STITCH
+            pixelsArgb = tiled,
+            fillMode = fillMode,
+            progressiveBlur = false
         )
     }
 
     /**
-     * Progressive Outward Gaussian Blur (`GRADIENT_BLUR`):
-     * - Starts from the EXACT same normal-order repeated canvas (`1234 -> 1234-1234-1234`, zero
-     *   mirroring or flipping).
+     * Progressive Outward Gaussian Blur (`progressiveBlur = true`):
+     * - Starts from [buildTiledCanvas] using the active [fillMode] (`REPEAT` or `MIRROR`).
      * - Builds 4 pyramid blur levels (`r = 0, light, medium, deep`) and blends continuously by
      *   Euclidean distance outside the original image rect so the subject stays crisp while blur
      *   deepens smoothly outward.
@@ -272,6 +497,7 @@ object CourseBackgroundEdgeBlurEngine {
         sourcePixels: IntArray,
         sourceWidth: Int,
         sourceHeight: Int,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
         padRatio: Float = DEFAULT_PAD_RATIO,
         gradientSpanScale: Float = 0.78f
     ): ExtendedBlurRaw {
@@ -284,11 +510,9 @@ object CourseBackgroundEdgeBlurEngine {
         val extH = h + padPx * 2
 
         val opaqueSrc = flattenToOpaque(sourcePixels, w, h)
+        val level0 = buildTiledCanvas(opaqueSrc, w, h, padPx, fillMode)
 
-        // Exact normal-order repeated base (1234 -> 1234-1234-1234, NO mirroring/flipping)
-        val level0 = buildNormalRepeatCanvas(opaqueSrc, w, h, padPx)
-
-        // Build 3 progressively blurred pyramid levels directly from the normal-order repeated base
+        // Build 3 progressively blurred pyramid levels directly from the chosen tiled base
         val r1 = (maxEdge * 0.028f).roundToInt().coerceIn(2, 6)
         val r2 = (maxEdge * 0.072f).roundToInt().coerceIn(r1 + 2, 13)
         val r3 = (maxEdge * 0.145f).roundToInt().coerceIn(r2 + 3, 24)
@@ -347,7 +571,8 @@ object CourseBackgroundEdgeBlurEngine {
             sourceWorkHeight = h,
             padPx = padPx,
             pixelsArgb = out,
-            fillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+            fillMode = fillMode,
+            progressiveBlur = true
         )
     }
 
@@ -477,25 +702,26 @@ object CourseBackgroundEdgeBlurEngine {
         pixelsArgb: IntArray,
         width: Int,
         height: Int,
-        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+        progressiveBlur: Boolean = true,
         spanBucket: Int = 1,
         gradientSpanScale: Float = 0.78f
     ): ExtendedBlurBackdrop {
-        val bucket = if (fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) spanBucket.coerceIn(0, 2) else 0
-        val fullKey = cacheKey?.takeIf { it.isNotBlank() }?.let { "$it|${fillMode.wire}|b$bucket" }
+        val bucket = if (progressiveBlur) spanBucket.coerceIn(0, 2) else 0
+        val fullKey = cacheKey?.takeIf { it.isNotBlank() }?.let {
+            "$it|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket"
+        }
         if (fullKey != null) {
             backdropCache.get(fullKey)?.let { return it }
         }
-        val targetMaxEdge = when (fillMode) {
-            CourseBackgroundFillMode.GRADIENT_BLUR -> BLUR_WORK_MAX_EDGE_PX
-            CourseBackgroundFillMode.IMAGE_STITCH -> STITCH_WORK_MAX_EDGE_PX
-        }
+        val targetMaxEdge = if (progressiveBlur) BLUR_WORK_MAX_EDGE_PX else STITCH_WORK_MAX_EDGE_PX
         val (workPixels, workW, workH) = downscalePixelsNearest(pixelsArgb, width, height, targetMaxEdge)
         val raw = buildExtendedPixels(
             sourcePixels = workPixels,
             sourceWidth = workW,
             sourceHeight = workH,
             fillMode = fillMode,
+            progressiveBlur = progressiveBlur,
             gradientSpanScale = gradientSpanScale
         )
         val bmp = Bitmap.createBitmap(raw.pixelsArgb, raw.width, raw.height, Bitmap.Config.ARGB_8888)
@@ -504,7 +730,8 @@ object CourseBackgroundEdgeBlurEngine {
             composeImage = bmp.asImageBitmap(),
             padFractionX = raw.padFractionX,
             padFractionY = raw.padFractionY,
-            fillMode = fillMode
+            fillMode = fillMode,
+            progressiveBlur = progressiveBlur
         )
         if (fullKey != null) {
             backdropCache.put(fullKey, backdrop)
@@ -516,20 +743,18 @@ object CourseBackgroundEdgeBlurEngine {
     fun getOrBuildBackdropSync(
         cacheKey: String?,
         sourceBitmap: Bitmap,
-        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+        progressiveBlur: Boolean = true,
         spanBucket: Int = 1,
         gradientSpanScale: Float = 0.78f
     ): ExtendedBlurBackdrop {
         val baseKey = cacheKey?.takeIf { it.isNotBlank() }
             ?: "bmp_${System.identityHashCode(sourceBitmap)}_${sourceBitmap.width}x${sourceBitmap.height}"
-        val bucket = if (fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) spanBucket.coerceIn(0, 2) else 0
-        val effectiveKey = "$baseKey|${fillMode.wire}|b$bucket"
+        val bucket = if (progressiveBlur) spanBucket.coerceIn(0, 2) else 0
+        val effectiveKey = "$baseKey|${fillMode.wire}|pb${if (progressiveBlur) 1 else 0}|b$bucket"
         backdropCache.get(effectiveKey)?.let { return it }
 
-        val targetMaxEdge = when (fillMode) {
-            CourseBackgroundFillMode.GRADIENT_BLUR -> BLUR_WORK_MAX_EDGE_PX
-            CourseBackgroundFillMode.IMAGE_STITCH -> STITCH_WORK_MAX_EDGE_PX
-        }
+        val targetMaxEdge = if (progressiveBlur) BLUR_WORK_MAX_EDGE_PX else STITCH_WORK_MAX_EDGE_PX
         val srcW = sourceBitmap.width.coerceAtLeast(1)
         val srcH = sourceBitmap.height.coerceAtLeast(1)
         val maxEdge = max(srcW, srcH)
@@ -559,6 +784,7 @@ object CourseBackgroundEdgeBlurEngine {
             sourceWidth = w,
             sourceHeight = h,
             fillMode = fillMode,
+            progressiveBlur = progressiveBlur,
             gradientSpanScale = gradientSpanScale
         )
         val extBmp = Bitmap.createBitmap(raw.pixelsArgb, raw.width, raw.height, Bitmap.Config.ARGB_8888)
@@ -567,7 +793,8 @@ object CourseBackgroundEdgeBlurEngine {
             composeImage = extBmp.asImageBitmap(),
             padFractionX = raw.padFractionX,
             padFractionY = raw.padFractionY,
-            fillMode = fillMode
+            fillMode = fillMode,
+            progressiveBlur = progressiveBlur
         )
         backdropCache.put(effectiveKey, backdrop)
         return backdrop
@@ -577,7 +804,8 @@ object CourseBackgroundEdgeBlurEngine {
     suspend fun getOrBuildBackdrop(
         cacheKey: String?,
         sourceBitmap: Bitmap,
-        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+        fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+        progressiveBlur: Boolean = true,
         spanBucket: Int = 1,
         gradientSpanScale: Float = 0.78f
     ): ExtendedBlurBackdrop = withContext(Dispatchers.Default) {
@@ -585,6 +813,7 @@ object CourseBackgroundEdgeBlurEngine {
             cacheKey = cacheKey,
             sourceBitmap = sourceBitmap,
             fillMode = fillMode,
+            progressiveBlur = progressiveBlur,
             spanBucket = spanBucket,
             gradientSpanScale = gradientSpanScale
         )
@@ -604,16 +833,22 @@ object CourseBackgroundEdgeBlurEngine {
         cropParams: CourseBackgroundCropParams,
         outWidth: Int,
         outHeight: Int,
-        backdropCacheKey: String? = null
+        backdropCacheKey: String? = null,
+        preserveCropAspect: Boolean = false
     ) {
         val w = outWidth.coerceAtLeast(1)
         val h = outHeight.coerceAtLeast(1)
         val safeParams = cropParams.normalized()
+        val (refW, refH) = if (preserveCropAspect) {
+            computeAspectLockedViewport(w.toFloat(), h.toFloat(), safeParams.aspectRatio)
+        } else {
+            w.toFloat() to h.toFloat()
+        }
         val geom = CourseBackgroundMath.computeFreeRotatedCropGeometry(
             sourceWidth = source.width,
             sourceHeight = source.height,
-            viewportWidth = w.toFloat(),
-            viewportHeight = h.toFloat(),
+            viewportWidth = refW,
+            viewportHeight = refH,
             rotationDeg = safeParams.rotationDeg,
             userScale = safeParams.scale,
             offsetX = safeParams.offsetX,
@@ -634,29 +869,37 @@ object CourseBackgroundEdgeBlurEngine {
         }
         val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        if (!geom.hasOutOfBoundsArea) {
+        val needsOutOfBoundsFill = geom.hasOutOfBoundsArea ||
+            (preserveCropAspect && hasOutOfBoundsForViewport(geom, w.toFloat(), h.toFloat()))
+
+        if (!needsOutOfBoundsFill) {
             canvas.drawBitmap(source, srcMatrix, bitmapPaint)
             return
         }
 
-        // IMAGE_STITCH: Crisp direct normal-order repeat (1234 -> 1234-1234-1234), zero blur or mirroring
-        if (safeParams.fillMode == CourseBackgroundFillMode.IMAGE_STITCH) {
-            val repeatShader = BitmapShader(source, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT).apply {
+        // Crisp direct tiling when progressive blur switch is OFF (REPEAT: 1234-1234-1234, MIRROR: 4321-1234-4321)
+        if (!safeParams.progressiveBlur) {
+            val tileMode = when (safeParams.fillMode) {
+                CourseBackgroundFillMode.REPEAT -> Shader.TileMode.REPEAT
+                CourseBackgroundFillMode.MIRROR -> Shader.TileMode.MIRROR
+            }
+            val tileShader = BitmapShader(source, tileMode, tileMode).apply {
                 setLocalMatrix(srcMatrix)
             }
-            val repeatPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                shader = repeatShader
+            val tilePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                shader = tileShader
             }
-            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), repeatPaint)
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), tilePaint)
             return
         }
 
-        // GRADIENT_BLUR: Progressive outward Gaussian blur over the exact same normal-order repeated base
+        // Progressive outward Gaussian blur over the selected tiling arrangement (REPEAT or MIRROR)
         val (spanBucket, spanScale) = computeDynamicSpanBucket(geom, w.toFloat(), h.toFloat())
         val backdrop = getOrBuildBackdropSync(
             cacheKey = backdropCacheKey,
             sourceBitmap = source,
-            fillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+            fillMode = safeParams.fillMode,
+            progressiveBlur = true,
             spanBucket = spanBucket,
             gradientSpanScale = spanScale
         )

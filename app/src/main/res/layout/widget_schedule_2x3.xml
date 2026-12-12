@@ -212,6 +212,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_a_slot_0_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -276,6 +285,15 @@
                     android:layout_height="match_parent"
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
+
+                <ImageView
+                    android:id="@+id/page_a_slot_1_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -342,6 +360,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_a_slot_2_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -407,6 +434,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_a_slot_3_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -471,6 +507,15 @@
                     android:layout_height="match_parent"
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
+
+                <ImageView
+                    android:id="@+id/page_a_slot_4_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -587,6 +632,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_b_slot_0_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -651,6 +705,15 @@
                     android:layout_height="match_parent"
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
+
+                <ImageView
+                    android:id="@+id/page_b_slot_1_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -717,6 +780,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_b_slot_2_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -782,6 +854,15 @@
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
 
+                <ImageView
+                    android:id="@+id/page_b_slot_3_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -846,6 +927,15 @@
                     android:layout_height="match_parent"
                     android:scaleType="fitXY"
                     android:src="@drawable/widget_course_block_bg" />
+
+                <ImageView
+                    android:id="@+id/page_b_slot_4_photo_bg"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/widget_course_block_outline"
+                    android:clipToOutline="true"
+                    android:scaleType="centerCrop"
+                    android:visibility="gone" />
 
                 <LinearLayout
                     android:layout_width="match_parent"

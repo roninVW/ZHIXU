@@ -285,6 +285,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
     private data class SlotViewIds(
         val containerId: Int,
         val bgId: Int,
+        val photoBgId: Int,
         val barId: Int,
         val titleId: Int,
         val metaId: Int
@@ -316,6 +317,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
         const val EXTRA_DAY_OF_WEEK = "extra_day_of_week"
         const val DEFAULT_WIDGET_WIDTH_DP: Int = 164
         const val DEFAULT_SLOT_HEIGHT_DP: Int = 40
+        val ALL_WEEK_DAYS: List<Int> = listOf(1, 2, 3, 4, 5, 6, 7)
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val widgetLocks = ConcurrentHashMap<Int, Mutex>()
@@ -323,6 +325,72 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         fun clearRenderFingerprints() {
             lastRenderFingerprints.clear()
+        }
+
+        /** Resolves actual physical widget width (dp) for the current screen orientation. */
+        fun resolveEffectiveWidthDp(
+            minWidthDp: Int,
+            maxWidthDp: Int,
+            isLandscape: Boolean
+        ): Int {
+            val raw = if (isLandscape && maxWidthDp > 0) maxWidthDp else minWidthDp
+            return raw.takeIf { it > 0 } ?: DEFAULT_WIDGET_WIDTH_DP
+        }
+
+        /** Resolves actual physical widget height (dp) for the current screen orientation. */
+        fun resolveEffectiveHeightDp(
+            minHeightDp: Int,
+            maxHeightDp: Int,
+            isLandscape: Boolean
+        ): Int {
+            val raw = if (isLandscape) {
+                minHeightDp.takeIf { it > 0 } ?: maxHeightDp
+            } else {
+                minHeightDp.takeIf { it > 0 } ?: maxHeightDp
+            }
+            return raw.takeIf { it > 0 } ?: 180
+        }
+
+        /**
+         * Determines visible days of week (1=Mon .. 7=Sun) for the currently displayed week:
+         * - When [hideEmptyWeekend] is false: always returns all 7 days.
+         * - When [hideEmptyWeekend] is true: always keeps Mon–Fri (`1..5`), keeps Sat (`6`) iff
+         *   [saturdayHasCourses], and keeps Sun (`7`) iff [sundayHasCourses].
+         */
+        fun resolveVisibleDaysOfWeek(
+            hideEmptyWeekend: Boolean,
+            saturdayHasCourses: Boolean,
+            sundayHasCourses: Boolean
+        ): List<Int> {
+            if (!hideEmptyWeekend) return ALL_WEEK_DAYS
+            return buildList(7) {
+                add(1); add(2); add(3); add(4); add(5)
+                if (saturdayHasCourses) add(6)
+                if (sundayHasCourses) add(7)
+            }
+        }
+
+        /** Snaps a requested day cleanly into [visibleDays] so hidden weekend tabs are never selected. */
+        fun resolveEffectiveSelectedDay(
+            requestedDay: Int,
+            visibleDays: List<Int>
+        ): Int {
+            val safe = if (visibleDays.isEmpty()) ALL_WEEK_DAYS else visibleDays
+            if (requestedDay in safe) return requestedDay
+            return safe.lastOrNull { it < requestedDay } ?: safe.first()
+        }
+
+        /** Steps forward/backward strictly within [visibleDays] (wrapping cleanly at ends). */
+        fun stepVisibleDay(
+            currentDay: Int,
+            visibleDays: List<Int>,
+            delta: Int
+        ): Int {
+            val safe = if (visibleDays.isEmpty()) ALL_WEEK_DAYS else visibleDays
+            val idx = safe.indexOf(currentDay)
+            if (idx < 0) return resolveEffectiveSelectedDay(currentDay, safe)
+            val nextIdx = ((idx + delta) % safe.size + safe.size) % safe.size
+            return safe[nextIdx]
         }
 
         /** Computes the actual course slot width/height aspect ratio for a widget of [minWidthDp]. */
@@ -348,12 +416,13 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 if (ids.isEmpty()) return@runCatching CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO
                 val manager = AppWidgetManager.getInstance(appContext)
                 val opts = manager.getAppWidgetOptions(ids.first())
-                val minW = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
-                if (minW > 0) {
-                    estimateSlotAspectRatioForWidthDp(minW)
-                } else {
-                    CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO
-                }
+                val isLand = appContext.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val effW = resolveEffectiveWidthDp(
+                    minWidthDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0),
+                    maxWidthDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0),
+                    isLandscape = isLand
+                )
+                estimateSlotAspectRatioForWidthDp(effW)
             }.getOrDefault(CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO)
         }
 
@@ -407,8 +476,16 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             isDark: Boolean,
             targetPage: Int,
             courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
-            minWidthDp: Int = DEFAULT_WIDGET_WIDTH_DP
+            minWidthDp: Int = DEFAULT_WIDGET_WIDTH_DP,
+            visibleDays: List<Int> = ALL_WEEK_DAYS,
+            textScrimMode: WidgetTextScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA,
+            progressiveBlurWidth: Float = ScheduleWidgetSettings.DEFAULT_PROGRESSIVE_BLUR_WIDTH
         ): String {
+            val blurWidthKey = if (textScrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
+                (ScheduleWidgetSettings.clampProgressiveBlurWidth(progressiveBlurWidth) * 100f).roundToInt()
+            } else {
+                0
+            }
             val sb = StringBuilder(256)
             sb.append(appWidgetId).append('|')
                 .append(targetWeekOffset).append('|')
@@ -419,6 +496,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 .append(minWidthDp).append('x').append(minHeightDp).append('|')
                 .append(if (isDark) 'D' else 'L').append('|')
                 .append(targetPage).append('|')
+                .append(visibleDays.joinToString("")).append('|')
+                .append(textScrimMode.wire).append(':').append(blurWidthKey).append('|')
                 .append(occurrences.size)
             for (occ in occurrences) {
                 val status = statusMap[occ.instanceKey] ?: WidgetCourseVisualStatus.UPCOMING_LATER
@@ -455,11 +534,11 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         private val PAGE_A_IDS = PageViewIds(
             slots = listOf(
-                SlotViewIds(R.id.page_a_slot_0, R.id.page_a_slot_0_bg, R.id.page_a_slot_0_bar, R.id.page_a_slot_0_title, R.id.page_a_slot_0_meta),
-                SlotViewIds(R.id.page_a_slot_1, R.id.page_a_slot_1_bg, R.id.page_a_slot_1_bar, R.id.page_a_slot_1_title, R.id.page_a_slot_1_meta),
-                SlotViewIds(R.id.page_a_slot_2, R.id.page_a_slot_2_bg, R.id.page_a_slot_2_bar, R.id.page_a_slot_2_title, R.id.page_a_slot_2_meta),
-                SlotViewIds(R.id.page_a_slot_3, R.id.page_a_slot_3_bg, R.id.page_a_slot_3_bar, R.id.page_a_slot_3_title, R.id.page_a_slot_3_meta),
-                SlotViewIds(R.id.page_a_slot_4, R.id.page_a_slot_4_bg, R.id.page_a_slot_4_bar, R.id.page_a_slot_4_title, R.id.page_a_slot_4_meta)
+                SlotViewIds(R.id.page_a_slot_0, R.id.page_a_slot_0_bg, R.id.page_a_slot_0_photo_bg, R.id.page_a_slot_0_bar, R.id.page_a_slot_0_title, R.id.page_a_slot_0_meta),
+                SlotViewIds(R.id.page_a_slot_1, R.id.page_a_slot_1_bg, R.id.page_a_slot_1_photo_bg, R.id.page_a_slot_1_bar, R.id.page_a_slot_1_title, R.id.page_a_slot_1_meta),
+                SlotViewIds(R.id.page_a_slot_2, R.id.page_a_slot_2_bg, R.id.page_a_slot_2_photo_bg, R.id.page_a_slot_2_bar, R.id.page_a_slot_2_title, R.id.page_a_slot_2_meta),
+                SlotViewIds(R.id.page_a_slot_3, R.id.page_a_slot_3_bg, R.id.page_a_slot_3_photo_bg, R.id.page_a_slot_3_bar, R.id.page_a_slot_3_title, R.id.page_a_slot_3_meta),
+                SlotViewIds(R.id.page_a_slot_4, R.id.page_a_slot_4_bg, R.id.page_a_slot_4_photo_bg, R.id.page_a_slot_4_bar, R.id.page_a_slot_4_title, R.id.page_a_slot_4_meta)
             ),
             morePillId = R.id.page_a_more,
             emptyViewId = R.id.page_a_empty
@@ -467,11 +546,11 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
 
         private val PAGE_B_IDS = PageViewIds(
             slots = listOf(
-                SlotViewIds(R.id.page_b_slot_0, R.id.page_b_slot_0_bg, R.id.page_b_slot_0_bar, R.id.page_b_slot_0_title, R.id.page_b_slot_0_meta),
-                SlotViewIds(R.id.page_b_slot_1, R.id.page_b_slot_1_bg, R.id.page_b_slot_1_bar, R.id.page_b_slot_1_title, R.id.page_b_slot_1_meta),
-                SlotViewIds(R.id.page_b_slot_2, R.id.page_b_slot_2_bg, R.id.page_b_slot_2_bar, R.id.page_b_slot_2_title, R.id.page_b_slot_2_meta),
-                SlotViewIds(R.id.page_b_slot_3, R.id.page_b_slot_3_bg, R.id.page_b_slot_3_bar, R.id.page_b_slot_3_title, R.id.page_b_slot_3_meta),
-                SlotViewIds(R.id.page_b_slot_4, R.id.page_b_slot_4_bg, R.id.page_b_slot_4_bar, R.id.page_b_slot_4_title, R.id.page_b_slot_4_meta)
+                SlotViewIds(R.id.page_b_slot_0, R.id.page_b_slot_0_bg, R.id.page_b_slot_0_photo_bg, R.id.page_b_slot_0_bar, R.id.page_b_slot_0_title, R.id.page_b_slot_0_meta),
+                SlotViewIds(R.id.page_b_slot_1, R.id.page_b_slot_1_bg, R.id.page_b_slot_1_photo_bg, R.id.page_b_slot_1_bar, R.id.page_b_slot_1_title, R.id.page_b_slot_1_meta),
+                SlotViewIds(R.id.page_b_slot_2, R.id.page_b_slot_2_bg, R.id.page_b_slot_2_photo_bg, R.id.page_b_slot_2_bar, R.id.page_b_slot_2_title, R.id.page_b_slot_2_meta),
+                SlotViewIds(R.id.page_b_slot_3, R.id.page_b_slot_3_bg, R.id.page_b_slot_3_photo_bg, R.id.page_b_slot_3_bar, R.id.page_b_slot_3_title, R.id.page_b_slot_3_meta),
+                SlotViewIds(R.id.page_b_slot_4, R.id.page_b_slot_4_bg, R.id.page_b_slot_4_photo_bg, R.id.page_b_slot_4_bar, R.id.page_b_slot_4_title, R.id.page_b_slot_4_meta)
             ),
             morePillId = R.id.page_b_more,
             emptyViewId = R.id.page_b_empty
@@ -663,31 +742,58 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 val baseDay = baseSelection.dayOfWeek
                 val prevPage = (prevState?.lastDirection ?: 0).coerceIn(0, 1)
 
-                var targetWeekOffset = baseWeekOffset
-                var targetDay = baseDay
+                val hideEmptyWeekend = ScheduleWidgetSettings.isHideEmptyWeekendEnabled(context)
+                val textScrimMode = ScheduleWidgetSettings.getTextScrimMode(context)
+                val progressiveBlurWidth = ScheduleWidgetSettings.getProgressiveBlurWidth(context)
 
+                var targetWeekOffset = baseWeekOffset
                 when (widgetAction) {
-                    WidgetAction.KEEP -> Unit
-                    WidgetAction.PREV_DAY -> targetDay = if (baseDay <= 1) 7 else baseDay - 1
-                    WidgetAction.NEXT_DAY -> targetDay = if (baseDay >= 7) 1 else baseDay + 1
-                    is WidgetAction.SELECT_DAY -> targetDay = widgetAction.dayOfWeek.coerceIn(1, 7)
-                    WidgetAction.PREV_WEEK -> {
-                        if (baseWeekOffset != 0) {
-                            targetWeekOffset = 0
-                            targetDay = 1 // Reset to Monday upon week transition
-                        }
-                    }
-                    WidgetAction.NEXT_WEEK -> {
-                        if (baseWeekOffset != 1) {
-                            targetWeekOffset = 1
-                            targetDay = 1 // Reset to Monday upon week transition
-                        }
-                    }
-                    WidgetAction.TOGGLE_WEEK -> {
-                        targetWeekOffset = if (baseWeekOffset == 0) 1 else 0
-                        targetDay = 1 // Reset to Monday upon week transition
-                    }
+                    WidgetAction.PREV_WEEK -> if (baseWeekOffset != 0) targetWeekOffset = 0
+                    WidgetAction.NEXT_WEEK -> if (baseWeekOffset != 1) targetWeekOffset = 1
+                    WidgetAction.TOGGLE_WEEK -> targetWeekOffset = if (baseWeekOffset == 0) 1 else 0
+                    else -> Unit
                 }
+
+                // Resolve displayed week days & compute visible weekend days strictly for targetWeekOffset
+                val displayedWeekDays = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(
+                    nowMillis = nowMillis,
+                    weekOffset = targetWeekOffset,
+                    timeZone = timeZone
+                )
+                val visibleDays: List<Int> = if (hideEmptyWeekend) {
+                    val satDay = displayedWeekDays.firstOrNull { it.dayOfWeek == 6 }
+                    val sunDay = displayedWeekDays.firstOrNull { it.dayOfWeek == 7 }
+                    val satHasCourses = satDay != null && ScheduleOccurrenceResolver.resolveOccurrencesForDay(
+                        snapshot = snapshot,
+                        day = satDay,
+                        teachingWeek = ScheduleOccurrenceResolver.teachingWeekForDay(snapshot, satDay),
+                        timeZone = timeZone
+                    ).isNotEmpty()
+                    val sunHasCourses = sunDay != null && ScheduleOccurrenceResolver.resolveOccurrencesForDay(
+                        snapshot = snapshot,
+                        day = sunDay,
+                        teachingWeek = ScheduleOccurrenceResolver.teachingWeekForDay(snapshot, sunDay),
+                        timeZone = timeZone
+                    ).isNotEmpty()
+                    resolveVisibleDaysOfWeek(
+                        hideEmptyWeekend = true,
+                        saturdayHasCourses = satHasCourses,
+                        sundayHasCourses = sunHasCourses
+                    )
+                } else {
+                    ALL_WEEK_DAYS
+                }
+
+                val rawTargetDay = when (widgetAction) {
+                    WidgetAction.KEEP -> baseDay
+                    WidgetAction.PREV_DAY -> stepVisibleDay(baseDay, visibleDays, -1)
+                    WidgetAction.NEXT_DAY -> stepVisibleDay(baseDay, visibleDays, 1)
+                    is WidgetAction.SELECT_DAY -> widgetAction.dayOfWeek.coerceIn(1, 7)
+                    WidgetAction.PREV_WEEK -> if (targetWeekOffset != baseWeekOffset) 1 else baseDay
+                    WidgetAction.NEXT_WEEK -> if (targetWeekOffset != baseWeekOffset) 1 else baseDay
+                    WidgetAction.TOGGLE_WEEK -> 1
+                }
+                val targetDay = resolveEffectiveSelectedDay(rawTargetDay, visibleDays)
 
                 val didTransition = widgetAction != WidgetAction.KEEP &&
                     (targetWeekOffset != baseWeekOffset || targetDay != baseDay)
@@ -704,11 +810,6 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     )
                 )
 
-                val displayedWeekDays = ScheduleOccurrenceResolver.resolveWeekDaysForMillis(
-                    nowMillis = nowMillis,
-                    weekOffset = targetWeekOffset,
-                    timeZone = timeZone
-                )
                 val selectedDayInfo: CalendarDayInfo = displayedWeekDays.firstOrNull { it.dayOfWeek == targetDay }
                     ?: displayedWeekDays.first()
                 val teachingWeek = ScheduleOccurrenceResolver.teachingWeekForDay(snapshot, selectedDayInfo)
@@ -728,10 +829,17 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                 }.getOrDefault(emptyMap())
 
                 val options = optionsOverride ?: appWidgetManager.getAppWidgetOptions(appWidgetId)
-                val minWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, DEFAULT_WIDGET_WIDTH_DP)
-                    .takeIf { it > 0 } ?: DEFAULT_WIDGET_WIDTH_DP
-                val minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 180)
-                    .takeIf { it > 0 } ?: 180
+                val isLandscape = context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val effectiveWidthDp = resolveEffectiveWidthDp(
+                    minWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0),
+                    maxWidthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0),
+                    isLandscape = isLandscape
+                )
+                val effectiveHeightDp = resolveEffectiveHeightDp(
+                    minHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0),
+                    maxHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0),
+                    isLandscape = isLandscape
+                )
                 val isDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
                     Configuration.UI_MODE_NIGHT_YES
 
@@ -744,11 +852,14 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     selectedDayIso = selectedDayInfo.isoDate,
                     occurrences = occurrences,
                     statusMap = statusMap,
-                    minHeightDp = minHeightDp,
+                    minHeightDp = effectiveHeightDp,
                     isDark = isDark,
                     targetPage = targetPage,
                     courseBackgrounds = courseBackgrounds,
-                    minWidthDp = minWidthDp
+                    minWidthDp = effectiveWidthDp,
+                    visibleDays = visibleDays,
+                    textScrimMode = textScrimMode,
+                    progressiveBlurWidth = progressiveBlurWidth
                 )
                 if (allowSkipIfUnchanged && !didTransition && lastRenderFingerprints[appWidgetId] == fingerprint) {
                     return
@@ -801,12 +912,17 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     createActionPendingIntent(context, appWidgetId, ACTION_NEXT_WEEK, -1)
                 )
 
-                // 7-day selector strip (Mon-Sun)
+                // Dynamic day selector strip (5/6/7 equal-width columns when hiding empty weekend days)
                 val selectedTextColor = ContextCompat.getColor(context, R.color.widget_day_selected_text)
                 val accentColor = ContextCompat.getColor(context, R.color.widget_accent)
 
                 for (dayIndex in 1..7) {
                     val viewId = DAY_STRIP_IDS[dayIndex - 1]
+                    if (dayIndex !in visibleDays) {
+                        views.setViewVisibility(viewId, View.GONE)
+                        continue
+                    }
+                    views.setViewVisibility(viewId, View.VISIBLE)
                     val isSelected = dayIndex == targetDay
                     val isToday = targetWeekOffset == 0 && dayIndex == todayInfo.dayOfWeek
                     when {
@@ -839,9 +955,11 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     occurrences = occurrences,
                     statusMap = statusMap,
                     courseBackgrounds = courseBackgrounds,
-                    minWidthDp = minWidthDp,
-                    minHeightDp = minHeightDp,
+                    minWidthDp = effectiveWidthDp,
+                    minHeightDp = effectiveHeightDp,
                     isDark = isDark,
+                    textScrimMode = textScrimMode,
+                    progressiveBlurWidth = progressiveBlurWidth,
                     openScheduleIntent = openScheduleIntent
                 )
                 views.setDisplayedChild(R.id.widget_view_flipper, targetPage)
@@ -862,6 +980,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             minWidthDp: Int,
             minHeightDp: Int,
             isDark: Boolean,
+            textScrimMode: WidgetTextScrimMode,
+            progressiveBlurWidth: Float,
             openScheduleIntent: PendingIntent
         ) {
             if (occurrences.isEmpty()) {
@@ -907,7 +1027,6 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
             val endedMeta = ContextCompat.getColor(context, R.color.widget_course_ended_meta)
 
             val (slotBitmapW, slotBitmapH) = computeSlotBitmapSize(minWidthDp)
-            val slotCornerRadiusPx = (slotBitmapH * 0.18f).coerceIn(14f, 24f)
 
             for (i in pageIds.slots.indices) {
                 val slot = pageIds.slots[i]
@@ -920,7 +1039,7 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                     val fillArgb = style.solidFill.toArgb()
                     val accentArgb = style.accent.toArgb()
 
-                    // Try synced custom image/GIF static background adapted to live widget dimensions
+                    // Try synced custom image/GIF static background preserving exact crop aspect ratio
                     val customWidgetBitmap = if (
                         syncedBg != null &&
                         (syncedBg.mode == CourseBackgroundMode.IMAGE || syncedBg.mode == CourseBackgroundMode.GIF)
@@ -930,8 +1049,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                             config = syncedBg,
                             widthPx = slotBitmapW,
                             heightPx = slotBitmapH,
-                            cornerRadiusPx = slotCornerRadiusPx,
-                            isEnded = status == WidgetCourseVisualStatus.ENDED
+                            isEnded = status == WidgetCourseVisualStatus.ENDED,
+                            textScrimMode = textScrimMode,
+                            progressiveBlurWidth = progressiveBlurWidth
                         )
                     } else {
                         null
@@ -944,8 +1064,9 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                             meanLuminance = syncedBg.effectiveWidgetLuminance,
                             isHighVariance = syncedBg.effectiveWidgetHighVariance
                         )
-                        views.setInt(slot.bgId, "setColorFilter", 0)
-                        views.setImageViewBitmap(slot.bgId, customWidgetBitmap)
+                        views.setViewVisibility(slot.bgId, View.GONE)
+                        views.setViewVisibility(slot.photoBgId, View.VISIBLE)
+                        views.setImageViewBitmap(slot.photoBgId, customWidgetBitmap)
                         views.setInt(slot.barId, "setColorFilter", adaptive.examBarColor.toArgb())
                         views.setTextColor(slot.titleId, adaptive.titleColor.toArgb())
                         views.setTextColor(slot.metaId, adaptive.subtitleColor.toArgb())
@@ -959,6 +1080,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                             rawSolid
                         }
                         val adaptive = CourseBackgroundMath.adaptiveTextStyleForSolid(effectiveSolid)
+                        views.setViewVisibility(slot.photoBgId, View.GONE)
+                        views.setViewVisibility(slot.bgId, View.VISIBLE)
                         views.setImageViewResource(slot.bgId, R.drawable.widget_course_block_bg)
                         views.setInt(slot.bgId, "setColorFilter", effectiveSolid)
                         views.setInt(slot.barId, "setColorFilter", adaptive.examBarColor.toArgb())
@@ -996,6 +1119,8 @@ class ScheduleWidgetProvider : AppWidgetProvider() {
                                 metaArgb = endedMeta
                             }
                         }
+                        views.setViewVisibility(slot.photoBgId, View.GONE)
+                        views.setViewVisibility(slot.bgId, View.VISIBLE)
                         views.setImageViewResource(slot.bgId, R.drawable.widget_course_block_bg)
                         views.setInt(slot.bgId, "setColorFilter", bgArgb)
                         views.setInt(slot.barId, "setColorFilter", barArgb)

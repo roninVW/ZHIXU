@@ -35,17 +35,22 @@ enum class CourseBackgroundMode(val wire: String, val label: String) {
 }
 
 /**
- * Out-of-bounds background fill strategy when the crop box extends outside the original image:
- * - [GRADIENT_BLUR]: Progressive Gaussian blur radiating smoothly outward from crisp edges.
- * - [IMAGE_STITCH]: Texture-continuing edge-band stitching with feathered seam fusion.
+ * Out-of-bounds tiling arrangement when the crop box extends outside the original image:
+ * - [REPEAT]: Normal upright order repetition (`1234 -> 1234-1234-1234`).
+ * - [MIRROR]: Alternating mirrored repetition (`1234 -> 4321-1234-4321`).
+ *
+ * Progressive outward Gaussian blur is controlled independently by
+ * [CourseBackgroundCropParams.progressiveBlur] so either arrangement works crisp or blurred.
  */
 enum class CourseBackgroundFillMode(val wire: String, val label: String) {
-    GRADIENT_BLUR("gradient_blur", "渐变模糊"),
-    IMAGE_STITCH("image_stitch", "图片拼接");
+    REPEAT("repeat", "顺序拼接"),
+    MIRROR("mirror", "镜像排布");
 
     companion object {
-        fun fromWire(wire: String?): CourseBackgroundFillMode =
-            entries.firstOrNull { it.wire.equals(wire, ignoreCase = true) } ?: GRADIENT_BLUR
+        fun fromWire(wire: String?): CourseBackgroundFillMode = when {
+            wire.equals("mirror", ignoreCase = true) -> MIRROR
+            else -> REPEAT
+        }
     }
 }
 
@@ -70,7 +75,8 @@ data class CourseBackgroundCropParams(
     val offsetY: Float = 0f,
     val aspectRatio: Float = 0.62f,
     val rotationDeg: Float = 0f,
-    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+    val fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+    val progressiveBlur: Boolean = true
 ) {
     fun normalized(): CourseBackgroundCropParams = copy(
         scale = scale.coerceIn(MIN_SCALE, MAX_SCALE),
@@ -91,13 +97,14 @@ data class CourseBackgroundCropParams(
             val n = normalized()
             return String.format(
                 Locale.US,
-                "s%.3f_x%.3f_y%.3f_a%.3f_r%.2f_%s",
+                "s%.3f_x%.3f_y%.3f_a%.3f_r%.2f_%s_pb%d",
                 n.scale,
                 n.offsetX,
                 n.offsetY,
                 n.aspectRatio,
                 n.rotationDeg,
-                n.fillMode.wire
+                n.fillMode.wire,
+                if (n.progressiveBlur) 1 else 0
             )
         }
 

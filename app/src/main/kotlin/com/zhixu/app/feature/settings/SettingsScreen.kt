@@ -18,11 +18,13 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Autorenew
+import androidx.compose.material.icons.rounded.BlurLinear
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.EventBusy
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.Info
@@ -37,8 +39,10 @@ import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Water
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,7 +64,10 @@ import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
+import com.zhixu.app.feature.schedule.widget.WidgetTextScrimMode
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfig
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfigState
 import com.zhixu.app.feature.schedule.model.SchoolTimeConfigSnapshot
@@ -86,6 +93,7 @@ import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
@@ -135,6 +143,23 @@ fun SettingsScreen(
     var showAboutDialog by remember { mutableStateOf(false) }
     var homeworkOverdueDays by remember(context) {
         mutableIntStateOf(HomeworkWidgetSettings.getOverdueWindowDays(context))
+    }
+    var scheduleWidgetScrimMode by remember(context) {
+        mutableStateOf(ScheduleWidgetSettings.getTextScrimMode(context))
+    }
+    var scheduleWidgetBlurWidth by remember(context) {
+        mutableFloatStateOf(ScheduleWidgetSettings.getProgressiveBlurWidth(context))
+    }
+    var scheduleWidgetBlurWidthEditTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(scheduleWidgetBlurWidthEditTick) {
+        if (scheduleWidgetBlurWidthEditTick > 0) {
+            delay(150L)
+            ScheduleWidgetProvider.clearRenderFingerprints()
+            ScheduleWidgetProvider.refreshAllWidgets(context)
+        }
+    }
+    var hideEmptyWeekendInWidget by remember(context) {
+        mutableStateOf(ScheduleWidgetSettings.isHideEmptyWeekendEnabled(context))
     }
     remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
     val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
@@ -446,6 +471,68 @@ fun SettingsScreen(
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.Timer,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val scrimModeEntries = WidgetTextScrimMode.entries
+                    OverlayDropdownPreference(
+                        title = "课表组件文字遮罩",
+                        summary = scheduleWidgetScrimMode.summary,
+                        items = scrimModeEntries.map { it.label },
+                        selectedIndex = scrimModeEntries.indexOf(scheduleWidgetScrimMode).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            val chosen = scrimModeEntries.getOrElse(idx) { WidgetTextScrimMode.GRADIENT_ALPHA }
+                            scheduleWidgetScrimMode = chosen
+                            ScheduleWidgetSettings.setTextScrimMode(context, chosen)
+                            ScheduleWidgetProvider.clearRenderFingerprints()
+                            ScheduleWidgetProvider.refreshAllWidgets(context)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.BlurLinear,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    if (scheduleWidgetScrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                        SliderPreference(
+                            title = "渐进模糊遮罩宽度",
+                            summary = "调节背景左侧高斯模糊向右延伸的覆盖范围",
+                            value = scheduleWidgetBlurWidth,
+                            onValueChange = { raw ->
+                                val snapped = (raw * 100f).roundToInt() / 100f
+                                val clamped = ScheduleWidgetSettings.clampProgressiveBlurWidth(snapped)
+                                if (clamped != scheduleWidgetBlurWidth) {
+                                    scheduleWidgetBlurWidth = clamped
+                                    ScheduleWidgetSettings.setProgressiveBlurWidth(context, clamped)
+                                    scheduleWidgetBlurWidthEditTick++
+                                }
+                            },
+                            valueRange = ScheduleWidgetSettings.MIN_PROGRESSIVE_BLUR_WIDTH..ScheduleWidgetSettings.MAX_PROGRESSIVE_BLUR_WIDTH,
+                            valueText = "${(scheduleWidgetBlurWidth * 100f).roundToInt()}%"
+                        )
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    SwitchPreference(
+                        title = "无课时隐藏周末",
+                        summary = "桌面课表按当前显示周自动隐藏无课周六或周日",
+                        checked = hideEmptyWeekendInWidget,
+                        onCheckedChange = { enabled ->
+                            hideEmptyWeekendInWidget = enabled
+                            ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, enabled)
+                            ScheduleWidgetProvider.clearRenderFingerprints()
+                            ScheduleWidgetProvider.refreshAllWidgets(context)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.EventBusy,
                                 contentDescription = null,
                                 tint = MiuixTheme.colorScheme.primary,
                                 modifier = Modifier.padding(end = 14.dp)

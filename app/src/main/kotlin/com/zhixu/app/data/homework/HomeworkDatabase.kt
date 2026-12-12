@@ -345,7 +345,8 @@ data class CourseBlockBackgroundEntity(
     val cropOffsetY: Float = 0f,
     val cropAspectRatio: Float = 0.62f,
     val cropRotationDeg: Float = 0f,
-    val cropFillMode: String = "gradient_blur",
+    val cropFillMode: String = "repeat",
+    val cropProgressiveBlur: Int = 1,
     val imageLuminance: Float = 0.35f,
     val imageHighVariance: Int = 0,
     val syncToWidget: Int = 0,
@@ -355,7 +356,8 @@ data class CourseBlockBackgroundEntity(
     val widgetCropOffsetY: Float = 0f,
     val widgetCropAspectRatio: Float = 3.6f,
     val widgetCropRotationDeg: Float = 0f,
-    val widgetCropFillMode: String = "gradient_blur",
+    val widgetCropFillMode: String = "repeat",
+    val widgetCropProgressiveBlur: Int = 1,
     val widgetImageLuminance: Float = -1f,
     val widgetImageHighVariance: Int = -1,
     val hasCustomWidgetCrop: Int = 0,
@@ -720,7 +722,7 @@ interface HomeworkDao {
         CalendarExportEventEntity::class,
         CourseBlockBackgroundEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class HomeworkDatabase : RoomDatabase() {
@@ -1171,6 +1173,22 @@ abstract class HomeworkDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Safe, non-destructive migration from v10 to v11 separating progressive outward blur into
+         * independent boolean toggles (`cropProgressiveBlur` & `widgetCropProgressiveBlur`) while
+         * mapping fill mode columns to orthogonal tiling styles (`repeat` / `mirror`).
+         */
+        val MIGRATION_10_11: Migration = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN cropProgressiveBlur INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE course_block_backgrounds ADD COLUMN widgetCropProgressiveBlur INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("UPDATE course_block_backgrounds SET cropProgressiveBlur = 0 WHERE cropFillMode = 'image_stitch'")
+                db.execSQL("UPDATE course_block_backgrounds SET widgetCropProgressiveBlur = 0 WHERE widgetCropFillMode = 'image_stitch'")
+                db.execSQL("UPDATE course_block_backgrounds SET cropFillMode = 'repeat' WHERE cropFillMode IN ('gradient_blur', 'image_stitch')")
+                db.execSQL("UPDATE course_block_backgrounds SET widgetCropFillMode = 'repeat' WHERE widgetCropFillMode IN ('gradient_blur', 'image_stitch')")
+            }
+        }
+
         @Volatile
         private var instance: HomeworkDatabase? = null
 
@@ -1190,7 +1208,8 @@ abstract class HomeworkDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
                     )
                     .build()
                     .also { instance = it }
@@ -1438,7 +1457,8 @@ fun CourseBlockBackgroundEntity.toDomain(): CourseBlockBackground = CourseBlockB
         offsetY = cropOffsetY,
         aspectRatio = cropAspectRatio,
         rotationDeg = cropRotationDeg,
-        fillMode = CourseBackgroundFillMode.fromWire(cropFillMode)
+        fillMode = CourseBackgroundFillMode.fromWire(cropFillMode),
+        progressiveBlur = cropProgressiveBlur != 0
     ).normalized(),
     imageLuminance = imageLuminance.coerceIn(0f, 1f),
     imageHighVariance = imageHighVariance != 0,
@@ -1451,7 +1471,8 @@ fun CourseBlockBackgroundEntity.toDomain(): CourseBlockBackground = CourseBlockB
             offsetY = widgetCropOffsetY,
             aspectRatio = widgetCropAspectRatio,
             rotationDeg = widgetCropRotationDeg,
-            fillMode = CourseBackgroundFillMode.fromWire(widgetCropFillMode)
+            fillMode = CourseBackgroundFillMode.fromWire(widgetCropFillMode),
+            progressiveBlur = widgetCropProgressiveBlur != 0
         ).normalized()
     } else {
         null
@@ -1480,6 +1501,7 @@ fun CourseBlockBackground.toEntity(): CourseBlockBackgroundEntity {
         cropAspectRatio = normMain.aspectRatio,
         cropRotationDeg = normMain.rotationDeg,
         cropFillMode = normMain.fillMode.wire,
+        cropProgressiveBlur = if (normMain.progressiveBlur) 1 else 0,
         imageLuminance = imageLuminance,
         imageHighVariance = if (imageHighVariance) 1 else 0,
         syncToWidget = if (syncToWidget) 1 else 0,
@@ -1489,7 +1511,8 @@ fun CourseBlockBackground.toEntity(): CourseBlockBackgroundEntity {
         widgetCropOffsetY = normWidget?.offsetY ?: 0f,
         widgetCropAspectRatio = normWidget?.aspectRatio ?: CourseBackgroundCropParams.DEFAULT_WIDGET_ASPECT_RATIO,
         widgetCropRotationDeg = normWidget?.rotationDeg ?: 0f,
-        widgetCropFillMode = (normWidget?.fillMode ?: CourseBackgroundFillMode.GRADIENT_BLUR).wire,
+        widgetCropFillMode = (normWidget?.fillMode ?: CourseBackgroundFillMode.REPEAT).wire,
+        widgetCropProgressiveBlur = if (normWidget?.progressiveBlur ?: true) 1 else 0,
         widgetImageLuminance = widgetImageLuminance?.coerceIn(0f, 1f) ?: -1f,
         widgetImageHighVariance = when (widgetImageHighVariance) {
             true -> 1

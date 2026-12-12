@@ -19,7 +19,9 @@ import com.zhixu.app.feature.schedule.model.CalendarDayInfo
 import com.zhixu.app.feature.schedule.model.CourseItem
 import com.zhixu.app.feature.schedule.model.CourseSource
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
+import com.zhixu.app.feature.schedule.widget.WidgetTextScrimMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -337,8 +339,8 @@ class CourseBackgroundUnitTest {
     }
 
     @Test
-    fun edgeBlurEngine_usesNormalOrderRepeatForBothStitchAndProgressiveBlur() {
-        // Strictly normal-order repeat index: 1234 -> 1234-1234-1234 (NEVER mirrored 4321)
+    fun edgeBlurEngine_supportsRepeatAndMirrorTilingWithOrthogonalProgressiveBlur() {
+        // 1. Normal-order repeat index: 1234 -> ...1234-1234-1234...
         assertEquals(3, CourseBackgroundEdgeBlurEngine.repeatIndex(-1, 4))
         assertEquals(2, CourseBackgroundEdgeBlurEngine.repeatIndex(-2, 4))
         assertEquals(1, CourseBackgroundEdgeBlurEngine.repeatIndex(-3, 4))
@@ -348,7 +350,22 @@ class CourseBackgroundUnitTest {
         assertEquals(3, CourseBackgroundEdgeBlurEngine.repeatIndex(7, 4))
         assertEquals(0, CourseBackgroundEdgeBlurEngine.repeatIndex(5, 1))
 
-        // 1. Verify IMAGE_STITCH repeats exact pixel order 1234 -> 1234-1234-1234 horizontally & vertically without blur or mirroring
+        // 2. Alternating mirror tile index: 1234 -> ...4321-1234-4321... (1:1 with Shader.TileMode.MIRROR)
+        assertEquals(0, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-1, 4))
+        assertEquals(1, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-2, 4))
+        assertEquals(2, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-3, 4))
+        assertEquals(3, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-4, 4))
+        assertEquals(3, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-5, 4))
+        assertEquals(0, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(0, 4))
+        assertEquals(3, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(3, 4))
+        assertEquals(3, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(4, 4))
+        assertEquals(2, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(5, 4))
+        assertEquals(1, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(6, 4))
+        assertEquals(0, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(7, 4))
+        assertEquals(0, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(8, 4))
+        assertEquals(0, CourseBackgroundEdgeBlurEngine.mirrorTileIndex(-3, 1))
+
+        // 3. Verify crisp REPEAT (1234 -> 1234-1234-1234) and MIRROR (1234 -> 4321-1234-4321) horizontally & vertically
         val c1 = 0xFFFF0000.toInt() // 1: Red
         val c2 = 0xFF00FF00.toInt() // 2: Green
         val c3 = 0xFF0000FF.toInt() // 3: Blue
@@ -360,38 +377,71 @@ class CourseBackgroundUnitTest {
             val x = idx % pw
             rowPattern[x]
         }
-        val exactStitched = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
+        val exactRepeat = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
             sourcePixels = patternPixels,
             sourceWidth = pw,
             sourceHeight = ph,
+            fillMode = CourseBackgroundFillMode.REPEAT,
             padRatio = 1.0f
         )
-        assertEquals(CourseBackgroundFillMode.IMAGE_STITCH, exactStitched.fillMode)
-        val midRow = exactStitched.padPx + 1
-        // Left of column 0 MUST be 4,3,2,1 going left (i.e. reading left-to-right: ...1,2,3,4 | 1,2,3,4 | 1,2,3,4...)
-        assertEquals("Pixel immediately left of 1 must be 4 (normal repeat, NOT mirrored 1)", c4, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx - 1])
-        assertEquals(c3, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx - 2])
-        assertEquals(c2, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx - 3])
-        assertEquals(c1, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx - 4])
-        // Right of column 3 MUST be 1,2,3,4 going right (NOT mirrored 4,3,2,1)
-        assertEquals("Pixel immediately right of 4 must be 1 (normal repeat, NOT mirrored 4)", c1, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx + pw])
-        assertEquals(c2, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx + pw + 1])
-        assertEquals(c3, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx + pw + 2])
-        assertEquals(c4, exactStitched.pixelsArgb[midRow * exactStitched.width + exactStitched.padPx + pw + 3])
+        assertEquals(CourseBackgroundFillMode.REPEAT, exactRepeat.fillMode)
+        assertFalse(exactRepeat.progressiveBlur)
+        val midRow = exactRepeat.padPx + 1
+        // REPEAT: reading left-to-right ...1,2,3,4 | 1,2,3,4 | 1,2,3,4...
+        assertEquals("REPEAT: pixel immediately left of 1 must be 4", c4, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx - 1])
+        assertEquals(c3, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx - 2])
+        assertEquals(c2, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx - 3])
+        assertEquals(c1, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx - 4])
+        assertEquals("REPEAT: pixel immediately right of 4 must be 1", c1, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx + pw])
+        assertEquals(c2, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx + pw + 1])
+        assertEquals(c3, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx + pw + 2])
+        assertEquals(c4, exactRepeat.pixelsArgb[midRow * exactRepeat.width + exactRepeat.padPx + pw + 3])
 
-        // Verify vertical normal-order repeat as well
+        val exactMirror = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
+            sourcePixels = patternPixels,
+            sourceWidth = pw,
+            sourceHeight = ph,
+            fillMode = CourseBackgroundFillMode.MIRROR,
+            padRatio = 1.0f
+        )
+        assertEquals(CourseBackgroundFillMode.MIRROR, exactMirror.fillMode)
+        assertFalse(exactMirror.progressiveBlur)
+        val mirrorMidRow = exactMirror.padPx + 1
+        // MIRROR: reading left-to-right ...4,3,2,1 | 1,2,3,4 | 4,3,2,1...
+        assertEquals("MIRROR: pixel immediately left of 1 must be 1", c1, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx - 1])
+        assertEquals(c2, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx - 2])
+        assertEquals(c3, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx - 3])
+        assertEquals(c4, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx - 4])
+        assertEquals("MIRROR: pixel immediately right of 4 must be 4", c4, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx + pw])
+        assertEquals(c3, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx + pw + 1])
+        assertEquals(c2, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx + pw + 2])
+        assertEquals(c1, exactMirror.pixelsArgb[mirrorMidRow * exactMirror.width + exactMirror.padPx + pw + 3])
+
+        // Verify vertical REPEAT vs MIRROR
         val vPattern = IntArray(pw * ph) { idx -> rowPattern[idx / pw] }
-        val vStitched = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
+        val vRepeat = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
             sourcePixels = vPattern,
             sourceWidth = pw,
             sourceHeight = ph,
+            fillMode = CourseBackgroundFillMode.REPEAT,
             padRatio = 1.0f
         )
-        val col = vStitched.padPx + 1
-        assertEquals("Pixel immediately above row 0 must be row 3 (normal repeat)", c4, vStitched.pixelsArgb[(vStitched.padPx - 1) * vStitched.width + col])
-        assertEquals("Pixel immediately below row 3 must be row 0 (normal repeat)", c1, vStitched.pixelsArgb[(vStitched.padPx + ph) * vStitched.width + col])
+        val col = vRepeat.padPx + 1
+        assertEquals("REPEAT: pixel immediately above row 0 must be row 3", c4, vRepeat.pixelsArgb[(vRepeat.padPx - 1) * vRepeat.width + col])
+        assertEquals("REPEAT: pixel immediately below row 3 must be row 0", c1, vRepeat.pixelsArgb[(vRepeat.padPx + ph) * vRepeat.width + col])
 
-        // 2. Verify GRADIENT_BLUR builds on the EXACT same normal-order repeat (left of Red half = Blue right half!) and deepens blur outward
+        val vMirror = CourseBackgroundEdgeBlurEngine.buildStitchedExtensionPixels(
+            sourcePixels = vPattern,
+            sourceWidth = pw,
+            sourceHeight = ph,
+            fillMode = CourseBackgroundFillMode.MIRROR,
+            padRatio = 1.0f
+        )
+        val mCol = vMirror.padPx + 1
+        assertEquals("MIRROR: pixel immediately above row 0 must be row 0", c1, vMirror.pixelsArgb[(vMirror.padPx - 1) * vMirror.width + mCol])
+        assertEquals("MIRROR: pixel immediately below row 3 must be row 3", c4, vMirror.pixelsArgb[(vMirror.padPx + ph) * vMirror.width + mCol])
+
+        // 4. Verify progressive blur switch layers cleanly over BOTH REPEAT and MIRROR bases
         val w = 32
         val h = 24
         val twoTone = IntArray(w * h) { idx ->
@@ -403,31 +453,52 @@ class CourseBackgroundUnitTest {
                 else -> 0xFF1D6FE2.toInt() // right half = blue
             }
         }
-        val progTwoTone = CourseBackgroundEdgeBlurEngine.buildProgressiveBlurPixels(
+        val progRepeat = CourseBackgroundEdgeBlurEngine.buildProgressiveBlurPixels(
             sourcePixels = twoTone,
             sourceWidth = w,
             sourceHeight = h,
+            fillMode = CourseBackgroundFillMode.REPEAT,
             padRatio = 0.80f
         )
-        for (px in progTwoTone.pixelsArgb) {
+        for (px in progRepeat.pixelsArgb) {
             assertEquals("Extended backdrop pixel must be opaque", 0xFF, (px ushr 24) and 0xFF)
         }
-        val midY = progTwoTone.padPx + h / 2
-        // Under normal-order repeat [Red|Blue] -> [Red|Blue][Red|Blue][Red|Blue]:
-        // Immediately left of the center image's Red edge sits the repeated tile's Blue right half!
-        // Immediately right of the center image's Blue edge sits the repeated tile's Red left half!
-        val leftAdjacent = progTwoTone.pixelsArgb[midY * progTwoTone.width + progTwoTone.padPx - 2]
-        val rightAdjacent = progTwoTone.pixelsArgb[midY * progTwoTone.width + progTwoTone.padPx + w + 1]
+        val midY = progRepeat.padPx + h / 2
+        // REPEAT [Red|Blue] -> [Red|Blue][Red|Blue][Red|Blue]: Blue sits left of Red, Red sits right of Blue
+        val repeatLeftAdj = progRepeat.pixelsArgb[midY * progRepeat.width + progRepeat.padPx - 2]
+        val repeatRightAdj = progRepeat.pixelsArgb[midY * progRepeat.width + progRepeat.padPx + w + 1]
         assertTrue(
-            "Normal-order repeat places right-half Blue immediately left of left-half Red",
-            (leftAdjacent and 0xFF) > ((leftAdjacent ushr 16) and 0xFF) + 40
+            "REPEAT progressive blur places right-half Blue immediately left of left-half Red",
+            (repeatLeftAdj and 0xFF) > ((repeatLeftAdj ushr 16) and 0xFF) + 40
         )
         assertTrue(
-            "Normal-order repeat places left-half Red immediately right of right-half Blue",
-            ((rightAdjacent ushr 16) and 0xFF) > (rightAdjacent and 0xFF) + 40
+            "REPEAT progressive blur places left-half Red immediately right of right-half Blue",
+            ((repeatRightAdj ushr 16) and 0xFF) > (repeatRightAdj and 0xFF) + 40
         )
 
-        // 3. Verify progressive outward blur intensifies smoothly from crisp near-edge -> softer far-edge
+        val progMirror = CourseBackgroundEdgeBlurEngine.buildProgressiveBlurPixels(
+            sourcePixels = twoTone,
+            sourceWidth = w,
+            sourceHeight = h,
+            fillMode = CourseBackgroundFillMode.MIRROR,
+            padRatio = 0.80f
+        )
+        assertEquals(CourseBackgroundFillMode.MIRROR, progMirror.fillMode)
+        assertTrue(progMirror.progressiveBlur)
+        val mMidY = progMirror.padPx + h / 2
+        // MIRROR [Red|Blue] -> [Blue|Red][Red|Blue][Blue|Red]: Red sits left of Red, Blue sits right of Blue
+        val mirrorLeftAdj = progMirror.pixelsArgb[mMidY * progMirror.width + progMirror.padPx - 2]
+        val mirrorRightAdj = progMirror.pixelsArgb[mMidY * progMirror.width + progMirror.padPx + w + 1]
+        assertTrue(
+            "MIRROR progressive blur places mirrored Red immediately left of left-half Red",
+            ((mirrorLeftAdj ushr 16) and 0xFF) > (mirrorLeftAdj and 0xFF) + 40
+        )
+        assertTrue(
+            "MIRROR progressive blur places mirrored Blue immediately right of right-half Blue",
+            (mirrorRightAdj and 0xFF) > ((mirrorRightAdj ushr 16) and 0xFF) + 40
+        )
+
+        // 5. Verify progressive outward blur intensifies smoothly from crisp near-edge -> softer far-edge
         val tw = 48
         val th = 36
         val textured = IntArray(tw * th) { idx ->
@@ -444,10 +515,12 @@ class CourseBackgroundUnitTest {
             sourcePixels = textured,
             sourceWidth = tw,
             sourceHeight = th,
+            fillMode = CourseBackgroundFillMode.MIRROR,
             padRatio = 0.80f,
             gradientSpanScale = 0.78f
         )
-        assertEquals(CourseBackgroundFillMode.GRADIENT_BLUR, progBlur.fillMode)
+        assertEquals(CourseBackgroundFillMode.MIRROR, progBlur.fillMode)
+        assertTrue(progBlur.progressiveBlur)
         fun verticalEdgeContrastAtColumn(buf: IntArray, bufW: Int, colIdx: Int, yStart: Int, yEnd: Int): Float {
             var acc = 0f
             var count = 0
@@ -471,16 +544,26 @@ class CourseBackgroundUnitTest {
             nearEdgeContrast > farEdgeContrast + 15f
         )
 
-        // 4. Verify dynamic span buckets adapt to small vs large overflow and fillMode separates cacheKeys
+        // 6. Verify dynamic span buckets adapt to overflow and all 4 (fillMode x progressiveBlur) combos have unique cacheKeys
         val smallRotGeom = CourseBackgroundMath.computeFreeRotatedCropGeometry(1000, 1000, 400f, 400f, 10f, 1f, 0f, 0f)
         val largeZoomOutGeom = CourseBackgroundMath.computeFreeRotatedCropGeometry(1000, 1000, 400f, 400f, 0f, 0.35f, 0f, 0f)
         val (smallBucket, _) = CourseBackgroundEdgeBlurEngine.computeDynamicSpanBucket(smallRotGeom, 400f, 400f)
         val (largeBucket, _) = CourseBackgroundEdgeBlurEngine.computeDynamicSpanBucket(largeZoomOutGeom, 400f, 400f)
         assertTrue("Larger zoom-out overflow selects wider gradient blur bucket", largeBucket > smallBucket)
 
-        val blurParams = CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.GRADIENT_BLUR)
-        val stitchParams = CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.IMAGE_STITCH)
-        assertNotEquals("Different fill modes must generate distinct cache keys", blurParams.cacheKey, stitchParams.cacheKey)
+        val keys = setOf(
+            CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.REPEAT, progressiveBlur = true).cacheKey,
+            CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.REPEAT, progressiveBlur = false).cacheKey,
+            CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.MIRROR, progressiveBlur = true).cacheKey,
+            CourseBackgroundCropParams(scale = 0.6f, fillMode = CourseBackgroundFillMode.MIRROR, progressiveBlur = false).cacheKey
+        )
+        assertEquals("All 4 (fillMode x progressiveBlur) combinations must produce distinct cache keys", 4, keys.size)
+
+        // Wire compatibility check: legacy values map cleanly while mirror stays MIRROR
+        assertEquals(CourseBackgroundFillMode.MIRROR, CourseBackgroundFillMode.fromWire("mirror"))
+        assertEquals(CourseBackgroundFillMode.REPEAT, CourseBackgroundFillMode.fromWire("repeat"))
+        assertEquals(CourseBackgroundFillMode.REPEAT, CourseBackgroundFillMode.fromWire("gradient_blur"))
+        assertEquals(CourseBackgroundFillMode.REPEAT, CourseBackgroundFillMode.fromWire("image_stitch"))
     }
 
     @Test
@@ -945,6 +1028,171 @@ class CourseBackgroundUnitTest {
             "教一 201",
             ScheduleWidgetProvider.formatCourseMetaLine(WidgetCourseVisualStatus.ENDED, "", "· 教一 201")
         )
+    }
+
+    @Test
+    fun widgetAspectLockProgressiveBlurScrimAndWeekendHiding_workAccurately() {
+        // 1. Strict crop-aspect lock prevents stretching across wide & narrow widgets
+        val (wideRefW, wideRefH) = CourseBackgroundEdgeBlurEngine.computeAspectLockedViewport(600f, 100f, 3.6f)
+        assertEquals(360f, wideRefW, 1e-3f)
+        assertEquals(100f, wideRefH, 1e-3f)
+        val wideGeom = CourseBackgroundMath.computeFreeRotatedCropGeometry(1080, 300, wideRefW, wideRefH, 0f, 1f, 0f, 0f)
+        assertTrue(
+            "Wider widget than crop ratio must trigger out-of-bounds fill instead of stretching",
+            CourseBackgroundEdgeBlurEngine.hasOutOfBoundsForViewport(wideGeom, 600f, 100f)
+        )
+
+        val (narrowRefW, narrowRefH) = CourseBackgroundEdgeBlurEngine.computeAspectLockedViewport(240f, 100f, 3.6f)
+        assertEquals(240f, narrowRefW, 1e-3f)
+        assertEquals(240f / 3.6f, narrowRefH, 1e-3f)
+        val narrowGeom = CourseBackgroundMath.computeFreeRotatedCropGeometry(1080, 300, narrowRefW, narrowRefH, 0f, 1f, 0f, 0f)
+        assertTrue(
+            "Narrower widget than crop ratio must trigger out-of-bounds fill instead of squeezing",
+            CourseBackgroundEdgeBlurEngine.hasOutOfBoundsForViewport(narrowGeom, 240f, 100f)
+        )
+
+        // Orientation-aware effective width picks maxWidth in landscape and minWidth in portrait
+        assertEquals(160, ScheduleWidgetProvider.resolveEffectiveWidthDp(160, 290, isLandscape = false))
+        assertEquals(290, ScheduleWidgetProvider.resolveEffectiveWidthDp(160, 290, isLandscape = true))
+
+        // 2. Left-to-right progressive Gaussian blur scrim: strong left, monotonically fading to 0% right
+        assertEquals(1f, CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.0f), 1e-4f)
+        assertEquals(1f, CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.20f), 1e-4f)
+        assertTrue(CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.50f) in 0.35f..0.65f)
+        assertEquals(0f, CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.80f), 1e-4f)
+        assertEquals(0f, CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(1.0f), 1e-4f)
+
+        val w = 160
+        val h = 48
+        val striped = IntArray(w * h) { idx ->
+            val y = idx / w
+            if ((y / 2) % 2 == 0) 0xFF1E88E5.toInt() else 0xFFFFEB3B.toInt()
+        }
+        val blurScrimmed = CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurPixels(
+            pixels = striped,
+            width = w,
+            height = h,
+            meanLuminance = 0.52f,
+            isHighVariance = true
+        )
+        // Right side (x >= 80%) must remain 100% crisp & untouched
+        for (y in 0 until h) {
+            assertEquals(striped[y * w + (w - 4)], blurScrimmed[y * w + (w - 4)])
+        }
+        fun colContrast(buf: IntArray, col: Int): Float {
+            var acc = 0f
+            for (y in 2 until h - 2) {
+                val a = buf[y * w + col]
+                val b = buf[(y + 1) * w + col]
+                acc += (abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF)) +
+                    abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF)) +
+                    abs((a and 0xFF) - (b and 0xFF))) / 3f
+            }
+            return acc / (h - 4)
+        }
+        val leftContrast = colContrast(blurScrimmed, 12)
+        val midContrast = colContrast(blurScrimmed, w / 2)
+        val rightContrast = colContrast(blurScrimmed, w - 12)
+        assertTrue("Left side must be strongly blurred ($leftContrast < $midContrast)", leftContrast < midContrast)
+        assertTrue("Mid transition must sit between left & right ($midContrast < $rightContrast)", midContrast < rightContrast)
+
+        // Configurable progressive blur scrim width: clamping + curve scaling + pixel range
+        assertEquals(ScheduleWidgetSettings.MIN_PROGRESSIVE_BLUR_WIDTH, ScheduleWidgetSettings.clampProgressiveBlurWidth(0.05f), 1e-4f)
+        assertEquals(ScheduleWidgetSettings.MAX_PROGRESSIVE_BLUR_WIDTH, ScheduleWidgetSettings.clampProgressiveBlurWidth(1.50f), 1e-4f)
+        assertEquals(ScheduleWidgetSettings.DEFAULT_PROGRESSIVE_BLUR_WIDTH, ScheduleWidgetSettings.clampProgressiveBlurWidth(Float.NaN), 1e-4f)
+
+        assertEquals(0f, CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.45f, widthFraction = 0.40f), 1e-4f)
+        assertTrue(CourseBackgroundEdgeBlurEngine.horizontalProgressiveBlurWeight(0.80f, widthFraction = 1.00f) > 0.05f)
+        val narrowScrimmed = CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurPixels(
+            pixels = striped,
+            width = w,
+            height = h,
+            meanLuminance = 0.52f,
+            isHighVariance = true,
+            widthFraction = 0.40f
+        )
+        // At 40% width, midpoint (x = 50%) is strictly outside blur range and stays 100% crisp
+        for (y in 0 until h) {
+            assertEquals(striped[y * w + (w / 2)], narrowScrimmed[y * w + (w / 2)])
+        }
+        assertTrue("Left side remains blurred under narrow 40% width", colContrast(narrowScrimmed, 8) < colContrast(narrowScrimmed, w / 2))
+
+        // 3. Weekend hiding logic covers all 4 course combinations + disabled mode + day stepping
+        assertEquals(
+            listOf(1, 2, 3, 4, 5, 6, 7),
+            ScheduleWidgetProvider.resolveVisibleDaysOfWeek(false, saturdayHasCourses = false, sundayHasCourses = false)
+        )
+        val monToFri = ScheduleWidgetProvider.resolveVisibleDaysOfWeek(true, saturdayHasCourses = false, sundayHasCourses = false)
+        assertEquals(listOf(1, 2, 3, 4, 5), monToFri)
+        assertEquals(
+            listOf(1, 2, 3, 4, 5, 6),
+            ScheduleWidgetProvider.resolveVisibleDaysOfWeek(true, saturdayHasCourses = true, sundayHasCourses = false)
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4, 5, 7),
+            ScheduleWidgetProvider.resolveVisibleDaysOfWeek(true, saturdayHasCourses = false, sundayHasCourses = true)
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4, 5, 6, 7),
+            ScheduleWidgetProvider.resolveVisibleDaysOfWeek(true, saturdayHasCourses = true, sundayHasCourses = true)
+        )
+
+        // Hidden weekend selection snaps cleanly to last visible weekday; stepping wraps within visible days
+        assertEquals(5, ScheduleWidgetProvider.resolveEffectiveSelectedDay(6, monToFri))
+        assertEquals(5, ScheduleWidgetProvider.resolveEffectiveSelectedDay(7, monToFri))
+        assertEquals(1, ScheduleWidgetProvider.stepVisibleDay(5, monToFri, +1))
+        assertEquals(5, ScheduleWidgetProvider.stepVisibleDay(1, monToFri, -1))
+
+        // Fingerprint invalidates on EITHER weekend visibility change OR text scrim mode switch
+        val mon = sampleCourse(id = "c1", dayOfWeek = 1, remoteId = "L1", remoteCourseId = "C1")
+        val monInstKey = CourseBackgroundIdentity.instanceKey(mon)
+        val occ = ResolvedCourseOccurrence(
+            instanceKey = monInstKey,
+            course = mon,
+            day = CalendarDayInfo(2026, 12, 14, 1, true),
+            teachingWeek = 5,
+            startMinute = 480,
+            endMinute = 580,
+            startMillis = 1_797_206_400_000L,
+            endMillis = 1_797_212_400_000L,
+            isAllDay = false,
+            colorHex = "#3A82F6",
+            sectionLabel = "1-2节",
+            contentHash = "h1"
+        )
+        val fpAlpha7 = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1, targetWeekOffset = 0, targetDay = 1, teachingWeek = 5,
+            todayIso = "2026-12-14", selectedDayIso = "2026-12-14",
+            occurrences = listOf(occ), statusMap = mapOf(monInstKey to WidgetCourseVisualStatus.UPCOMING_LATER),
+            minHeightDp = 220, isDark = false, targetPage = 0,
+            visibleDays = listOf(1, 2, 3, 4, 5, 6, 7), textScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA
+        )
+        val fpBlur7 = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1, targetWeekOffset = 0, targetDay = 1, teachingWeek = 5,
+            todayIso = "2026-12-14", selectedDayIso = "2026-12-14",
+            occurrences = listOf(occ), statusMap = mapOf(monInstKey to WidgetCourseVisualStatus.UPCOMING_LATER),
+            minHeightDp = 220, isDark = false, targetPage = 0,
+            visibleDays = listOf(1, 2, 3, 4, 5, 6, 7), textScrimMode = WidgetTextScrimMode.PROGRESSIVE_BLUR
+        )
+        val fpAlpha5 = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1, targetWeekOffset = 0, targetDay = 1, teachingWeek = 5,
+            todayIso = "2026-12-14", selectedDayIso = "2026-12-14",
+            occurrences = listOf(occ), statusMap = mapOf(monInstKey to WidgetCourseVisualStatus.UPCOMING_LATER),
+            minHeightDp = 220, isDark = false, targetPage = 0,
+            visibleDays = monToFri, textScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA
+        )
+        val fpBlurNarrow = ScheduleWidgetProvider.computeRenderFingerprint(
+            appWidgetId = 1, targetWeekOffset = 0, targetDay = 1, teachingWeek = 5,
+            todayIso = "2026-12-14", selectedDayIso = "2026-12-14",
+            occurrences = listOf(occ), statusMap = mapOf(monInstKey to WidgetCourseVisualStatus.UPCOMING_LATER),
+            minHeightDp = 220, isDark = false, targetPage = 0,
+            visibleDays = listOf(1, 2, 3, 4, 5, 6, 7),
+            textScrimMode = WidgetTextScrimMode.PROGRESSIVE_BLUR,
+            progressiveBlurWidth = 0.45f
+        )
+        assertNotEquals("Switching text scrim mode must invalidate fingerprint", fpAlpha7, fpBlur7)
+        assertNotEquals("Changing progressive blur width must invalidate fingerprint", fpBlur7, fpBlurNarrow)
+        assertNotEquals("Hiding empty weekend must invalidate fingerprint", fpAlpha7, fpAlpha5)
     }
 
     /**

@@ -7,8 +7,6 @@ import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.Shader
 import android.net.Uri
 import android.os.Build
@@ -17,12 +15,15 @@ import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
+import com.zhixu.app.feature.schedule.widget.WidgetTextScrimMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class CroppedBackgroundSaveResult(
@@ -477,15 +478,23 @@ object CourseBackgroundImageStore {
         config: CourseBlockBackground,
         widthPx: Int = 360,
         heightPx: Int = 100,
-        cornerRadiusPx: Float = 18f,
-        isEnded: Boolean = false
+        isEnded: Boolean = false,
+        textScrimMode: WidgetTextScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA,
+        progressiveBlurWidth: Float = ScheduleWidgetSettings.DEFAULT_PROGRESSIVE_BLUR_WIDTH
     ): Bitmap? {
         val fileName = config.imageFileName?.takeIf { it.isNotBlank() } ?: return null
         val w = widthPx.coerceIn(120, 720)
         val h = heightPx.coerceIn(48, 220)
         val widgetCrop = config.effectiveWidgetCropParams
+        val hasExplicitWidgetCrop = config.widgetCropParams != null
         val lumKey = (config.effectiveWidgetLuminance * 100f).toInt()
-        val cacheKey = "$fileName|widget|${widgetCrop.cacheKey}|${w}x${h}|l$lumKey|v${config.effectiveWidgetHighVariance}|e$isEnded"
+        val safeBlurWidth = ScheduleWidgetSettings.clampProgressiveBlurWidth(progressiveBlurWidth)
+        val blurWidthKey = if (textScrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
+            (safeBlurWidth * 100f).roundToInt()
+        } else {
+            0
+        }
+        val cacheKey = "$fileName|widget|${widgetCrop.cacheKey}|c$hasExplicitWidgetCrop|${w}x${h}|l$lumKey|v${config.effectiveWidgetHighVariance}|e$isEnded|m${textScrimMode.wire}|bw$blurWidthKey"
         widgetSlotCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return it }
 
         val sourceBmp: Bitmap = when (config.mode) {
@@ -506,38 +515,47 @@ object CourseBackgroundImageStore {
 
         val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val clipPath = Path().apply {
-            addRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), cornerRadiusPx, cornerRadiusPx, Path.Direction.CW)
-        }
-        canvas.save()
-        canvas.clipPath(clipPath)
 
+        // Preserve exact crop aspect ratio without stretching; extra width/height uses existing fillMode
         CourseBackgroundEdgeBlurEngine.drawCroppedWithSmartEdgeBlur(
             canvas = canvas,
             source = sourceBmp,
             cropParams = widgetCrop,
             outWidth = w,
             outHeight = h,
-            backdropCacheKey = fileName
+            backdropCacheKey = fileName,
+            preserveCropAspect = hasExplicitWidgetCrop
         )
 
-        // Smooth left-to-right horizontal fade scrim: clear left text, unobstructed right image
-        val scrimSpec = CourseBackgroundMath.widgetHorizontalScrimSpec(
-            meanLuminance = config.effectiveWidgetLuminance,
-            isHighVariance = config.effectiveWidgetHighVariance
-        )
-        val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f,
-                0f,
-                w.toFloat(),
-                0f,
-                scrimSpec.stopColors.map { it.toArgb() }.toIntArray(),
-                scrimSpec.stopPositions.toFloatArray(),
-                Shader.TileMode.CLAMP
-            )
+        // Apply selected left-to-right text readability scrim strictly to background bitmap
+        when (textScrimMode) {
+            WidgetTextScrimMode.GRADIENT_ALPHA -> {
+                val scrimSpec = CourseBackgroundMath.widgetHorizontalScrimSpec(
+                    meanLuminance = config.effectiveWidgetLuminance,
+                    isHighVariance = config.effectiveWidgetHighVariance
+                )
+                val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f,
+                        0f,
+                        w.toFloat(),
+                        0f,
+                        scrimSpec.stopColors.map { it.toArgb() }.toIntArray(),
+                        scrimSpec.stopPositions.toFloatArray(),
+                        Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
+            }
+            WidgetTextScrimMode.PROGRESSIVE_BLUR -> {
+                CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurToBitmap(
+                    bitmap = output,
+                    meanLuminance = config.effectiveWidgetLuminance,
+                    isHighVariance = config.effectiveWidgetHighVariance,
+                    widthFraction = safeBlurWidth
+                )
+            }
         }
-        canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
 
         // Subtle left-weighted dim for ended courses without obscuring the right-side background
         if (isEnded) {
@@ -554,7 +572,6 @@ object CourseBackgroundImageStore {
             }
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), endedVeil)
         }
-        canvas.restore()
         sourceBmp.recycle()
         widgetSlotCache.put(cacheKey, output)
         return output

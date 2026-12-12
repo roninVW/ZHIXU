@@ -61,6 +61,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -116,13 +118,16 @@ import com.zhixu.app.feature.schedule.model.ScheduleEventType
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfig
 import com.zhixu.app.feature.schedule.model.ScheduleTimeConfigState
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
+import com.zhixu.app.feature.schedule.widget.ScheduleWidgetSettings
 import com.zhixu.app.feature.schedule.widget.WidgetCourseVisualStatus
+import com.zhixu.app.feature.schedule.widget.WidgetTextScrimMode
 import com.zhixu.app.navigation.PageMotionController
 import com.zhixu.app.ui.components.MiuixHalfSheet
 import com.zhixu.app.ui.components.MiuixHalfSheetDefaults
 import com.zhixu.app.ui.miuix.MiuixTagBadge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
@@ -132,6 +137,7 @@ import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
+import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -555,6 +561,18 @@ private fun CourseBackgroundConfigContent(
     var selectedMode by remember(course.id) { mutableStateOf(initialMode) }
     var selectedScope by remember(course.id) { mutableStateOf(initialScope) }
     var syncToWidget by remember(course.id) { mutableStateOf(initialConfig?.syncToWidget ?: false) }
+    var widgetScrimMode by remember(context) { mutableStateOf(ScheduleWidgetSettings.getTextScrimMode(context)) }
+    var widgetBlurWidth by remember(context) {
+        mutableFloatStateOf(ScheduleWidgetSettings.getProgressiveBlurWidth(context))
+    }
+    var widgetBlurWidthEditTick by remember(course.id) { mutableIntStateOf(0) }
+    LaunchedEffect(widgetBlurWidthEditTick) {
+        if (widgetBlurWidthEditTick > 0) {
+            delay(160L)
+            ScheduleWidgetProvider.clearRenderFingerprints()
+            ScheduleWidgetProvider.refreshAllWidgets(context)
+        }
+    }
 
     var hueDeg by remember(course.id) { mutableFloatStateOf(initialHsv.first) }
     var saturation by remember(course.id) { mutableFloatStateOf(initialHsv.second) }
@@ -628,7 +646,8 @@ private fun CourseBackgroundConfigContent(
     var cropOffsetX by remember(course.id) { mutableFloatStateOf(0f) }
     var cropOffsetY by remember(course.id) { mutableFloatStateOf(0f) }
     var cropRotationDeg by remember(course.id) { mutableFloatStateOf(0f) }
-    var cropFillMode by remember(course.id) { mutableStateOf(CourseBackgroundFillMode.GRADIENT_BLUR) }
+    var cropFillMode by remember(course.id) { mutableStateOf(CourseBackgroundFillMode.REPEAT) }
+    var cropProgressiveBlur by remember(course.id) { mutableStateOf(true) }
     var isDecodingImage by remember(course.id) { mutableStateOf(false) }
     var isSaving by remember(course.id) { mutableStateOf(false) }
     var activeDecodeJob by remember(course.id) { mutableStateOf<Job?>(null) }
@@ -728,6 +747,7 @@ private fun CourseBackgroundConfigContent(
             cropOffsetY = seedParams.offsetY
             cropRotationDeg = seedParams.rotationDeg
             cropFillMode = seedParams.fillMode
+            cropProgressiveBlur = seedParams.progressiveBlur
             return
         }
         val fallbackBmp = draftCroppedBitmap
@@ -740,6 +760,7 @@ private fun CourseBackgroundConfigContent(
             cropOffsetY = 0f
             cropRotationDeg = 0f
             cropFillMode = draftCropParams.fillMode
+            cropProgressiveBlur = draftCropParams.progressiveBlur
             return
         }
         if (!savedFile.isNullOrBlank()) {
@@ -757,6 +778,7 @@ private fun CourseBackgroundConfigContent(
                     cropOffsetY = seedParams.offsetY
                     cropRotationDeg = seedParams.rotationDeg
                     cropFillMode = seedParams.fillMode
+                    cropProgressiveBlur = seedParams.progressiveBlur
                 } else {
                     Toast.makeText(context, "本地原图不存在，请重新选图", Toast.LENGTH_SHORT).show()
                 }
@@ -787,6 +809,7 @@ private fun CourseBackgroundConfigContent(
                 cropOffsetY = seed.offsetY
                 cropRotationDeg = seed.rotationDeg
                 cropFillMode = seed.fillMode
+                cropProgressiveBlur = seed.progressiveBlur
             } else {
                 Toast.makeText(context, "无法读取 GIF 首帧进行裁切", Toast.LENGTH_SHORT).show()
             }
@@ -807,6 +830,7 @@ private fun CourseBackgroundConfigContent(
                     cropOffsetY = seed.offsetY
                     cropRotationDeg = seed.rotationDeg
                     cropFillMode = seed.fillMode
+                    cropProgressiveBlur = seed.progressiveBlur
                     return
                 }
                 val savedFile = existingImageFile
@@ -825,6 +849,7 @@ private fun CourseBackgroundConfigContent(
                             cropOffsetY = seed.offsetY
                             cropRotationDeg = seed.rotationDeg
                             cropFillMode = seed.fillMode
+                            cropProgressiveBlur = seed.progressiveBlur
                         } else {
                             Toast.makeText(context, "本地原图不存在，请重新选图", Toast.LENGTH_SHORT).show()
                         }
@@ -853,6 +878,7 @@ private fun CourseBackgroundConfigContent(
                         cropOffsetY = seed.offsetY
                         cropRotationDeg = seed.rotationDeg
                         cropFillMode = seed.fillMode
+                        cropProgressiveBlur = seed.progressiveBlur
                     } else {
                         Toast.makeText(context, "无法读取 GIF 首帧进行裁切", Toast.LENGTH_SHORT).show()
                     }
@@ -922,7 +948,8 @@ private fun CourseBackgroundConfigContent(
             cropOffsetX = 0f
             cropOffsetY = 0f
             cropRotationDeg = 0f
-            cropFillMode = CourseBackgroundFillMode.GRADIENT_BLUR
+            cropFillMode = CourseBackgroundFillMode.REPEAT
+            cropProgressiveBlur = true
         }
     }
 
@@ -1058,9 +1085,9 @@ private fun CourseBackgroundConfigContent(
                     )
                     Text(
                         text = if (isWidgetCrop) {
-                            "按桌面组件宽高比独立自由裁切（支持超范围高斯模糊延展，左侧渐隐文字区、右侧清晰展示）"
+                            "按桌面组件宽高比独立自由裁切（支持顺序拼接或镜像排布，并可开关边缘渐进模糊）"
                         } else {
-                            "支持自由缩小、平移与旋转超出原图范围，超出区域自动采用边缘高斯模糊平滑延展"
+                            "支持自由缩小、平移与旋转超出原图范围，可选择顺序拼接或镜像排布并开关边缘渐进模糊"
                         },
                         style = MiuixTheme.textStyles.footnote1,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -1078,6 +1105,7 @@ private fun CourseBackgroundConfigContent(
                     offsetY = cropOffsetY,
                     rotationDeg = cropRotationDeg,
                     fillMode = cropFillMode,
+                    progressiveBlur = cropProgressiveBlur,
                     onTransformChange = { newScale, newOx, newOy, newRot ->
                         cropScale = newScale
                         cropOffsetX = newOx
@@ -1086,53 +1114,69 @@ private fun CourseBackgroundConfigContent(
                     }
                 )
 
-                // Out-of-bounds background fill mode selector (independent for main page & desktop widget)
+                // Out-of-bounds tiling arrangement + independent progressive blur switch (per target)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.defaultColors(
                         color = MiuixTheme.colorScheme.secondaryContainer
-                    ),
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                    )
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "超范围背景填充",
-                                style = MiuixTheme.textStyles.footnote1,
-                                fontWeight = FontWeight.Medium,
-                                color = MiuixTheme.colorScheme.onSurface
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "超范围填充排布",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (isWidgetCrop) "仅影响桌面组件" else "仅影响主页面",
+                                    fontSize = 11.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            }
+                            val fillModes = listOf(
+                                CourseBackgroundFillMode.REPEAT,
+                                CourseBackgroundFillMode.MIRROR
+                            )
+                            TabRowWithContour(
+                                tabs = fillModes.map { it.label },
+                                selectedTabIndex = fillModes.indexOf(cropFillMode).coerceAtLeast(0),
+                                onTabSelected = { idx ->
+                                    cropFillMode = fillModes.getOrElse(idx) { CourseBackgroundFillMode.REPEAT }
+                                }
                             )
                             Text(
-                                text = if (isWidgetCrop) "仅影响桌面组件" else "仅影响主页面",
+                                text = when (cropFillMode) {
+                                    CourseBackgroundFillMode.REPEAT ->
+                                        "按原图正常顺序横向与纵向重复拼接（1234-1234-1234）"
+                                    CourseBackgroundFillMode.MIRROR ->
+                                        "按相邻镜像交替翻转排布（4321-1234-4321），边缘连续衔接"
+                                },
                                 fontSize = 11.sp,
+                                lineHeight = 14.5.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                             )
                         }
-                        val fillModes = listOf(
-                            CourseBackgroundFillMode.GRADIENT_BLUR,
-                            CourseBackgroundFillMode.IMAGE_STITCH
-                        )
-                        TabRowWithContour(
-                            tabs = fillModes.map { it.label },
-                            selectedTabIndex = fillModes.indexOf(cropFillMode).coerceAtLeast(0),
-                            onTabSelected = { idx ->
-                                cropFillMode = fillModes.getOrElse(idx) { CourseBackgroundFillMode.GRADIENT_BLUR }
-                            }
-                        )
-                        Text(
-                            text = when (cropFillMode) {
-                                CourseBackgroundFillMode.GRADIENT_BLUR ->
-                                    "按原图正常顺序重复延伸后，从原图边缘向外渐进增强高斯模糊"
-                                CourseBackgroundFillMode.IMAGE_STITCH ->
-                                    "按原图正常顺序横向与纵向直接重复拼接，保持原始方向与清晰纹理"
+                        SwitchPreference(
+                            title = "边缘渐进模糊",
+                            summary = if (cropProgressiveBlur) {
+                                "已开启：原图主体清晰，超出区域由边缘向外渐进增强高斯模糊"
+                            } else {
+                                "已关闭：超出区域直接清晰展示当前排布方式"
                             },
-                            fontSize = 11.sp,
-                            lineHeight = 14.5.sp,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            checked = cropProgressiveBlur,
+                            onCheckedChange = { cropProgressiveBlur = it }
                         )
                     }
                 }
@@ -1250,7 +1294,8 @@ private fun CourseBackgroundConfigContent(
                                 offsetY = cropOffsetY,
                                 aspectRatio = activeAspectRatio,
                                 rotationDeg = cropRotationDeg,
-                                fillMode = cropFillMode
+                                fillMode = cropFillMode,
+                                progressiveBlur = cropProgressiveBlur
                             ).normalized()
                             activeDecodeJob?.cancel()
                             activeDecodeJob = coroutineScope.launch {
@@ -1962,7 +2007,11 @@ private fun CourseBackgroundConfigContent(
                                             color = MiuixTheme.colorScheme.onSurface
                                         )
                                         val widgetBadgeText = draftWidgetCropParams?.let { wp ->
-                                            "已独立裁切 · ${wp.fillMode.label}"
+                                            buildString {
+                                                append("已独立裁切 · ")
+                                                append(wp.fillMode.label)
+                                                if (wp.progressiveBlur) append(" · 渐进模糊")
+                                            }
                                         } ?: "自动适配比例"
                                         MiuixTagBadge(
                                             text = widgetBadgeText,
@@ -1981,8 +2030,63 @@ private fun CourseBackgroundConfigContent(
                                         fallbackColor = defaultPalette.solidFill,
                                         widgetAspectRatio = widgetAspectRatio,
                                         meanLuminance = effectiveWidgetLum,
-                                        isHighVariance = effectiveWidgetVar
+                                        isHighVariance = effectiveWidgetVar,
+                                        scrimMode = widgetScrimMode,
+                                        progressiveBlurWidth = widgetBlurWidth
                                     )
+
+                                    val scrimModes = WidgetTextScrimMode.entries
+                                    TabRowWithContour(
+                                        tabs = listOf("渐变透明度", "渐进高斯模糊"),
+                                        selectedTabIndex = scrimModes.indexOf(widgetScrimMode).coerceAtLeast(0),
+                                        onTabSelected = { idx ->
+                                            val chosen = scrimModes.getOrElse(idx) { WidgetTextScrimMode.GRADIENT_ALPHA }
+                                            widgetScrimMode = chosen
+                                            ScheduleWidgetSettings.setTextScrimMode(context, chosen)
+                                            ScheduleWidgetProvider.clearRenderFingerprints()
+                                            ScheduleWidgetProvider.refreshAllWidgets(context)
+                                        }
+                                    )
+
+                                    if (widgetScrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "模糊遮罩宽度",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = MiuixTheme.colorScheme.onSurface
+                                                )
+                                                Text(
+                                                    text = "${(widgetBlurWidth * 100f).roundToInt()}%",
+                                                    fontSize = 11.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MiuixTheme.colorScheme.primary
+                                                )
+                                            }
+                                            Slider(
+                                                value = widgetBlurWidth,
+                                                onValueChange = { raw ->
+                                                    val snapped = (raw * 100f).roundToInt() / 100f
+                                                    val clamped = ScheduleWidgetSettings.clampProgressiveBlurWidth(snapped)
+                                                    if (clamped != widgetBlurWidth) {
+                                                        widgetBlurWidth = clamped
+                                                        ScheduleWidgetSettings.setProgressiveBlurWidth(context, clamped)
+                                                        widgetBlurWidthEditTick++
+                                                    }
+                                                },
+                                                valueRange = ScheduleWidgetSettings.MIN_PROGRESSIVE_BLUR_WIDTH..ScheduleWidgetSettings.MAX_PROGRESSIVE_BLUR_WIDTH
+                                            )
+                                        }
+                                    }
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -2465,7 +2569,8 @@ private fun InlineCourseImageCropper(
     offsetX: Float,
     offsetY: Float,
     rotationDeg: Float,
-    fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+    fillMode: CourseBackgroundFillMode = CourseBackgroundFillMode.REPEAT,
+    progressiveBlur: Boolean = true,
     onTransformChange: (scale: Float, offsetX: Float, offsetY: Float, rotationDeg: Float) -> Unit
 ) {
     val imageBitmap = remember(sourceBitmap) { sourceBitmap.asImageBitmap() }
@@ -2515,20 +2620,21 @@ private fun InlineCourseImageCropper(
                 offsetY = offsetY
             )
         }
-        val (spanBucket, spanScale) = remember(liveGeom, cropW, cropH, fillMode) {
-            if (fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) {
+        val (spanBucket, spanScale) = remember(liveGeom, cropW, cropH, progressiveBlur) {
+            if (progressiveBlur) {
                 CourseBackgroundEdgeBlurEngine.computeDynamicSpanBucket(liveGeom, cropW, cropH)
             } else {
                 0 to 0.78f
             }
         }
         var edgeBlurBackdrop by remember(sourceBitmap) { mutableStateOf<ExtendedBlurBackdrop?>(null) }
-        LaunchedEffect(sourceBitmap, fillMode, spanBucket) {
-            if (fillMode == CourseBackgroundFillMode.GRADIENT_BLUR) {
+        LaunchedEffect(sourceBitmap, fillMode, progressiveBlur, spanBucket) {
+            if (progressiveBlur) {
                 edgeBlurBackdrop = CourseBackgroundEdgeBlurEngine.getOrBuildBackdrop(
                     cacheKey = null,
                     sourceBitmap = sourceBitmap,
-                    fillMode = CourseBackgroundFillMode.GRADIENT_BLUR,
+                    fillMode = fillMode,
+                    progressiveBlur = true,
                     spanBucket = spanBucket,
                     gradientSpanScale = spanScale
                 )
@@ -2598,8 +2704,8 @@ private fun InlineCourseImageCropper(
                     offsetY = offsetY
                 )
 
-                if (fillMode == CourseBackgroundFillMode.IMAGE_STITCH) {
-                    // Direct normal-order repeat (1234 -> 1234-1234-1234), 1:1 with BitmapShader(REPEAT)
+                if (!progressiveBlur) {
+                    // Direct crisp tiling: REPEAT (1234-1234-1234) or MIRROR (4321-1234-4321), 1:1 with BitmapShader
                     val halfDiag = hypot(size.width, size.height) * 0.5f
                     val dw = geom.displayWidth.coerceAtLeast(1f)
                     val dh = geom.displayHeight.coerceAtLeast(1f)
@@ -2609,6 +2715,7 @@ private fun InlineCourseImageCropper(
                     val maxTx = ceil((halfDiag - geom.localShiftX - dw * 0.5f) / dw).toInt().coerceIn(0, 5)
                     val minTy = floor((-halfDiag - geom.localShiftY + dh * 0.5f) / dh).toInt().coerceIn(-5, 0)
                     val maxTy = ceil((halfDiag - geom.localShiftY - dh * 0.5f) / dh).toInt().coerceIn(0, 5)
+                    val useMirror = fillMode == CourseBackgroundFillMode.MIRROR
                     withTransform({
                         translate(left = cropCenterX, top = cropCenterY)
                         rotate(degrees = geom.rotationDeg, pivot = Offset.Zero)
@@ -2619,18 +2726,36 @@ private fun InlineCourseImageCropper(
                     }) {
                         for (ty in minTy..maxTy) {
                             val oy = (ty * dh).roundToInt()
+                            val flipY = useMirror && ((ty and 1) != 0)
                             for (tx in minTx..maxTx) {
                                 val ox = (tx * dw).roundToInt()
-                                drawImage(
-                                    image = imageBitmap,
-                                    dstOffset = IntOffset(ox, oy),
-                                    dstSize = IntSize(dispWInt, dispHInt)
-                                )
+                                val flipX = useMirror && ((tx and 1) != 0)
+                                if (flipX || flipY) {
+                                    withTransform({
+                                        scale(
+                                            scaleX = if (flipX) -1f else 1f,
+                                            scaleY = if (flipY) -1f else 1f,
+                                            pivot = Offset(ox + dispWInt * 0.5f, oy + dispHInt * 0.5f)
+                                        )
+                                    }) {
+                                        drawImage(
+                                            image = imageBitmap,
+                                            dstOffset = IntOffset(ox, oy),
+                                            dstSize = IntSize(dispWInt, dispHInt)
+                                        )
+                                    }
+                                } else {
+                                    drawImage(
+                                        image = imageBitmap,
+                                        dstOffset = IntOffset(ox, oy),
+                                        dstSize = IntSize(dispWInt, dispHInt)
+                                    )
+                                }
                             }
                         }
                     }
                 } else {
-                    // Layer 1: Live cached progressive Gaussian blur over normal-order repeated base
+                    // Layer 1: Live cached progressive Gaussian blur over active tiling base (REPEAT or MIRROR)
                     val blurBg = edgeBlurBackdrop
                     if (blurBg != null) {
                         val extImg = blurBg.composeImage
@@ -2805,7 +2930,9 @@ private fun WidgetSlotBackgroundPreview(
     fallbackColor: Color,
     widgetAspectRatio: Float,
     meanLuminance: Float,
-    isHighVariance: Boolean
+    isHighVariance: Boolean,
+    scrimMode: WidgetTextScrimMode = WidgetTextScrimMode.GRADIENT_ALPHA,
+    progressiveBlurWidth: Float = ScheduleWidgetSettings.DEFAULT_PROGRESSIVE_BLUR_WIDTH
 ) {
     val safeAspect = widgetAspectRatio.coerceIn(2.2f, 6.0f)
     val adaptive = remember(meanLuminance, isHighVariance) {
@@ -2817,6 +2944,27 @@ private fun WidgetSlotBackgroundPreview(
     val colorStops = remember(scrimSpec) {
         scrimSpec.stopPositions.zip(scrimSpec.stopColors).toTypedArray()
     }
+    var progressiveBlurPreview by remember(widgetBitmap, scrimMode, meanLuminance, isHighVariance) {
+        mutableStateOf<ImageBitmap?>(null)
+    }
+    LaunchedEffect(widgetBitmap, scrimMode, progressiveBlurWidth, meanLuminance, isHighVariance) {
+        if (scrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR && widgetBitmap != null) {
+            progressiveBlurPreview = withContext(Dispatchers.Default) {
+                runCatching {
+                    val copy = widgetBitmap.asAndroidBitmap().copy(Bitmap.Config.ARGB_8888, true)
+                    CourseBackgroundEdgeBlurEngine.applyHorizontalProgressiveBlurToBitmap(
+                        bitmap = copy,
+                        meanLuminance = meanLuminance,
+                        isHighVariance = isHighVariance,
+                        widthFraction = progressiveBlurWidth
+                    )
+                    copy.asImageBitmap()
+                }.getOrNull()
+            }
+        } else {
+            progressiveBlurPreview = null
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -2826,18 +2974,25 @@ private fun WidgetSlotBackgroundPreview(
             .background(fallbackColor)
             .border(0.75.dp, MiuixTheme.colorScheme.dividerLine, RoundedCornerShape(10.dp))
     ) {
-        if (widgetBitmap != null) {
+        val displayedBitmap = if (scrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
+            progressiveBlurPreview ?: widgetBitmap
+        } else {
+            widgetBitmap
+        }
+        if (displayedBitmap != null) {
             Image(
-                bitmap = widgetBitmap,
+                bitmap = displayedBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Brush.horizontalGradient(colorStops = colorStops))
-            )
+            if (scrimMode == WidgetTextScrimMode.GRADIENT_ALPHA) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Brush.horizontalGradient(colorStops = colorStops))
+                )
+            }
         }
         Row(
             modifier = Modifier
