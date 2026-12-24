@@ -84,6 +84,7 @@ import com.zhixu.app.feature.schedule.model.ScheduleUiState
 import com.zhixu.app.feature.schedule.model.WeekdayShortNames
 import com.zhixu.app.ui.components.MiuixHalfSheet
 import com.zhixu.app.ui.miuix.MiuixTagBadge
+import com.zhixu.app.ui.submenu.LiquidDropdownPreference
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -95,7 +96,6 @@ import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -988,7 +988,7 @@ fun CourseEditorSheet(
 
                     if (!usesCustomTime) {
                         if (presetLabels.isNotEmpty()) {
-                            OverlayDropdownPreference(
+                            LiquidDropdownPreference(
                                 title = "快速选择节次",
                                 summary = "第 $startSection - $endSection 节",
                                 items = presetLabels,

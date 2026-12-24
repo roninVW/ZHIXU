@@ -17,6 +17,8 @@ import androidx.compose.runtime.Immutable
 import com.zhixu.app.data.auth.CaptureProgressSnapshot
 import com.zhixu.app.data.auth.PacketCaptureManager
 import com.zhixu.app.data.auth.PortalCredentials
+import com.zhixu.app.data.schedule.maintenance.MaintenanceTrigger
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceEngine
 import com.zhixu.app.domain.auth.LocalCaptureProxy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -300,10 +302,38 @@ class PortalCaptureVpnService : VpnService() {
                     errorHint = null
                 )
             }
-            // Immediately release TUN & sockets once required credentials are captured
+            // Immediately release TUN & sockets, then verify credentials off-main-thread and notify
+            // once confirmed valid (works even if MainActivity is backgrounded or reclaimed)
+            val appCtx = applicationContext
             serviceScope.launch {
                 delay(180)
                 stopVpnSession(reason = null, preserveCapturedStatus = true)
+            }
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+                val verification = ScheduleMaintenanceEngine.verifyAndCommitVpnCapture(appCtx, normalized)
+                if (verification.verified) {
+                    VpnCaptureBridge.updateState { cur ->
+                        cur.copy(
+                            status = VpnCaptureStatus.Captured,
+                            statusText = "凭证已验证有效并已安全保存，正在同步课表…",
+                            isRunning = false,
+                            errorHint = null
+                        )
+                    }
+                    ScheduleMaintenanceEngine.runMaintenance(
+                        context = appCtx,
+                        trigger = MaintenanceTrigger.POST_CREDENTIAL_RECOVERY
+                    )
+                } else {
+                    VpnCaptureBridge.updateState { cur ->
+                        cur.copy(
+                            status = VpnCaptureStatus.Error,
+                            statusText = "捕获到的凭证验证未通过，请重试",
+                            isRunning = false,
+                            errorHint = verification.summary
+                        )
+                    }
+                }
             }
         } else {
             VpnCaptureBridge.emitCaptured(normalized, false)

@@ -38,11 +38,12 @@ sealed class ScheduleProviderOutcome {
         val succeededMonthKeys: Set<String> = emptySet(),
         val fullRangeSucceeded: Boolean = true,
         val replaceAllForProvider: Boolean = false,
-        val partialFailureDetail: String? = null
+        val partialFailureDetail: String? = null,
+        val refreshedCredentials: PortalCredentials? = null
     ) : ScheduleProviderOutcome()
 
-    data class SessionExpired(val reason: String) : ScheduleProviderOutcome()
-    data class NetworkError(val reason: String) : ScheduleProviderOutcome()
+    data class SessionExpired(val reason: String, val statusCode: Int? = null) : ScheduleProviderOutcome()
+    data class NetworkError(val reason: String, val isServerError: Boolean = false) : ScheduleProviderOutcome()
     data class ParseError(val reason: String, val detail: String) : ScheduleProviderOutcome()
 }
 
@@ -119,13 +120,16 @@ class PzhZhixingScheduleProvider(
 
         return when (batchOutcome) {
             is PortalBatchFetchOutcome.SessionExpired -> {
-                ScheduleProviderOutcome.SessionExpired(batchOutcome.reason)
+                ScheduleProviderOutcome.SessionExpired(batchOutcome.reason, batchOutcome.statusCode)
             }
 
             is PortalBatchFetchOutcome.BatchResult -> {
                 if (batchOutcome.allFailed) {
                     val firstReason = batchOutcome.failedMonths.firstOrNull()?.second ?: "网络请求失败"
-                    return ScheduleProviderOutcome.NetworkError(firstReason)
+                    return ScheduleProviderOutcome.NetworkError(
+                        reason = firstReason,
+                        isServerError = batchOutcome.hadServerError
+                    )
                 }
 
                 val parseResult = withContext(Dispatchers.Default) {
@@ -162,7 +166,8 @@ class PzhZhixingScheduleProvider(
                     succeededMonthKeys = succeededKeys,
                     fullRangeSucceeded = batchOutcome.allSucceeded,
                     replaceAllForProvider = false,
-                    partialFailureDetail = partialDetail
+                    partialFailureDetail = partialDetail,
+                    refreshedCredentials = batchOutcome.refreshedCredentials
                 )
             }
         }

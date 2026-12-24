@@ -32,11 +32,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Schedule
@@ -74,21 +78,18 @@ import com.zhixu.app.feature.schedule.sync.ChaoxingScheduleSyncUiState
 import com.zhixu.app.feature.schedule.sync.ScheduleSyncViewModel
 import com.zhixu.app.ui.components.MiuixHalfSheet
 import com.zhixu.app.ui.miuix.MiuixTagBadge
+import com.zhixu.app.ui.submenu.LiquidIconSubmenu
+import com.zhixu.app.ui.submenu.LiquidSubmenuItem
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.DropdownImpl
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.ListPopupColumn
-import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
-import top.yukonga.miuix.kmp.overlay.OverlayListPopup
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -213,60 +214,60 @@ fun ScheduleAuthHalfSheet(
         },
         onDismissRequest = onDismiss,
         headerActions = {
-            Box {
-                IconButton(
-                    onClick = { showMoreMenu = true },
-                    holdDownState = showMoreMenu,
-                    minWidth = 34.dp,
-                    minHeight = 34.dp
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "更多操作",
-                        tint = MiuixTheme.colorScheme.onSurface
-                    )
-                }
-
-                val menuItems = buildList {
+            val authMenuItems = remember(isChaoxingMode, chaoxingState.isLoggedIn, syncState.metadata != null) {
+                buildList {
                     if (isChaoxingMode) {
-                        add(if (chaoxingState.isLoggedIn) "切换 / 重新登录学习通" else "前往学习通登录")
+                        add(
+                            LiquidSubmenuItem(
+                                id = "auth_chaoxing_login",
+                                text = if (chaoxingState.isLoggedIn) "切换 / 重新登录学习通" else "前往学习通登录",
+                                icon = Icons.AutoMirrored.Rounded.Login,
+                                onClick = onOpenChaoxingLogin
+                            )
+                        )
                     } else {
-                        add("导入 cookies.json 文件")
-                        add("手动粘贴 / 填入凭据")
-                        if (syncState.metadata != null) {
-                            add("清除本地企业微信凭据")
-                        }
-                    }
-                }
-                OverlayListPopup(
-                    show = showMoreMenu,
-                    alignment = PopupPositionProvider.Align.TopEnd,
-                    onDismissRequest = { showMoreMenu = false }
-                ) {
-                    ListPopupColumn {
-                        menuItems.forEachIndexed { idx, label ->
-                            DropdownImpl(
-                                text = label,
-                                optionSize = menuItems.size,
-                                isSelected = false,
-                                index = idx,
-                                onSelectedIndexChange = {
-                                    showMoreMenu = false
-                                    when (label) {
-                                        "前往学习通登录", "切换 / 重新登录学习通" -> onOpenChaoxingLogin()
-                                        "导入 cookies.json 文件" -> {
-                                            localFeedback = null
-                                            filePickerLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                                        }
-                                        "手动粘贴 / 填入凭据" -> showManualSheet = true
-                                        "清除本地企业微信凭据" -> showClearConfirm = true
-                                    }
+                        add(
+                            LiquidSubmenuItem(
+                                id = "auth_import_cookies",
+                                text = "导入 cookies.json 文件",
+                                icon = Icons.Rounded.FileOpen,
+                                onClick = {
+                                    localFeedback = null
+                                    filePickerLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                                 }
+                            )
+                        )
+                        add(
+                            LiquidSubmenuItem(
+                                id = "auth_manual_credentials",
+                                text = "手动粘贴 / 填入凭据",
+                                icon = Icons.Rounded.EditNote,
+                                onClick = { showManualSheet = true }
+                            )
+                        )
+                        if (syncState.metadata != null) {
+                            add(
+                                LiquidSubmenuItem(
+                                    id = "auth_clear_wecom",
+                                    text = "清除本地企业微信凭据",
+                                    icon = Icons.Rounded.DeleteOutline,
+                                    isDestructive = true,
+                                    onClick = { showClearConfirm = true }
+                                )
                             )
                         }
                     }
                 }
             }
+            LiquidIconSubmenu(
+                expanded = showMoreMenu,
+                onExpandedChange = { showMoreMenu = it },
+                icon = Icons.Rounded.MoreVert,
+                contentDescription = "更多操作",
+                items = authMenuItems,
+                buttonWidth = 34.dp,
+                buttonHeight = 34.dp
+            )
         },
         modifier = modifier
     ) { isSettledOpen ->

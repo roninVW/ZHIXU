@@ -21,9 +21,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.EventBusy
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PersonOutline
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,13 +77,12 @@ import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.TopBarBlurStyle
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import com.zhixu.app.ui.components.rememberScrollCollapseProgress
-import top.yukonga.miuix.kmp.basic.DropdownImpl
+import com.zhixu.app.ui.submenu.LiquidIconSubmenu
+import com.zhixu.app.ui.submenu.LiquidSubmenuGroup
+import com.zhixu.app.ui.submenu.LiquidSubmenuItem
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.ListPopupColumn
-import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.overlay.OverlayListPopup
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -254,90 +263,120 @@ fun ScheduleScreen(
                 )
             }
 
-            Box {
-                IconButton(
-                    onClick = { showMoreMenu = true },
-                    holdDownState = showMoreMenu,
-                    minWidth = 28.dp,
-                    minHeight = 30.dp
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "更多选项",
-                        tint = MiuixTheme.colorScheme.onSurface
-                    )
-                }
-
-                val menuItems = listOf(
-                    "日历周视图",
-                    "传统课表视图",
-                    "添加课程",
-                    "设置当前教学周",
-                    "课程时间配置",
-                    "授权与课表同步",
-                    "课前上课提醒",
-                    "写入系统日历",
-                    if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名",
-                    "无课时隐藏周末"
-                )
-                OverlayListPopup(
-                    show = showMoreMenu,
-                    alignment = PopupPositionProvider.Align.TopEnd,
-                    onDismissRequest = { showMoreMenu = false }
-                ) {
-                    ListPopupColumn {
-                        menuItems.forEachIndexed { idx, label ->
-                            val isSelected = when (idx) {
-                                0 -> appState.scheduleViewMode == ScheduleViewMode.WeeklyCalendar
-                                1 -> appState.scheduleViewMode == ScheduleViewMode.Traditional
-                                8 -> showTeacherOnCards
-                                9 -> hideEmptyWeekend
-                                else -> false
-                            }
-                            DropdownImpl(
-                                text = label,
-                                optionSize = menuItems.size,
-                                isSelected = isSelected,
-                                index = idx,
-                                onSelectedIndexChange = {
-                                    showMoreMenu = false
-                                    when (idx) {
-                                        0 -> appState.scheduleViewMode = ScheduleViewMode.WeeklyCalendar
-                                        1 -> appState.scheduleViewMode = ScheduleViewMode.Traditional
-                                        2 -> {
-                                            val defaultSlot = timeConfig.sections.getOrNull(2) ?: timeConfig.sections.firstOrNull()
-                                            val startSec = defaultSlot?.section ?: 1
-                                            val endSec = (startSec + 1).coerceAtMost(timeConfig.sectionCount)
-                                            val mapped = timeConfig.timeForSectionRange(startSec, endSec)
-                                            onOpenCourseEditor(
-                                                CourseEditorDraft(
-                                                    initialDayOfWeek = scheduleState.selectedDayOfWeek,
-                                                    initialStartSection = startSec,
-                                                    initialEndSection = endSec,
-                                                    initialStartMinute = mapped?.first ?: (10 * 60 + 10),
-                                                    initialEndMinute = mapped?.second ?: (11 * 60 + 50)
-                                                )
-                                            )
-                                        }
-                                        3 -> onOpenTeachingWeekPicker()
-                                        4 -> onOpenTimeConfig()
-                                        5 -> onOpenAuthSheet()
-                                        6 -> onOpenReminderSheet()
-                                        7 -> onOpenSystemCalendarSheet()
-                                        8 -> showTeacherOnCards = !showTeacherOnCards
-                                        9 -> {
-                                            val next = !hideEmptyWeekend
-                                            ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, next)
-                                            ScheduleWidgetProvider.clearRenderFingerprints()
-                                            ScheduleWidgetProvider.refreshAllWidgets(context)
-                                        }
-                                    }
+            val menuGroups = remember(
+                appState.scheduleViewMode,
+                showTeacherOnCards,
+                hideEmptyWeekend,
+                scheduleState.selectedDayOfWeek,
+                timeConfig
+            ) {
+                listOf(
+                    LiquidSubmenuGroup(
+                        items = listOf(
+                            LiquidSubmenuItem(
+                                id = "view_weekly",
+                                text = "日历周视图",
+                                icon = Icons.Rounded.CalendarViewWeek,
+                                selected = appState.scheduleViewMode == ScheduleViewMode.WeeklyCalendar,
+                                onClick = { appState.scheduleViewMode = ScheduleViewMode.WeeklyCalendar }
+                            ),
+                            LiquidSubmenuItem(
+                                id = "view_traditional",
+                                text = "传统课表视图",
+                                icon = Icons.Rounded.GridView,
+                                selected = appState.scheduleViewMode == ScheduleViewMode.Traditional,
+                                onClick = { appState.scheduleViewMode = ScheduleViewMode.Traditional }
+                            )
+                        )
+                    ),
+                    LiquidSubmenuGroup(
+                        items = listOf(
+                            LiquidSubmenuItem(
+                                id = "add_course",
+                                text = "添加课程",
+                                icon = Icons.Rounded.Add,
+                                onClick = {
+                                    val defaultSlot = timeConfig.sections.getOrNull(2) ?: timeConfig.sections.firstOrNull()
+                                    val startSec = defaultSlot?.section ?: 1
+                                    val endSec = (startSec + 1).coerceAtMost(timeConfig.sectionCount)
+                                    val mapped = timeConfig.timeForSectionRange(startSec, endSec)
+                                    onOpenCourseEditor(
+                                        CourseEditorDraft(
+                                            initialDayOfWeek = scheduleState.selectedDayOfWeek,
+                                            initialStartSection = startSec,
+                                            initialEndSection = endSec,
+                                            initialStartMinute = mapped?.first ?: (10 * 60 + 10),
+                                            initialEndMinute = mapped?.second ?: (11 * 60 + 50)
+                                        )
+                                    )
+                                }
+                            ),
+                            LiquidSubmenuItem(
+                                id = "teaching_week",
+                                text = "设置当前教学周",
+                                icon = Icons.AutoMirrored.Rounded.EventNote,
+                                onClick = onOpenTeachingWeekPicker
+                            ),
+                            LiquidSubmenuItem(
+                                id = "time_config",
+                                text = "课程时间配置",
+                                icon = Icons.Rounded.Schedule,
+                                onClick = onOpenTimeConfig
+                            ),
+                            LiquidSubmenuItem(
+                                id = "auth_sync",
+                                text = "授权与课表同步",
+                                icon = Icons.Rounded.CloudSync,
+                                onClick = onOpenAuthSheet
+                            ),
+                            LiquidSubmenuItem(
+                                id = "class_reminder",
+                                text = "课前上课提醒",
+                                icon = Icons.Rounded.NotificationsActive,
+                                onClick = onOpenReminderSheet
+                            ),
+                            LiquidSubmenuItem(
+                                id = "system_calendar",
+                                text = "写入系统日历",
+                                icon = Icons.Rounded.CalendarMonth,
+                                onClick = onOpenSystemCalendarSheet
+                            )
+                        )
+                    ),
+                    LiquidSubmenuGroup(
+                        items = listOf(
+                            LiquidSubmenuItem(
+                                id = "toggle_teacher",
+                                text = if (showTeacherOnCards) "周视图隐藏教师名" else "周视图显示教师名",
+                                icon = Icons.Rounded.PersonOutline,
+                                selected = showTeacherOnCards,
+                                onClick = { showTeacherOnCards = !showTeacherOnCards }
+                            ),
+                            LiquidSubmenuItem(
+                                id = "toggle_weekend",
+                                text = "无课时隐藏周末",
+                                icon = Icons.Rounded.EventBusy,
+                                selected = hideEmptyWeekend,
+                                onClick = {
+                                    val next = !hideEmptyWeekend
+                                    ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, next)
+                                    ScheduleWidgetProvider.clearRenderFingerprints()
+                                    ScheduleWidgetProvider.refreshAllWidgets(context)
                                 }
                             )
-                        }
-                    }
-                }
+                        )
+                    )
+                )
             }
+            LiquidIconSubmenu(
+                expanded = showMoreMenu,
+                onExpandedChange = { showMoreMenu = it },
+                icon = Icons.Rounded.MoreVert,
+                contentDescription = "更多选项",
+                groups = menuGroups,
+                buttonWidth = 28.dp,
+                buttonHeight = 30.dp
+            )
         },
         modifier = modifier
     ) { topBarInset ->

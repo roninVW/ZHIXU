@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.BlurLinear
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.EventBusy
@@ -34,8 +35,10 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Water
 import androidx.compose.material.icons.rounded.Waves
 import androidx.compose.runtime.Composable
@@ -59,6 +62,10 @@ import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import com.zhixu.app.data.homework.CourseReminderConfigEntity
 import com.zhixu.app.data.schedule.ZxPortalApiClient
+import com.zhixu.app.data.schedule.maintenance.CredentialHealthState
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceConfig
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenancePolicy
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceSnapshot
 import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
@@ -79,6 +86,8 @@ import com.zhixu.app.feature.update.summarizeUpdateStatus
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
+import com.zhixu.app.ui.miuix.MiuixTagBadge
+import com.zhixu.app.ui.submenu.LiquidDropdownPreference
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
@@ -89,7 +98,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -97,8 +105,8 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
- * Settings screen migrated to MIUIX Preferences (OverlayDropdownPreference, SwitchPreference,
- * SliderPreference, ArrowPreference) while keeping real-time optical tuning for the preserved
+ * Settings screen with MIUIX Preferences and unified Liquid Glass Dropdown submenus
+ * ([LiquidDropdownPreference]), while keeping real-time optical tuning for the preserved
  * Liquid Glass Dock.
  */
 @Composable
@@ -133,6 +141,11 @@ fun SettingsScreen(
     exportedCalendarCount: Int = 0,
     lastCalendarExportMillis: Long = 0L,
     onOpenSystemCalendarSheet: () -> Unit = {},
+    maintenanceState: ScheduleMaintenanceSnapshot = ScheduleMaintenanceSnapshot(),
+    onSetBackgroundAutoSyncEnabled: (Boolean) -> Unit = {},
+    onSetBackgroundSyncIntervalHours: (Int) -> Unit = {},
+    onTriggerImmediateMaintenanceSync: () -> Unit = {},
+    onOpenCredentialRecovery: () -> Unit = {},
     dockBottomPadding: Dp,
     modifier: Modifier = Modifier
 ) {
@@ -209,7 +222,7 @@ fun SettingsScreen(
 
             item(key = "theme_card") {
                 Card(modifier = Modifier.fillMaxWidth()) {
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "深浅色模式",
                         summary = "切换浅色、深色或跟随系统",
                         items = themeModeEntries.map { it.label },
@@ -242,7 +255,7 @@ fun SettingsScreen(
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "课表默认展示模式",
                         summary = "默认打开传统课表或日历周视图",
                         items = viewModeEntries.map { it.label },
@@ -277,7 +290,7 @@ fun SettingsScreen(
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "课表获取方式",
                         summary = "${activeSchoolSource.shortName} · 切换保留已有课程",
                         items = schoolSourceEntries.map { it.displayName },
@@ -352,7 +365,7 @@ fun SettingsScreen(
                         onClick = onOpenTimeConfig
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "课表同步抓取范围",
                         summary = if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
                             "仅门户模式生效，学习通按整学期同步"
@@ -375,6 +388,159 @@ fun SettingsScreen(
                                 modifier = Modifier.padding(end = 14.dp)
                             )
                         }
+                    )
+                }
+            }
+
+            item(key = "background_maintenance_section_title") {
+                SmallTitle(
+                    text = "后台同步与凭证维护",
+                    insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            item(key = "background_maintenance_card") {
+                val intervalOptions = ScheduleMaintenanceConfig.INTERVAL_HOUR_OPTIONS
+                val intervalLabels = remember(intervalOptions) {
+                    intervalOptions.map { ScheduleMaintenanceConfig.formatIntervalLabel(it) }
+                }
+                val selectedIntervalIdx = intervalOptions.indexOf(maintenanceState.config.effectiveIntervalHours)
+                    .takeIf { it >= 0 }
+                    ?: intervalOptions.indexOf(ScheduleMaintenanceConfig.DEFAULT_INTERVAL_HOURS)
+
+                val healthBadgeColor = when (maintenanceState.credentialHealth) {
+                    CredentialHealthState.VALID -> MiuixTheme.colorScheme.primary
+                    CredentialHealthState.EXPIRING_SOON -> androidx.compose.ui.graphics.Color(0xFFD97706)
+                    CredentialHealthState.EXPIRED -> MiuixTheme.colorScheme.error
+                    CredentialHealthState.VERIFY_FAILED -> androidx.compose.ui.graphics.Color(0xFFD97706)
+                    CredentialHealthState.UNKNOWN -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                }
+
+                val lastSyncStr = ScheduleMaintenancePolicy.formatTimestamp(maintenanceState.lastSyncAtMillis)
+                val nextSyncStr = when {
+                    !maintenanceState.config.autoSyncEnabled -> "已关闭"
+                    maintenanceState.config.pausedDueToExpiry -> "已暂停（待重新授权）"
+                    maintenanceState.nextScheduledAtMillis > 0L ->
+                        ScheduleMaintenancePolicy.formatTimestamp(maintenanceState.nextScheduledAtMillis)
+                    else -> "等待系统调度"
+                }
+
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    SwitchPreference(
+                        title = "后台自动同步",
+                        summary = when {
+                            !maintenanceState.config.autoSyncEnabled -> "已关闭 · 不影响手动刷新与正常使用"
+                            maintenanceState.config.pausedDueToExpiry -> "凭证已过期，恢复授权后自动继续"
+                            else -> "默认每 ${maintenanceState.config.effectiveIntervalHours} 小时在联网低耗条件下维护凭证并同步课表"
+                        },
+                        checked = maintenanceState.config.autoSyncEnabled,
+                        onCheckedChange = onSetBackgroundAutoSyncEnabled,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudSync,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    LiquidDropdownPreference(
+                        title = "同步间隔",
+                        summary = if (maintenanceState.config.autoSyncEnabled) {
+                            "实际执行时间由系统 WorkManager 调度决定"
+                        } else {
+                            "开启后台自动同步后生效"
+                        },
+                        items = intervalLabels,
+                        selectedIndex = selectedIntervalIdx,
+                        enabled = maintenanceState.config.autoSyncEnabled,
+                        onSelectedIndexChange = { idx ->
+                            val hours = intervalOptions.getOrElse(idx) {
+                                ScheduleMaintenanceConfig.DEFAULT_INTERVAL_HOURS
+                            }
+                            onSetBackgroundSyncIntervalHours(hours)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = if (maintenanceState.config.autoSyncEnabled) {
+                                    MiuixTheme.colorScheme.primary
+                                } else {
+                                    MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f)
+                                },
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "凭证状态",
+                        summary = maintenanceState.credentialDetail,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = healthBadgeColor,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        endActions = {
+                            MiuixTagBadge(
+                                text = maintenanceState.credentialHealth.label,
+                                accent = healthBadgeColor,
+                                modifier = Modifier.padding(end = 4.dp)
+                            )
+                        },
+                        onClick = onOpenCredentialRecovery
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "立即同步与检查",
+                        summary = "最近：$lastSyncStr（${maintenanceState.lastSyncOutcome.label}）· 下次：$nextSyncStr",
+                        enabled = !maintenanceState.isRunning,
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        endActions = {
+                            if (maintenanceState.isRunning) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(end = 4.dp)
+                                ) {
+                                    InfiniteProgressIndicator(
+                                        color = MiuixTheme.colorScheme.primary,
+                                        size = 16.dp,
+                                        strokeWidth = 2.dp,
+                                        orbitingDotSize = 3.dp
+                                    )
+                                    Text(
+                                        text = "同步中",
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        color = MiuixTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "立即同步",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(end = 4.dp)
+                                )
+                            }
+                        },
+                        onClick = onTriggerImmediateMaintenanceSync
                     )
                 }
             }
@@ -454,7 +620,7 @@ fun SettingsScreen(
                     val selectedOverdueIndex = overdueOptions.indexOf(homeworkOverdueDays)
                         .takeIf { it >= 0 }
                         ?: overdueOptions.indexOf(HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS)
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "作业组件逾期显示",
                         summary = HomeworkWidgetSettings.summaryLabel(homeworkOverdueDays),
                         items = overdueOptions.map { HomeworkWidgetSettings.optionLabel(it) },
@@ -478,7 +644,7 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     val scrimModeEntries = WidgetTextScrimMode.entries
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "课表组件文字遮罩",
                         summary = scheduleWidgetScrimMode.summary,
                         items = scrimModeEntries.map { it.label },
@@ -590,7 +756,7 @@ fun SettingsScreen(
                         hitokotoSettings.transitionStyle == HitokotoTransitionStyle.SHATTER_REASSEMBLE -> 1
                         else -> 0
                     }
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "切换动效",
                         summary = if (!hitokotoSettings.enabled) {
                             "需先开启「启用动态一言」"
@@ -793,7 +959,7 @@ fun SettingsScreen(
                     )
 
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                    OverlayDropdownPreference(
+                    LiquidDropdownPreference(
                         title = "更新渠道",
                         summary = "当前：${currentChannel.displayName}",
                         items = channelLabels,

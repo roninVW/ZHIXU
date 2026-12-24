@@ -27,6 +27,13 @@ import com.zhixu.app.data.schedule.ScheduleSyncRequest
 import com.zhixu.app.data.schedule.ZxPortalApiClient
 import com.zhixu.app.data.schedule.calendar.DeviceCalendarInfo
 import com.zhixu.app.data.schedule.calendar.SystemCalendarSyncManager
+import com.zhixu.app.data.schedule.maintenance.CredentialHealthState
+import com.zhixu.app.data.schedule.maintenance.MaintenanceTrigger
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceEngine
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceScheduler
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceSnapshot
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceStore
+import com.zhixu.app.data.schedule.maintenance.SyncOutcomeCategory
 import com.zhixu.app.data.schedule.reminder.CourseReminderScheduler
 import com.zhixu.app.data.schedule.reminder.ReminderScheduleSummary
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
@@ -187,6 +194,7 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
 
     val proxyState: StateFlow<TemporaryProxyState> = temporaryProxyManager.state
     val vpnState: StateFlow<VpnCaptureState> = VpnCaptureBridge.state
+    val maintenanceState: StateFlow<ScheduleMaintenanceSnapshot> = ScheduleMaintenanceStore.snapshot
 
     private val startupSyncTriggered = AtomicBoolean(false)
     private var activeSyncJob: Job? = null
@@ -195,11 +203,16 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
 
     init {
         cleanupRemovedLegacyFiles(application)
+        ScheduleMaintenanceStore.ensureLoaded(application)
         restoreLocalData()
         temporaryProxyManager.updateTargetHost(_portalHost.value)
         packetCaptureManager.reset(_portalHost.value)
         observeVpnCapturedCredentials()
+        observeBackgroundMaintenanceUpdates()
         refreshChaoxingLoginStatus()
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduleMaintenanceEngine.refreshLocalCredentialHealthSnapshot(application, _activeSchoolSource.value)
+        }
         triggerStartupSyncOnce()
         viewModelScope.launch(Dispatchers.IO) {
             CourseReminderScheduler.ensureNotificationChannel(application)
@@ -248,6 +261,60 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    private fun observeBackgroundMaintenanceUpdates() {
+        viewModelScope.launch {
+            var lastSeenRevision = ScheduleMaintenanceEngine.dataRevision.value
+            ScheduleMaintenanceEngine.dataRevision.collect { rev ->
+                if (rev > lastSeenRevision) {
+                    lastSeenRevision = rev
+                    withContext(Dispatchers.IO) {
+                        val updated = localStore.load()
+                        if (updated != null) {
+                            withContext(Dispatchers.Main) {
+                                applyRestoredBundle(updated)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            ScheduleMaintenanceStore.snapshot.collect { snap ->
+                if (snap.activeSourceId != _activeSchoolSource.value.id) return@collect
+                if (activeSyncJob?.isActive == true) return@collect
+                val mappedAuth = when (snap.credentialHealth) {
+                    CredentialHealthState.VALID, CredentialHealthState.EXPIRING_SOON -> AuthStatus.Valid
+                    CredentialHealthState.EXPIRED -> AuthStatus.Expired
+                    CredentialHealthState.VERIFY_FAILED -> AuthStatus.SyncFailed
+                    CredentialHealthState.UNKNOWN -> AuthStatus.Unauthorized
+                }
+                val current = _syncState.value
+                val nextStatusMsg = snap.lastSyncSummary.takeIf { it.isNotBlank() } ?: current.statusMessage
+                if (current.authStatus != mappedAuth || current.lastSyncTimeMillis < snap.lastSyncAtMillis) {
+                    val freshMeta = if (_activeSchoolSource.value == ScheduleSchoolSource.CAMPUS_PORTAL) {
+                        withContext(Dispatchers.IO) { credentialStore.load()?.toSafeMetadata() }
+                    } else {
+                        current.metadata
+                    }
+                    _syncState.value = current.copy(
+                        authStatus = mappedAuth,
+                        metadata = freshMeta,
+                        lastSyncTimeMillis = maxOf(current.lastSyncTimeMillis, snap.lastSyncAtMillis),
+                        statusMessage = nextStatusMsg,
+                        errorCategory = when (snap.lastSyncOutcome) {
+                            SyncOutcomeCategory.CREDENTIAL_EXPIRED -> AuthErrorCategory.CredentialsExpired
+                            SyncOutcomeCategory.NETWORK_ERROR, SyncOutcomeCategory.SERVER_ERROR -> AuthErrorCategory.NetworkUnavailable
+                            SyncOutcomeCategory.PARSE_ERROR -> AuthErrorCategory.ParseError
+                            SyncOutcomeCategory.UNAUTHORIZED -> AuthErrorCategory.MissingCredentials
+                            else -> AuthErrorCategory.None
+                        },
+                        isBusy = snap.isRunning
+                    )
+                }
+            }
+        }
+    }
+
     private fun observeVpnCapturedCredentials() {
         viewModelScope.launch {
             VpnCaptureBridge.capturedEvents.collect { event ->
@@ -260,7 +327,16 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                     }
                     lastCapturedSignature = signature
                     lastCapturedTimestampMs = now
-                    saveAndVerify(event.credentials)
+                    // Verification, secure save, notification & sync are executed once in
+                    // PortalCaptureVpnService -> ScheduleMaintenanceEngine (zero duplicate requests).
+                    _syncState.value = _syncState.value.copy(
+                        authStatus = AuthStatus.Checking,
+                        metadata = event.credentials.toSafeMetadata(),
+                        statusMessage = "已捕获完整凭据，正在验证并同步课表…",
+                        errorCategory = AuthErrorCategory.None,
+                        errorDetail = null,
+                        isBusy = true
+                    )
                 } else if (event.credentials.hasCookie || event.credentials.hasBearer) {
                     // Never clobber an already-stored valid credential with a partial capture packet
                     val hasExistingComplete = withContext(Dispatchers.IO) {
@@ -282,6 +358,11 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
     private fun restoreLocalData() {
         val saved = localStore.load()
         if (saved != null) {
+            applyRestoredBundle(saved)
+        }
+    }
+
+    private fun applyRestoredBundle(saved: com.zhixu.app.data.schedule.PersistedScheduleBundle) {
             val restoredMap = LinkedHashMap<ScheduleSchoolSource, SchoolTimeConfigSnapshot>()
             ScheduleSchoolSource.entries.forEach { src ->
                 restoredMap[src] = saved.schoolTimeConfigs[src] ?: SchoolTimeConfigSnapshot.defaultFor(src)
@@ -318,7 +399,6 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                 totalSyncedCourses = cachedChaoxingCount,
                 lastSyncMillis = if (saved.activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) saved.lastSyncTimeMillis else 0L
             )
-        }
     }
 
     fun formatSyncRangeSummary(monthCount: Int = _syncMonthCount.value): String =
@@ -341,6 +421,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         )
         if (source == ScheduleSchoolSource.CHAOXING_KB) {
             refreshChaoxingLoginStatus()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduleMaintenanceEngine.refreshLocalCredentialHealthSnapshot(getApplication(), source)
         }
         persistAllAsync()
     }
@@ -693,8 +776,9 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
             val meta = cred.toSafeMetadata()
             val validationIssue = provider.validateCredentials(cred)
             if (validationIssue != null) {
+                val isExpiredIssue = validationIssue.errorCategory != AuthErrorCategory.MissingCredentials
                 _syncState.value = _syncState.value.copy(
-                    authStatus = if (validationIssue.errorCategory == AuthErrorCategory.MissingCredentials) {
+                    authStatus = if (!isExpiredIssue) {
                         AuthStatus.Unauthorized
                     } else {
                         AuthStatus.Expired
@@ -704,6 +788,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                     errorCategory = validationIssue.errorCategory,
                     errorDetail = validationIssue.errorDetail,
                     isBusy = false
+                )
+                ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                    context = getApplication(),
+                    source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                    outcome = if (isExpiredIssue) SyncOutcomeCategory.CREDENTIAL_EXPIRED else SyncOutcomeCategory.UNAUTHORIZED,
+                    detailMessage = validationIssue.statusMessage
                 )
                 return@launch
             }
@@ -732,6 +822,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                         errorDetail = "${outcome.reason}（已保留本地课表数据）",
                         isBusy = false
                     )
+                    ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                        context = getApplication(),
+                        source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                        outcome = SyncOutcomeCategory.CREDENTIAL_EXPIRED,
+                        detailMessage = outcome.reason
+                    )
                 }
 
                 is ScheduleProviderOutcome.NetworkError -> {
@@ -742,6 +838,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                         errorCategory = AuthErrorCategory.NetworkUnavailable,
                         errorDetail = "${outcome.reason}（未修改已有课表，网络恢复后可重试）",
                         isBusy = false
+                    )
+                    ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                        context = getApplication(),
+                        source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                        outcome = if (outcome.isServerError) SyncOutcomeCategory.SERVER_ERROR else SyncOutcomeCategory.NETWORK_ERROR,
+                        detailMessage = outcome.reason
                     )
                 }
 
@@ -754,9 +856,18 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                         errorDetail = outcome.detail,
                         isBusy = false
                     )
+                    ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                        context = getApplication(),
+                        source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                        outcome = SyncOutcomeCategory.PARSE_ERROR,
+                        detailMessage = outcome.reason
+                    )
                 }
 
                 is ScheduleProviderOutcome.Success -> {
+                    val activeCreds = outcome.refreshedCredentials?.also { renewed ->
+                        withContext(Dispatchers.IO) { credentialStore.save(renewed) }
+                    } ?: cred
                     val hadDemoBeforeSync = !scheduleState.demoCoursesCleared
                     val mergedCount = scheduleState.mergeSyncedCourses(
                         incoming = outcome.courses,
@@ -773,6 +884,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             errorCategory = AuthErrorCategory.ParseError,
                             errorDetail = "同步返回的数据均不完整，未修改本地课表。",
                             isBusy = false
+                        )
+                        ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                            context = getApplication(),
+                            source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                            outcome = SyncOutcomeCategory.PARSE_ERROR,
+                            detailMessage = "未获取到有效课表数据"
                         )
                         return@launch
                     }
@@ -797,7 +914,7 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                     if (!outcome.partialFailureDetail.isNullOrBlank()) {
                         _syncState.value = _syncState.value.copy(
                             authStatus = AuthStatus.SyncFailed,
-                            metadata = cred.toSafeMetadata(now),
+                            metadata = activeCreds.toSafeMetadata(now),
                             lastSyncTimeMillis = now,
                             lastSyncedEventCount = mergedCount,
                             statusMessage = "部分月份同步失败，已更新成功月份并保留旧数据",
@@ -805,20 +922,35 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             errorDetail = outcome.partialFailureDetail,
                             isBusy = false
                         )
+                        ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                            context = getApplication(),
+                            source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                            outcome = SyncOutcomeCategory.NETWORK_ERROR,
+                            detailMessage = outcome.partialFailureDetail
+                        )
                     } else {
+                        val okMessage = if (hadDemoBeforeSync) {
+                            "首次同步成功（${outcome.rangeLabel}），已写入 $mergedCount 条课程并清理全部示例课程"
+                        } else {
+                            "同步成功（${outcome.rangeLabel}），已更新 $mergedCount 条课程"
+                        }
                         _syncState.value = _syncState.value.copy(
                             authStatus = AuthStatus.Valid,
-                            metadata = cred.toSafeMetadata(now),
+                            metadata = activeCreds.toSafeMetadata(now),
                             lastSyncTimeMillis = now,
                             lastSyncedEventCount = mergedCount,
-                            statusMessage = if (hadDemoBeforeSync) {
-                                "首次同步成功（${outcome.rangeLabel}），已写入 $mergedCount 条课程并清理全部示例课程"
-                            } else {
-                                "同步成功（${outcome.rangeLabel}），已更新 $mergedCount 条课程"
-                            },
+                            statusMessage = okMessage,
                             errorCategory = AuthErrorCategory.None,
                             errorDetail = null,
                             isBusy = false
+                        )
+                        ScheduleMaintenanceEngine.recordForegroundSyncSuccess(
+                            context = getApplication(),
+                            source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                            courses = scheduleState.courses.toList(),
+                            summary = okMessage,
+                            credentials = activeCreds,
+                            tokenRenewed = outcome.refreshedCredentials != null
                         )
                     }
                 }
@@ -991,6 +1123,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             errorDetail = "${outcome.reason}（原有课表数据均已保留）",
                             isBusy = false
                         )
+                        ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                            context = getApplication(),
+                            source = ScheduleSchoolSource.CHAOXING_KB,
+                            outcome = SyncOutcomeCategory.CREDENTIAL_EXPIRED,
+                            detailMessage = outcome.reason
+                        )
                     }
 
                     is ChaoxingSemesterSyncOutcome.Failed -> {
@@ -1006,6 +1144,12 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             errorCategory = AuthErrorCategory.NetworkUnavailable,
                             errorDetail = outcome.reason,
                             isBusy = false
+                        )
+                        ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                            context = getApplication(),
+                            source = ScheduleSchoolSource.CHAOXING_KB,
+                            outcome = if (outcome.reason.contains("HTTP 5")) SyncOutcomeCategory.SERVER_ERROR else SyncOutcomeCategory.NETWORK_ERROR,
+                            detailMessage = outcome.reason
                         )
                     }
 
@@ -1084,20 +1228,36 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                             lastSyncMillis = now
                         )
 
+                        val statusMsg = when {
+                            mergedCount == 0 -> "未获取到有效学习通课程，已保留原有课表"
+                            hasFailedWeeks -> "部分周次同步失败，已更新成功周次并保留旧数据"
+                            hadDemoBefore -> "首次同步成功（学习通整学期），已写入 $mergedCount 条课程并清理示例课程"
+                            else -> "同步成功（学习通课表），共 $totalStoredChaoxing 条课程"
+                        }
                         _syncState.value = _syncState.value.copy(
                             authStatus = if (hasFailedWeeks || mergedCount == 0) AuthStatus.SyncFailed else AuthStatus.Valid,
                             lastSyncTimeMillis = now,
                             lastSyncedEventCount = totalStoredChaoxing,
-                            statusMessage = when {
-                                mergedCount == 0 -> "未获取到有效学习通课程，已保留原有课表"
-                                hasFailedWeeks -> "部分周次同步失败，已更新成功周次并保留旧数据"
-                                hadDemoBefore -> "首次同步成功（学习通整学期），已写入 $mergedCount 条课程并清理示例课程"
-                                else -> "同步成功（学习通课表），共 $totalStoredChaoxing 条课程"
-                            },
+                            statusMessage = statusMsg,
                             errorCategory = if (hasFailedWeeks) AuthErrorCategory.NetworkUnavailable else AuthErrorCategory.None,
                             errorDetail = if (hasFailedWeeks) _chaoxingSyncState.value.errorMessage else null,
                             isBusy = false
                         )
+                        if (hasFailedWeeks || mergedCount == 0) {
+                            ScheduleMaintenanceEngine.recordForegroundSyncIssue(
+                                context = getApplication(),
+                                source = ScheduleSchoolSource.CHAOXING_KB,
+                                outcome = if (hasFailedWeeks) SyncOutcomeCategory.NETWORK_ERROR else SyncOutcomeCategory.PARSE_ERROR,
+                                detailMessage = statusMsg
+                            )
+                        } else {
+                            ScheduleMaintenanceEngine.recordForegroundSyncSuccess(
+                                context = getApplication(),
+                                source = ScheduleSchoolSource.CHAOXING_KB,
+                                courses = scheduleState.courses.toList(),
+                                summary = statusMsg
+                            )
+                        }
                     }
                 }
             } catch (_: CancellationException) {
@@ -1149,6 +1309,11 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 credentialStore.save(cred)
+                ScheduleMaintenanceEngine.onCredentialsRecovered(
+                    context = getApplication(),
+                    source = ScheduleSchoolSource.CAMPUS_PORTAL,
+                    credentials = cred
+                )
             }
             val isPortalActive = _activeSchoolSource.value == ScheduleSchoolSource.CAMPUS_PORTAL
             _syncState.value = _syncState.value.copy(
@@ -1166,6 +1331,51 @@ class ScheduleSyncViewModel(application: Application) : AndroidViewModel(applica
                 activeSyncJob = null
                 verifyAndSyncNow()
             }
+        }
+    }
+
+    // =========================================================================
+    // Background Periodic Sync & Credential Maintenance Controls (Settings UI)
+    // =========================================================================
+
+    fun setBackgroundAutoSyncEnabled(enabled: Boolean) {
+        ScheduleMaintenanceScheduler.updateConfig(
+            context = getApplication(),
+            autoSyncEnabled = enabled
+        )
+    }
+
+    fun setBackgroundSyncIntervalHours(hours: Int) {
+        ScheduleMaintenanceScheduler.updateConfig(
+            context = getApplication(),
+            intervalHours = hours
+        )
+    }
+
+    fun triggerImmediateMaintenanceSync() {
+        if (activeSyncJob?.isActive == true || maintenanceState.value.isRunning) return
+        viewModelScope.launch {
+            ScheduleMaintenanceEngine.runMaintenance(
+                context = getApplication(),
+                trigger = MaintenanceTrigger.IMMEDIATE_MANUAL
+            )
+        }
+    }
+
+    fun acknowledgeForegroundExpiryPrompt() {
+        ScheduleMaintenanceEngine.acknowledgeForegroundExpiryPrompt(getApplication())
+    }
+
+    fun onChaoxingCredentialsRecovered() {
+        refreshChaoxingLoginStatus()
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduleMaintenanceEngine.onCredentialsRecovered(
+                context = getApplication(),
+                source = ScheduleSchoolSource.CHAOXING_KB
+            )
+        }
+        if (_activeSchoolSource.value == ScheduleSchoolSource.CHAOXING_KB) {
+            syncChaoxingFullSemester()
         }
     }
 

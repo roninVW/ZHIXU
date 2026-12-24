@@ -3,10 +3,20 @@ package com.zhixu.app
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceScheduler
 import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Lightweight, leak-free process foreground state tracker (holds zero Activity references).
+ */
+object AppForegroundTracker {
+    @Volatile
+    var isForeground: Boolean = false
+        internal set
+}
 
 /**
  * Standard Android Application entry point:
@@ -26,6 +36,9 @@ class ZhixuApplication : Application() {
         // Preload bundled Noto Serif SC font off the main thread for instant Hitokoto serif rendering
         HitokotoTypography.preloadAsync(appContext)
 
+        // Ensure WorkManager periodic schedule sync & credential maintenance matches persisted config
+        ScheduleMaintenanceScheduler.ensureScheduled(appContext)
+
         // Recover widget triggers, background JobScheduler sweeps & fresh transition alarm if any widgets exist
         if (ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
             ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
@@ -42,6 +55,7 @@ class ZhixuApplication : Application() {
 
             override fun onActivityStarted(activity: Activity) {
                 val count = startedActivityCount.incrementAndGet()
+                AppForegroundTracker.isForeground = count > 0
                 if (count == 1 && ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
                     ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
                     ScheduleWidgetRefreshCoordinator.requestRefreshAsync(
@@ -58,6 +72,7 @@ class ZhixuApplication : Application() {
             override fun onActivityStopped(activity: Activity) {
                 val remaining = startedActivityCount.decrementAndGet().coerceAtLeast(0)
                 if (remaining == 0 && !activity.isChangingConfigurations) {
+                    AppForegroundTracker.isForeground = false
                     if (ScheduleWidgetRefreshCoordinator.hasAnyActiveWidgets(appContext)) {
                         ScheduleWidgetRefreshCoordinator.ensureRuntimeTriggersRegistered(appContext)
                         ScheduleWidgetRefreshCoordinator.requestRefreshAsync(

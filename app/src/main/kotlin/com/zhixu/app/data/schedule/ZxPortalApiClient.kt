@@ -19,18 +19,23 @@ data class YearMonth(val year: Int, val month: Int) { // month: 1..12
 }
 
 sealed class PortalFetchOutcome {
-    data class Success(val rawMonthPayloads: List<Pair<YearMonth, String>>) : PortalFetchOutcome()
-    data class SessionExpired(val reason: String) : PortalFetchOutcome()
+    data class Success(
+        val rawMonthPayloads: List<Pair<YearMonth, String>>,
+        val refreshedCredentials: PortalCredentials? = null
+    ) : PortalFetchOutcome()
+    data class SessionExpired(val reason: String, val statusCode: Int? = null) : PortalFetchOutcome()
     data class NetworkError(val reason: String) : PortalFetchOutcome()
     data class ServerError(val statusCode: Int, val reason: String) : PortalFetchOutcome()
 }
 
 sealed class PortalBatchFetchOutcome {
-    data class SessionExpired(val reason: String) : PortalBatchFetchOutcome()
+    data class SessionExpired(val reason: String, val statusCode: Int? = null) : PortalBatchFetchOutcome()
     data class BatchResult(
         val requestedMonths: List<YearMonth>,
         val succeededMonths: List<Pair<YearMonth, String>>,
-        val failedMonths: List<Pair<YearMonth, String>>
+        val failedMonths: List<Pair<YearMonth, String>>,
+        val refreshedCredentials: PortalCredentials? = null,
+        val hadServerError: Boolean = false
     ) : PortalBatchFetchOutcome() {
         val allSucceeded: Boolean get() = failedMonths.isEmpty() && succeededMonths.size == requestedMonths.size
         val isPartialFailure: Boolean get() = succeededMonths.isNotEmpty() && failedMonths.isNotEmpty()
@@ -131,7 +136,17 @@ class ZxPortalApiClient(
 
             when {
                 status == 401 -> {
-                    PortalFetchOutcome.SessionExpired("服务端返回 401：Bearer 令牌已失效，请在企业微信重新授权")
+                    PortalFetchOutcome.SessionExpired(
+                        reason = "服务端返回 401：Bearer 令牌已失效，请在企业微信重新授权",
+                        statusCode = 401
+                    )
+                }
+
+                status == 403 -> {
+                    PortalFetchOutcome.SessionExpired(
+                        reason = "服务端返回 403：访问权限或登录凭证已失效，请重新授权",
+                        statusCode = 403
+                    )
                 }
 
                 status in 300..399 -> {
@@ -140,7 +155,7 @@ class ZxPortalApiClient(
                     } else {
                         "请求被重定向 ($status)，凭据可能已失效"
                     }
-                    PortalFetchOutcome.SessionExpired(locHint)
+                    PortalFetchOutcome.SessionExpired(locHint, statusCode = status)
                 }
 
                 status in 200..299 -> {
@@ -151,7 +166,11 @@ class ZxPortalApiClient(
                     if (!looksJson || body.contains("请在企业微信", ignoreCase = true)) {
                         PortalFetchOutcome.SessionExpired("服务端返回非 JSON 登录页面，授权状态已失效")
                     } else {
-                        PortalFetchOutcome.Success(listOf(yearMonth to body))
+                        val renewed = extractRenewedCredentials(credentials, conn)
+                        PortalFetchOutcome.Success(
+                            rawMonthPayloads = listOf(yearMonth to body),
+                            refreshedCredentials = renewed
+                        )
                     }
                 }
 
@@ -189,6 +208,9 @@ class ZxPortalApiClient(
         val months = recentMonths(baseCalendar = baseCalendar, count = monthCount)
         val succeeded = mutableListOf<Pair<YearMonth, String>>()
         val failed = mutableListOf<Pair<YearMonth, String>>()
+        var activeCreds = credentials
+        var latestRefreshed: PortalCredentials? = null
+        var hadServerError = false
 
         for ((index, ym) in months.withIndex()) {
             var attempt = 0
@@ -196,14 +218,18 @@ class ZxPortalApiClient(
             var lastErrorReason = "请求失败"
 
             while (attempt <= perMonthRetries && !resolved) {
-                when (val outcome = fetchSingleMonth(credentials, ym)) {
+                when (val outcome = fetchSingleMonth(activeCreds, ym)) {
                     is PortalFetchOutcome.Success -> {
                         succeeded.addAll(outcome.rawMonthPayloads)
+                        outcome.refreshedCredentials?.let { renewed ->
+                            activeCreds = renewed
+                            latestRefreshed = renewed
+                        }
                         resolved = true
                     }
 
                     is PortalFetchOutcome.SessionExpired -> {
-                        return PortalBatchFetchOutcome.SessionExpired(outcome.reason)
+                        return PortalBatchFetchOutcome.SessionExpired(outcome.reason, outcome.statusCode)
                     }
 
                     is PortalFetchOutcome.NetworkError -> {
@@ -211,6 +237,7 @@ class ZxPortalApiClient(
                     }
 
                     is PortalFetchOutcome.ServerError -> {
+                        hadServerError = true
                         lastErrorReason = outcome.reason
                     }
                 }
@@ -235,7 +262,9 @@ class ZxPortalApiClient(
         return PortalBatchFetchOutcome.BatchResult(
             requestedMonths = months,
             succeededMonths = succeeded,
-            failedMonths = failed
+            failedMonths = failed,
+            refreshedCredentials = latestRefreshed,
+            hadServerError = hadServerError
         )
     }
 
@@ -255,6 +284,22 @@ class ZxPortalApiClient(
                 }
             }
         }
+    }
+
+    private fun extractRenewedCredentials(
+        current: PortalCredentials,
+        conn: HttpURLConnection
+    ): PortalCredentials? {
+        val setCookieHeaders = conn.headerFields
+            ?.entries
+            ?.filter { it.key.equals("Set-Cookie", ignoreCase = true) }
+            ?.flatMap { it.value.orEmpty() }
+            .orEmpty()
+        val rawAuthHeader = conn.getHeaderField("Authorization")
+            ?: conn.getHeaderField("X-New-Token")
+            ?: conn.getHeaderField("X-Access-Token")
+            ?: ""
+        return mergeRenewedCredentials(current, setCookieHeaders, rawAuthHeader)
     }
 
     private fun resolveBaseUrl(credentials: PortalCredentials): String {
@@ -282,6 +327,65 @@ class ZxPortalApiClient(
     }
 
     companion object {
+        /**
+         * Pure helper that merges legitimate server-returned `Set-Cookie` or rotated Bearer headers
+         * into [current] credentials. Returns `null` when nothing actually changed.
+         */
+        fun mergeRenewedCredentials(
+            current: PortalCredentials,
+            setCookieHeaders: List<String>,
+            rotatedAuthHeader: String
+        ): PortalCredentials? {
+            var changed = false
+
+            // 1. Merge updated cookies (preserving existing cookies not overwritten by Set-Cookie)
+            val cookieMap = LinkedHashMap<String, String>()
+            current.cookieHeader.split(";").forEach { part ->
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val k = part.substring(0, idx).trim()
+                    val v = part.substring(idx + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) cookieMap[k] = v
+                }
+            }
+            for (rawHeader in setCookieHeaders) {
+                val firstPair = rawHeader.substringBefore(";").trim()
+                val idx = firstPair.indexOf('=')
+                if (idx <= 0) continue
+                val name = firstPair.substring(0, idx).trim()
+                val value = firstPair.substring(idx + 1).trim()
+                if (name.isEmpty() || value.isEmpty() || value.equals("deleted", ignoreCase = true)) continue
+                if (cookieMap[name] != value) {
+                    cookieMap[name] = value
+                    changed = true
+                }
+            }
+            val mergedCookie = cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+
+            // 2. Check optional rotated Bearer token
+            var nextBearer = current.bearerToken
+            var nextScheme = current.authScheme
+            val cleanAuth = rotatedAuthHeader.trim()
+            if (cleanAuth.isNotEmpty()) {
+                val parts = cleanAuth.split(" ", limit = 2)
+                val candidateScheme = if (parts.size == 2) parts[0].trim() else current.authScheme.ifBlank { "Bearer" }
+                val candidateToken = if (parts.size == 2) parts[1].trim() else cleanAuth
+                if (candidateToken.length >= 16 && candidateToken != current.bearerToken) {
+                    nextBearer = candidateToken
+                    nextScheme = candidateScheme
+                    changed = true
+                }
+            }
+
+            if (!changed) return null
+            return current.copy(
+                cookieHeader = mergedCookie,
+                bearerToken = nextBearer,
+                authScheme = nextScheme,
+                capturedAt = PortalCredentials.currentTimestampString()
+            )
+        }
+
         val DEFAULT_BASE_URL: String
             get() = if (PortalCredentials.DEFAULT_HOST.isNotBlank()) {
                 "http://${PortalCredentials.DEFAULT_HOST}"

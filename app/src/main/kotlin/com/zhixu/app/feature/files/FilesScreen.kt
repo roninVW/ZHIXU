@@ -80,23 +80,21 @@ import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import com.zhixu.app.ui.miuix.MiuixTagBadge
+import com.zhixu.app.ui.submenu.LiquidIconSubmenu
+import com.zhixu.app.ui.submenu.LiquidSubmenuItem
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.DropdownImpl
 import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.InputField
-import top.yukonga.miuix.kmp.basic.ListPopupColumn
-import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.SearchBar
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
-import top.yukonga.miuix.kmp.overlay.OverlayListPopup
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
@@ -392,40 +390,25 @@ fun FilesScreen(
                     tint = MiuixTheme.colorScheme.primary
                 )
             }
-            Box {
-                IconButton(
-                    onClick = { showSortPopup = true },
-                    holdDownState = showSortPopup,
-                    minWidth = 34.dp,
-                    minHeight = 34.dp
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Sort,
-                        contentDescription = "排序",
-                        tint = MiuixTheme.colorScheme.onSurface
+            val sortMenuItems = remember(sortIndex) {
+                FileSortModes.mapIndexed { idx, label ->
+                    LiquidSubmenuItem(
+                        id = "file_sort_$idx",
+                        text = label,
+                        selected = sortIndex == idx,
+                        onClick = { sortIndex = idx }
                     )
                 }
-                OverlayListPopup(
-                    show = showSortPopup,
-                    alignment = PopupPositionProvider.Align.TopEnd,
-                    onDismissRequest = { showSortPopup = false }
-                ) {
-                    ListPopupColumn {
-                        FileSortModes.forEachIndexed { idx, label ->
-                            DropdownImpl(
-                                text = label,
-                                optionSize = FileSortModes.size,
-                                isSelected = sortIndex == idx,
-                                index = idx,
-                                onSelectedIndexChange = {
-                                    sortIndex = idx
-                                    showSortPopup = false
-                                }
-                            )
-                        }
-                    }
-                }
             }
+            LiquidIconSubmenu(
+                expanded = showSortPopup,
+                onExpandedChange = { showSortPopup = it },
+                icon = Icons.AutoMirrored.Rounded.Sort,
+                contentDescription = "排序",
+                items = sortMenuItems,
+                buttonWidth = 34.dp,
+                buttonHeight = 34.dp
+            )
         },
         modifier = modifier
     ) { topBarInset ->

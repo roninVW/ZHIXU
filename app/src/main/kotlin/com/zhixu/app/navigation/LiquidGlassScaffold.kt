@@ -7,12 +7,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -52,6 +59,9 @@ import com.zhixu.app.data.homework.normalizeCourseLinkKey
 import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.background.CourseBackgroundIdentity
 import com.zhixu.app.data.schedule.background.CourseBackgroundRepository
+import com.zhixu.app.data.schedule.maintenance.CredentialHealthState
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceEngine
+import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
 import com.zhixu.app.feature.files.DocumentPreviewReaderOverlay
 import com.zhixu.app.feature.files.FilesScreen
 import com.zhixu.app.feature.files.HomeworkCollectionDetailSheet
@@ -84,10 +94,15 @@ import com.zhixu.app.feature.update.SubtleUpdateAvailableBanner
 import com.zhixu.app.feature.update.UpdateDialog
 import com.zhixu.app.feature.update.UpdateViewModel
 import com.zhixu.app.ui.miuix.HybridAppTheme
+import com.zhixu.app.ui.submenu.LiquidSubmenuHost
 import com.zhixu.app.ui.theme.LiquidGlassTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -123,6 +138,7 @@ fun LiquidGlassScaffold(
     val lastReminderSummary by syncViewModel.lastReminderSummary.collectAsState()
     val exportedCalendarEvents by syncViewModel.exportedCalendarEvents.collectAsState()
     val calendarSyncState by syncViewModel.calendarSyncState.collectAsState()
+    val maintenanceState by syncViewModel.maintenanceState.collectAsState()
     val homeworkUiState by homeworkViewModel.uiState.collectAsState()
     val homeworkTasks by homeworkViewModel.tasks.collectAsState()
     val savedLocalFiles by homeworkViewModel.localFiles.collectAsState()
@@ -173,7 +189,14 @@ fun LiquidGlassScaffold(
         activeReaderCollection?.attachments?.firstOrNull { it.collectionAttachmentId == attId }
     }
 
-    // Deep-link handler for desktop schedule/homework widgets & course reminder notifications
+    // Foreground lightweight toast for VPN capture verification (no intrusive notification while foreground)
+    LaunchedEffect(Unit) {
+        ScheduleMaintenanceEngine.inAppNoticeEvents.collect { notice ->
+            Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Deep-link handler for desktop schedule/homework widgets, course reminders, expiry alerts & VPN capture
     LaunchedEffect(pendingDeepLink?.token) {
         val link = pendingDeepLink ?: return@LaunchedEffect
         showTimeConfigSheet = false
@@ -186,27 +209,48 @@ fun LiquidGlassScaffold(
         inspectingCollectionId = null
         activeReaderState = null
 
-        if (link.destination == MainActivity.DESTINATION_HOMEWORK || !link.taskKey.isNullOrBlank()) {
-            val taskKey = link.taskKey
-            if (!taskKey.isNullOrBlank()) {
-                homeworkViewModel.focusTaskFromDeepLink(taskKey)
-            } else {
-                homeworkViewModel.openHomeworkListFromDeepLink()
-            }
-            motionController.navigateTo(AppDestination.Homework) { synced ->
-                appState.currentDestination = synced
-            }
-        } else {
-            motionController.navigateTo(AppDestination.Schedule) { synced ->
-                appState.currentDestination = synced
-            }
-            val cid = link.courseId
-            if (!cid.isNullOrBlank()) {
-                val matched = syncViewModel.scheduleState.courses.firstOrNull {
-                    it.id == cid || it.remoteId == cid
+        when {
+            link.destination == MainActivity.DESTINATION_SCHEDULE_AUTH -> {
+                motionController.navigateTo(AppDestination.Schedule) { synced ->
+                    appState.currentDestination = synced
                 }
-                if (matched != null) {
-                    inspectingCourse = matched
+                syncViewModel.acknowledgeForegroundExpiryPrompt()
+                val requestedSource = link.authSourceId?.let { ScheduleSchoolSource.fromId(it) } ?: activeSchoolSource
+                if (requestedSource == ScheduleSchoolSource.CHAOXING_KB) {
+                    homeworkViewModel.setShowLoginSheet(true)
+                } else {
+                    showAuthHalfSheet = true
+                }
+            }
+            link.destination == MainActivity.DESTINATION_VPN_CAPTURE_SUCCESS -> {
+                motionController.navigateTo(AppDestination.Schedule) { synced ->
+                    appState.currentDestination = synced
+                }
+                Toast.makeText(context, "凭证已获取并验证有效，已为您恢复同步", Toast.LENGTH_SHORT).show()
+            }
+            link.destination == MainActivity.DESTINATION_HOMEWORK || !link.taskKey.isNullOrBlank() -> {
+                val taskKey = link.taskKey
+                if (!taskKey.isNullOrBlank()) {
+                    homeworkViewModel.focusTaskFromDeepLink(taskKey)
+                } else {
+                    homeworkViewModel.openHomeworkListFromDeepLink()
+                }
+                motionController.navigateTo(AppDestination.Homework) { synced ->
+                    appState.currentDestination = synced
+                }
+            }
+            else -> {
+                motionController.navigateTo(AppDestination.Schedule) { synced ->
+                    appState.currentDestination = synced
+                }
+                val cid = link.courseId
+                if (!cid.isNullOrBlank()) {
+                    val matched = syncViewModel.scheduleState.courses.firstOrNull {
+                        it.id == cid || it.remoteId == cid
+                    }
+                    if (matched != null) {
+                        inspectingCourse = matched
+                    }
                 }
             }
         }
@@ -377,22 +421,26 @@ fun LiquidGlassScaffold(
                 containerColor = miuixSurface,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0)
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        // Passive touch observer resets 10s idle timer & exits idle takeover on any new user interaction
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                    val anyDown = event.changes.any { it.pressed && !it.previousPressed }
-                                    if (anyDown) {
-                                        interactionToken++
+                LiquidSubmenuHost(
+                    backdrop = rootBackdrop,
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            // Passive touch observer resets 10s idle timer & exits idle takeover on any new user interaction
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        val anyDown = event.changes.any { it.pressed && !it.previousPressed }
+                                        if (anyDown) {
+                                            interactionToken++
+                                        }
                                     }
                                 }
                             }
-                        }
-                ) {
+                    ) {
                     // TIER 1: Unified 4-page Continuous Horizontal Motion Track
                     MainPageTrack(
                         controller = motionController,
@@ -490,6 +538,17 @@ fun LiquidGlassScaffold(
                                 exportedCalendarCount = exportedCalendarEvents.size,
                                 lastCalendarExportMillis = exportedCalendarEvents.maxOfOrNull { it.exportedAt } ?: 0L,
                                 onOpenSystemCalendarSheet = { showSystemCalendarSheet = true },
+                                maintenanceState = maintenanceState,
+                                onSetBackgroundAutoSyncEnabled = { syncViewModel.setBackgroundAutoSyncEnabled(it) },
+                                onSetBackgroundSyncIntervalHours = { syncViewModel.setBackgroundSyncIntervalHours(it) },
+                                onTriggerImmediateMaintenanceSync = { syncViewModel.triggerImmediateMaintenanceSync() },
+                                onOpenCredentialRecovery = {
+                                    if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
+                                        homeworkViewModel.setShowLoginSheet(true)
+                                    } else {
+                                        showAuthHalfSheet = true
+                                    }
+                                },
                                 dockBottomPadding = dockBottomPadding
                             )
                         }
@@ -739,7 +798,7 @@ fun LiquidGlassScaffold(
                         onDismiss = { homeworkViewModel.setShowLoginSheet(false) },
                         onCookieCaptured = { cookie ->
                             homeworkViewModel.saveChaoxingCookieAndSync(cookie)
-                            syncViewModel.refreshChaoxingLoginStatus()
+                            syncViewModel.onChaoxingCredentialsRecovered()
                             homeworkViewModel.setShowLoginSheet(false)
                         },
                         onLogout = {
@@ -791,6 +850,53 @@ fun LiquidGlassScaffold(
                         onDismiss = { inspectingCollectionId = null }
                     )
 
+                    // Foreground strong prompt whenever credentials are confirmed expired
+                    val showForegroundExpiryDialog = isAppForeground &&
+                        maintenanceState.credentialHealth == CredentialHealthState.EXPIRED &&
+                        maintenanceState.expiryAlertPending &&
+                        !showAuthHalfSheet &&
+                        !homeworkUiState.showLoginSheet
+                    OverlayDialog(
+                        show = showForegroundExpiryDialog,
+                        title = "登录凭证已过期",
+                        summary = "${maintenanceState.activeSource.shortName}的登录凭证或访问令牌已失效，后台定时同步已暂停，本地已有课表仍安全保留。",
+                        onDismissRequest = { syncViewModel.acknowledgeForegroundExpiryPrompt() }
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = maintenanceState.credentialDetail,
+                                style = MiuixTheme.textStyles.body2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                TextButton(
+                                    text = "稍后处理",
+                                    onClick = { syncViewModel.acknowledgeForegroundExpiryPrompt() },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    text = "重新获取凭证",
+                                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                                    onClick = {
+                                        syncViewModel.acknowledgeForegroundExpiryPrompt()
+                                        if (maintenanceState.activeSource == ScheduleSchoolSource.CHAOXING_KB) {
+                                            homeworkViewModel.setShowLoginSheet(true)
+                                        } else {
+                                            showAuthHalfSheet = true
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+
                     // TIER 4: Full-screen Continuous PDF-like Document Preview Reader
                     if (activeReaderCollection != null && activeReaderAttachment != null) {
                         DocumentPreviewReaderOverlay(
@@ -813,6 +919,7 @@ fun LiquidGlassScaffold(
                             onDismiss = { activeReaderState = null }
                         )
                     }
+                }
                 }
             }
         }

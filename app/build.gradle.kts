@@ -16,8 +16,8 @@ val configuredPortalHost: String = (
         ?: ""
     ).trim()
 
-val appVersionName = "1.5.5"
-val appVersionCode = 11
+val appVersionName = "1.5.6"
+val appVersionCode = 12
 
 android {
     namespace = "com.zhixu.app"
@@ -86,6 +86,7 @@ dependencies {
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
+    implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.jsoup)
     implementation(libs.okhttp)
     debugImplementation(libs.androidx.compose.ui.tooling)

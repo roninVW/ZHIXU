@@ -56,6 +56,10 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.zhixu.app.ui.submenu.LiquidSubmenuHost
+import com.zhixu.app.ui.submenu.rememberLiquidSubmenuHostController
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -173,7 +177,14 @@ fun MiuixHalfSheet(
 
     if (!shouldRender) return
 
-    BackHandler(enabled = show) {
+    val submenuController = rememberLiquidSubmenuHostController()
+    val sheetBackdropFill = MiuixTheme.colorScheme.surface
+    val sheetBackdrop = rememberLayerBackdrop(onDraw = {
+        drawRect(sheetBackdropFill)
+        drawContent()
+    })
+
+    BackHandler(enabled = show && !submenuController.isMounted) {
         onDismissRequest()
     }
 
@@ -184,7 +195,16 @@ fun MiuixHalfSheet(
         topEnd = MiuixHalfSheetDefaults.CornerRadius
     )
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    LiquidSubmenuHost(
+        backdrop = sheetBackdrop,
+        controller = submenuController,
+        modifier = modifier.fillMaxSize()
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (submenuController.isMounted) Modifier.layerBackdrop(sheetBackdrop) else Modifier)
+        ) {
         val maxViewportHeight = maxHeight
         val maxViewportHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
         val panelMaxHeight = maxViewportHeight * MiuixHalfSheetDefaults.MaxHeightFraction
@@ -427,5 +447,6 @@ fun MiuixHalfSheet(
                 content(show && progress.value > 0.85f)
             }
         }
+    }
     }
 }

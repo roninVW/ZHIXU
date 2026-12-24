@@ -3,6 +3,7 @@ package com.zhixu.app.data.schedule.reminder
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceScheduler
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshTarget
@@ -32,6 +33,7 @@ class ScheduleSystemEventReceiver : BroadcastReceiver() {
         receiverScope.launch {
             try {
                 CourseReminderScheduler.rescheduleAll(appContext)
+                ScheduleMaintenanceScheduler.ensureScheduled(appContext)
                 ScheduleWidgetRefreshCoordinator.requestRefreshSuspend(
                     context = appContext,
                     reason = refreshReason,
