@@ -45,6 +45,9 @@ class CourseBackgroundRepository private constructor(context: Context) {
     private val _subjectCategories = MutableStateFlow<Map<String, String>>(emptyMap())
     val subjectCategories: StateFlow<Map<String, String>> = _subjectCategories.asStateFlow()
 
+    private val _manualSubjectOverrideKeys = MutableStateFlow<Set<String>>(emptySet())
+    val manualSubjectOverrideKeys: StateFlow<Set<String>> = _manualSubjectOverrideKeys.asStateFlow()
+
     init {
         scope.launch {
             dao.observeAll().collect { entities ->
@@ -59,38 +62,48 @@ class CourseBackgroundRepository private constructor(context: Context) {
         scope.launch {
             subjectDao.observeAll().collect { entities ->
                 val map = LinkedHashMap<String, String>(entities.size)
+                val manualKeys = LinkedHashSet<String>()
                 for (entity in entities) {
                     if (entity.subjectCategory.isNotBlank()) {
                         map[entity.groupKey] = entity.subjectCategory
+                        if (entity.isManualOverride == 1) {
+                            manualKeys.add(entity.groupKey)
+                        }
                     }
                 }
                 _subjectCategories.value = map
+                _manualSubjectOverrideKeys.value = manualKeys
             }
         }
     }
 
     /**
      * Independently persists resolved subject classifications for all known courses into
-     * `course_subject_categories`. Never overwrites existing persisted manual or prior stable
-     * mappings, ensuring classifications survive refreshes, re-imports, and restarts.
+     * `course_subject_categories`:
+     * - Strictly preserves `isManualOverride == 1` user choices across refreshes and re-imports.
+     * - Automatically refreshes non-manual (`isManualOverride == 0`) rows whenever academic-system
+     *   metadata or improved classification yields a different subject (preventing stale "其他").
      */
     suspend fun syncAutoSubjectCategories(courses: List<CourseItem>) = withContext(Dispatchers.IO) {
         if (courses.isEmpty()) return@withContext
         runCatching {
             val existing = subjectDao.getAll().associateBy { it.groupKey }
-            val toInsert = mutableListOf<CourseSubjectCategoryEntity>()
+            val toUpsert = mutableListOf<CourseSubjectCategoryEntity>()
             val seenGroups = HashSet<String>()
             val now = System.currentTimeMillis()
             for (course in courses) {
                 val gk = CourseBackgroundIdentity.groupKey(course)
                 if (!seenGroups.add(gk)) continue
                 val existingRow = existing[gk]
-                if (existingRow != null && existingRow.subjectCategory.isNotBlank()) {
-                    // Preserve manual overrides and already-stabilized categories across refreshes
+                if (existingRow != null && existingRow.isManualOverride == 1 && existingRow.subjectCategory.isNotBlank()) {
+                    // Never clobber explicit user manual overrides
                     continue
                 }
-                val resolved = CourseSubjectClassifier.resolveCategory(course)
-                toInsert.add(
+                val resolved = CourseSubjectClassifier.resolveDetailed(course).category
+                if (existingRow != null && existingRow.subjectCategory == resolved) {
+                    continue
+                }
+                toUpsert.add(
                     CourseSubjectCategoryEntity(
                         groupKey = gk,
                         subjectCategory = resolved,
@@ -99,8 +112,8 @@ class CourseBackgroundRepository private constructor(context: Context) {
                     )
                 )
             }
-            if (toInsert.isNotEmpty()) {
-                subjectDao.upsertAll(toInsert)
+            if (toUpsert.isNotEmpty()) {
+                subjectDao.upsertAll(toUpsert)
             }
         }
     }
@@ -109,7 +122,7 @@ class CourseBackgroundRepository private constructor(context: Context) {
     suspend fun updateSubjectCategory(course: CourseItem, subjectCategory: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val clean = subjectCategory.trim().ifBlank { CourseSubjectClassifier.resolveCategory(course) }
+                val clean = subjectCategory.trim().ifBlank { CourseSubjectClassifier.resolveDetailed(course).category }
                 val gk = CourseBackgroundIdentity.groupKey(course)
                 subjectDao.upsert(
                     CourseSubjectCategoryEntity(
@@ -120,6 +133,25 @@ class CourseBackgroundRepository private constructor(context: Context) {
                     )
                 )
                 notifyScheduleWidgetsImmediately()
+            }
+        }
+
+    /** Clears a manual override and restores automatic / academic-system subject classification. */
+    suspend fun resetSubjectCategoryToAuto(course: CourseItem): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val gk = CourseBackgroundIdentity.groupKey(course)
+                val autoResolved = CourseSubjectClassifier.resolveDetailed(course).category
+                subjectDao.upsert(
+                    CourseSubjectCategoryEntity(
+                        groupKey = gk,
+                        subjectCategory = autoResolved,
+                        isManualOverride = 0,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                notifyScheduleWidgetsImmediately()
+                autoResolved
             }
         }
 

@@ -37,6 +37,7 @@ data class UpdateScreenState(
     val status: UpdateUiState = UpdateUiState.Idle,
     val lastCheckedAt: Long = 0L,
     val cachedAvailableUpdate: VerifiedUpdatePackage? = null,
+    val showStrongUpdatePrompt: Boolean = false,
     val showUpdateSheet: Boolean = false,
     val showSubtleUpdateBanner: Boolean = false
 )
@@ -81,9 +82,10 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     private var checkJob: Job? = null
     private var downloadJob: Job? = null
     private var autoCheckStarted = false
+    private var promptedVersionCodeInSession: Int? = null
 
     init {
-        hydrateCachedStateFor(initialChannel, showBannerIfAvailable = true)
+        hydrateCachedStateFor(initialChannel, triggerStrongPromptIfAvailable = true)
         autoCheckIfDue()
     }
 
@@ -98,19 +100,27 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         else -> false
     }
 
-    private fun hydrateCachedStateFor(channel: UpdateChannel, showBannerIfAvailable: Boolean) {
+    private fun hydrateCachedStateFor(channel: UpdateChannel, triggerStrongPromptIfAvailable: Boolean) {
         val repo = activeRepository(channel)
         val cached = repo.loadCachedEvaluation()
         val lastChecked = repo.lastCheckedAt()
         when (cached) {
             is UpdateUiState.UpdateAvailable -> {
+                val versionCode = cached.update.metadata.versionCode
+                val shouldPrompt = triggerStrongPromptIfAvailable &&
+                    promptedVersionCodeInSession != versionCode &&
+                    !_state.value.showUpdateSheet
+                if (shouldPrompt) {
+                    promptedVersionCodeInSession = versionCode
+                }
                 _state.value = _state.value.copy(
                     selectedChannel = channel,
                     status = cached,
                     lastCheckedAt = lastChecked,
                     cachedAvailableUpdate = cached.update,
+                    showStrongUpdatePrompt = shouldPrompt,
                     showUpdateSheet = false,
-                    showSubtleUpdateBanner = showBannerIfAvailable
+                    showSubtleUpdateBanner = false
                 )
             }
             is UpdateUiState.UpToDate -> {
@@ -119,6 +129,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     status = cached,
                     lastCheckedAt = lastChecked,
                     cachedAvailableUpdate = null,
+                    showStrongUpdatePrompt = false,
                     showUpdateSheet = false,
                     showSubtleUpdateBanner = false
                 )
@@ -129,6 +140,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     status = UpdateUiState.Idle,
                     lastCheckedAt = lastChecked,
                     cachedAvailableUpdate = null,
+                    showStrongUpdatePrompt = false,
                     showUpdateSheet = false,
                     showSubtleUpdateBanner = false
                 )
@@ -146,7 +158,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         if (changed) {
             checkJob?.cancel()
             channelStore.setSelectedChannel(channel)
-            hydrateCachedStateFor(channel, showBannerIfAvailable = false)
+            hydrateCachedStateFor(channel, triggerStrongPromptIfAvailable = false)
         }
         if (checkImmediately) {
             manualCheckForUpdates()
@@ -189,12 +201,19 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
 
                 when (result) {
                     is UpdateUiState.UpdateAvailable -> {
+                        val versionCode = result.update.metadata.versionCode
+                        val shouldPrompt = !_state.value.showUpdateSheet &&
+                            (isManual || promptedVersionCodeInSession != versionCode)
+                        if (shouldPrompt) {
+                            promptedVersionCodeInSession = versionCode
+                        }
                         _state.value = _state.value.copy(
                             status = result,
                             lastCheckedAt = checkedAt,
                             cachedAvailableUpdate = result.update,
-                            showUpdateSheet = isManual,
-                            showSubtleUpdateBanner = !isManual
+                            showStrongUpdatePrompt = shouldPrompt,
+                            showUpdateSheet = false,
+                            showSubtleUpdateBanner = false
                         )
                     }
 
@@ -204,6 +223,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                             status = result,
                             lastCheckedAt = checkedAt,
                             cachedAvailableUpdate = null,
+                            showStrongUpdatePrompt = false,
                             showSubtleUpdateBanner = false
                         )
                     }
@@ -260,9 +280,25 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         }
         _state.value = _state.value.copy(
             status = nextStatus,
+            showStrongUpdatePrompt = false,
             showUpdateSheet = true,
             showSubtleUpdateBanner = false
         )
+    }
+
+    fun dismissStrongUpdatePrompt() {
+        _state.value = _state.value.copy(showStrongUpdatePrompt = false)
+    }
+
+    fun startUpdateFromStrongPrompt() {
+        val pkg = activeUpdatePackage() ?: return
+        _state.value = _state.value.copy(
+            status = UpdateUiState.UpdateAvailable(pkg),
+            showStrongUpdatePrompt = false,
+            showUpdateSheet = true,
+            showSubtleUpdateBanner = false
+        )
+        startDownloadAndVerify()
     }
 
     fun dismissUpdateSheet() {

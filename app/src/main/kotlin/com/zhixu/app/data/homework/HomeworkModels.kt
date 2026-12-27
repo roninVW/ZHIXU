@@ -389,6 +389,13 @@ data class HomeworkTaskWithDetails(
 )
 
 @Immutable
+data class HomeworkStatusChange(
+    val taskKey: String,
+    val fromStatus: TaskStatus,
+    val toStatus: TaskStatus
+)
+
+@Immutable
 data class HomeworkSyncResult(
     val courseCount: Int,
     val taskCount: Int,
@@ -400,7 +407,10 @@ data class HomeworkSyncResult(
     val workSyncError: String? = null,
     val examSyncError: String? = null,
     val authExpired: Boolean = false,
-    val message: String = ""
+    val message: String = "",
+    val statusChanges: List<HomeworkStatusChange> = emptyList(),
+    val hasDataChanged: Boolean = false,
+    val elapsedMs: Long = 0L
 )
 
 @Immutable

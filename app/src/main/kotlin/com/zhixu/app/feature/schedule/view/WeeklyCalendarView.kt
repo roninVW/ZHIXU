@@ -4,10 +4,12 @@ import android.os.Build
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -79,6 +81,7 @@ import com.zhixu.app.feature.schedule.components.CourseBackgroundBlurTransitionM
 import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.CourseBlockBlurTransitionSurface
 import com.zhixu.app.feature.schedule.components.CourseBlockImageBackdrop
+import com.zhixu.app.feature.schedule.components.ScheduleSubjectFilterBar
 import com.zhixu.app.feature.schedule.components.buildWeekSwitchBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.shouldTriggerWeekSwitchBackgroundBlur
 import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
@@ -132,6 +135,9 @@ fun WeeklyCalendarView(
     hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
     subjectCategories: Map<String, String> = emptyMap(),
+    manualSubjectOverrideKeys: Set<String> = emptySet(),
+    selectedSubjectFilter: String? = null,
+    onSelectSubjectFilter: (String?) -> Unit = {},
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
@@ -198,6 +204,19 @@ fun WeeklyCalendarView(
     val allDayByDay = occurrencesByDay.map { list -> list.filter { it.renderAsAllDay } }
     val timedByDay = occurrencesByDay.map { list -> list.filterNot { it.renderAsAllDay } }
     val allTimedOccurrences = visibleDays.flatMap { day -> timedByDay[day.dayOfWeek - 1] }
+    val allWeekVisibleCourses = remember(visibleDays, occurrencesByDay) {
+        visibleDays.flatMap { day -> occurrencesByDay[day.dayOfWeek - 1].map { it.course } }
+    }
+    val weekSubjectSummary = remember(allWeekVisibleCourses, subjectCategories, manualSubjectOverrideKeys) {
+        CourseSubjectClassifier.summarizeSubjects(
+            courses = allWeekVisibleCourses,
+            persistedOverrides = subjectCategories,
+            manualOverrideKeys = manualSubjectOverrideKeys
+        )
+    }
+    val effectiveSubjectFilter = selectedSubjectFilter?.takeIf { sel ->
+        weekSubjectSummary.any { it.first == sel }
+    }
 
     // Pure deterministic 15% blank-slot easter eggs (never persisted, never overlaps real courses,
     // stable across Compose recompositions and identical week/date revisits).
@@ -285,6 +304,7 @@ fun WeeklyCalendarView(
 
         val largeTitleBlockHeight = CollapsingTitleDefaults.LargeTitleSlotHeight
         val weekdayStripHeight = 46.dp
+        val subjectFilterStripHeight = if (weekSubjectSummary.size >= 2) 34.dp else 0.dp
         val pinnedStripOffsetY = topBarInset + lerp(largeTitleBlockHeight.value, 0f, collapseProgress.coerceIn(0f, 1f)).dp
         val gridTotalHeight = timeline.totalHeightDp.coerceAtLeast(360.dp)
         val dividerColor = MiuixTheme.colorScheme.dividerLine
@@ -306,7 +326,7 @@ fun WeeklyCalendarView(
             ) {
                 Spacer(
                     modifier = Modifier.height(
-                        topBarInset + largeTitleBlockHeight + weekdayStripHeight + allDayStripHeight
+                        topBarInset + largeTitleBlockHeight + weekdayStripHeight + subjectFilterStripHeight + allDayStripHeight
                     )
                 )
                 Box(
@@ -510,6 +530,8 @@ fun WeeklyCalendarView(
                                     showTeacher = showTeacherOnCards,
                                     courseBackgrounds = courseBackgrounds,
                                     subjectCategories = subjectCategories,
+                                    manualSubjectOverrideKeys = manualSubjectOverrideKeys,
+                                    selectedSubjectFilter = effectiveSubjectFilter,
                                     backgroundTransitionEvent = backgroundTransitionEvent,
                                     isPageVisible = isPageVisible,
                                     onCourseClick = { occ ->
@@ -562,7 +584,7 @@ fun WeeklyCalendarView(
 
             // LAYER B (Above Grid, Below Top Bar): Sticky 7-day Weekday Date Strip with IDENTICAL
             // Uniform Frosted Glass Backdrop Blur (zero white edge, live scrolling background sampling)
-            val totalHeaderStripHeight = weekdayStripHeight + allDayStripHeight
+            val totalHeaderStripHeight = weekdayStripHeight + subjectFilterStripHeight + allDayStripHeight
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -621,6 +643,19 @@ fun WeeklyCalendarView(
                                 )
                             }
                         }
+                    }
+
+                    if (weekSubjectSummary.size >= 2) {
+                        ScheduleSubjectFilterBar(
+                            subjects = weekSubjectSummary,
+                            totalCount = allWeekVisibleCourses.size,
+                            selectedSubject = effectiveSubjectFilter,
+                            onSelectSubject = onSelectSubjectFilter,
+                            isDark = isDark,
+                            modifier = Modifier
+                                .height(subjectFilterStripHeight)
+                                .padding(bottom = 4.dp)
+                        )
                     }
 
                     if (hasAllDayEvents) {
@@ -713,6 +748,8 @@ private fun AnimatedWeekCourseOverlay(
     showTeacher: Boolean,
     courseBackgrounds: Map<String, CourseBlockBackground>,
     subjectCategories: Map<String, String> = emptyMap(),
+    manualSubjectOverrideKeys: Set<String> = emptySet(),
+    selectedSubjectFilter: String? = null,
     backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
     isPageVisible: Boolean,
     onCourseClick: (DayCourseOccurrence) -> Unit
@@ -812,6 +849,13 @@ private fun AnimatedWeekCourseOverlay(
                         weekBackgroundTransition
                     else -> null
                 }
+                val slotSubject = CourseSubjectClassifier.resolveCategory(
+                    slot.occurrence.course,
+                    subjectCategories,
+                    manualSubjectOverrideKeys
+                )
+                val isSubjectDimmed = selectedSubjectFilter != null && slotSubject != selectedSubjectFilter
+                val isSubjectHighlighted = selectedSubjectFilter != null && slotSubject == selectedSubjectFilter
                 AnimatedIdentityCourseBlock(
                     slot = slot,
                     visibleColumnIndexByDay = visibleColumnIndexByDay,
@@ -826,7 +870,9 @@ private fun AnimatedWeekCourseOverlay(
                         courseBackgrounds,
                         subjectCategories
                     ),
-                    subjectLabel = CourseSubjectClassifier.resolveCategory(slot.occurrence.course, subjectCategories),
+                    subjectLabel = slotSubject,
+                    isSubjectDimmed = isSubjectDimmed,
+                    isSubjectHighlighted = isSubjectHighlighted,
                     backgroundTransitionEvent = activeSlotTransition,
                     isPageVisible = isPageVisible,
                     isWideScreen = isWideScreen,
@@ -915,6 +961,8 @@ private fun AnimatedIdentityCourseBlock(
     palette: CourseColorStyle,
     customBackground: ResolvedCourseBackground,
     subjectLabel: String = "",
+    isSubjectDimmed: Boolean = false,
+    isSubjectHighlighted: Boolean = false,
     backgroundTransitionEvent: CourseBackgroundTransitionEvent?,
     isPageVisible: Boolean,
     isWideScreen: Boolean,
@@ -979,6 +1027,11 @@ private fun AnimatedIdentityCourseBlock(
         }
     }
 
+    val filterAlpha by animateFloatAsState(
+        targetValue = if (isSubjectDimmed) 0.24f else 1f,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "subjectFilterDimAlpha"
+    )
     val p = presence.value.coerceIn(0f, 1f)
     // Coupled sink-and-float + Gaussian blur driven by ONE unified progress `p`
     val verticalSinkPx = with(density) { ((1f - p) * 14f).dp.toPx() }
@@ -989,6 +1042,7 @@ private fun AnimatedIdentityCourseBlock(
         palette = palette,
         customBackground = customBackground,
         subjectLabel = subjectLabel,
+        isSubjectHighlighted = isSubjectHighlighted,
         backgroundTransitionEvent = backgroundTransitionEvent,
         isPageVisible = isPageVisible,
         spanLabel = occ.spanPositionLabel,
@@ -1000,9 +1054,9 @@ private fun AnimatedIdentityCourseBlock(
             .width(animatedWidthDp)
             .offset(x = animatedXDp, y = animatedTopDp)
             .padding(horizontal = 1.dp)
-            .zIndex(if (slot.isVisible) 1f else 0f)
+            .zIndex(if (isSubjectHighlighted) 2f else if (slot.isVisible) 1f else 0f)
             .graphicsLayer {
-                alpha = p
+                alpha = p * filterAlpha
                 val s = lerp(0.94f, 1f, p)
                 scaleX = s
                 scaleY = s
@@ -1229,6 +1283,7 @@ private fun SolidCourseBlock(
     palette: CourseColorStyle,
     customBackground: ResolvedCourseBackground? = null,
     subjectLabel: String = "",
+    isSubjectHighlighted: Boolean = false,
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     spanLabel: String?,
@@ -1298,12 +1353,12 @@ private fun SolidCourseBlock(
 
     val isExam = course.eventType == ScheduleEventType.EXAM
     val isOtherType = course.eventType == ScheduleEventType.OTHER
-    val showSubjectBadge = !isExam && !isOtherType && subjectLabel.isNotBlank() && subjectLabel != "其他" && height >= 90.dp
+    val showSubjectBadge = !isExam && !isOtherType && subjectLabel.isNotBlank() && subjectLabel != "其他" && height >= 58.dp
     val showTypeBadge = isExam || isOtherType || showSubjectBadge
     val badgeText = when {
         isExam -> if (isWideScreen) "考务" else "考"
         isOtherType -> course.displayTypeName.take(if (isWideScreen) 2 else 1)
-        showSubjectBadge -> subjectLabel.take(if (isWideScreen) 4 else 2)
+        showSubjectBadge -> CourseSubjectClassifier.shortBadgeLabel(subjectLabel, wide = isWideScreen)
         else -> ""
     }
 
@@ -1358,6 +1413,13 @@ private fun SolidCourseBlock(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(4.dp))
+            .then(
+                if (isSubjectHighlighted) {
+                    Modifier.border(1.2.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(4.dp))
+                } else {
+                    Modifier
+                }
+            )
             .clickable(onClick = onClick)
     ) {
         // Lightweight 3-phase 20px Gaussian blur crossfade surface (zero overhead when idle)

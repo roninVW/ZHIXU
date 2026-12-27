@@ -75,6 +75,9 @@ import com.zhixu.app.feature.homework.HomeworkFilterHalfSheet
 import com.zhixu.app.feature.homework.HomeworkScreen
 import com.zhixu.app.feature.homework.HomeworkViewModel
 import com.zhixu.app.feature.homework.rememberHomeworkBoardTokens
+import com.zhixu.app.feature.homework.reminder.DeadlineReminderSheet
+import com.zhixu.app.data.homework.reminder.DeadlineReminderScheduler
+import com.zhixu.app.data.homework.reminder.DeadlineReminderStore
 import com.zhixu.app.feature.schedule.ScheduleScreen
 import com.zhixu.app.feature.schedule.auth.ScheduleAuthHalfSheet
 import com.zhixu.app.feature.schedule.components.CourseBackgroundConfigSheet
@@ -92,6 +95,7 @@ import com.zhixu.app.feature.schedule.sync.ScheduleSyncViewModel
 import com.zhixu.app.feature.settings.SettingsScreen
 import com.zhixu.app.feature.update.SubtleUpdateAvailableBanner
 import com.zhixu.app.feature.update.UpdateDialog
+import com.zhixu.app.feature.update.UpdateStrongPromptDialog
 import com.zhixu.app.feature.update.UpdateViewModel
 import com.zhixu.app.ui.miuix.HybridAppTheme
 import com.zhixu.app.ui.submenu.LiquidSubmenuHost
@@ -136,6 +140,9 @@ fun LiquidGlassScaffold(
     val baseTeachingWeek by syncViewModel.baseTeachingWeek.collectAsState()
     val reminderConfig by syncViewModel.reminderConfig.collectAsState()
     val lastReminderSummary by syncViewModel.lastReminderSummary.collectAsState()
+    remember(context) { DeadlineReminderStore.ensureLoaded(context) }
+    val deadlineReminderConfig by DeadlineReminderStore.configState.collectAsState()
+    val deadlineReminderSummary by DeadlineReminderStore.lastSummary.collectAsState()
     val exportedCalendarEvents by syncViewModel.exportedCalendarEvents.collectAsState()
     val calendarSyncState by syncViewModel.calendarSyncState.collectAsState()
     val maintenanceState by syncViewModel.maintenanceState.collectAsState()
@@ -149,6 +156,7 @@ fun LiquidGlassScaffold(
     val courseBackgroundRepo = remember(context) { CourseBackgroundRepository.getInstance(context) }
     val courseBackgroundsMap by courseBackgroundRepo.backgrounds.collectAsState()
     val courseSubjectMap by courseBackgroundRepo.subjectCategories.collectAsState()
+    val courseSubjectManualKeys by courseBackgroundRepo.manualSubjectOverrideKeys.collectAsState()
     var activeBackgroundTransition by remember { mutableStateOf<CourseBackgroundTransitionEvent?>(null) }
 
     // Automatically release one-shot blur transition & pre-save snapshots once all blocks finish
@@ -172,6 +180,7 @@ fun LiquidGlassScaffold(
     var showTimeConfigSheet by rememberSaveable { mutableStateOf(false) }
     var showTeachingWeekSheet by rememberSaveable { mutableStateOf(false) }
     var showReminderSheet by rememberSaveable { mutableStateOf(false) }
+    var showDeadlineReminderSheet by rememberSaveable { mutableStateOf(false) }
     var showSystemCalendarSheet by rememberSaveable { mutableStateOf(false) }
     var showHitokotoIntervalSheet by rememberSaveable { mutableStateOf(false) }
     var showAuthHalfSheet by rememberSaveable { mutableStateOf(false) }
@@ -202,6 +211,7 @@ fun LiquidGlassScaffold(
         showTimeConfigSheet = false
         showTeachingWeekSheet = false
         showReminderSheet = false
+        showDeadlineReminderSheet = false
         showSystemCalendarSheet = false
         showAuthHalfSheet = false
         inspectingCourse = null
@@ -346,6 +356,7 @@ fun LiquidGlassScaffold(
         showTimeConfigSheet ||
         showTeachingWeekSheet ||
         showReminderSheet ||
+        showDeadlineReminderSheet ||
         showSystemCalendarSheet ||
         showHitokotoIntervalSheet ||
         showAuthHalfSheet ||
@@ -454,6 +465,7 @@ fun LiquidGlassScaffold(
                                 authStatus = syncState.authStatus,
                                 courseBackgrounds = courseBackgroundsMap,
                                 subjectCategories = courseSubjectMap,
+                                manualSubjectOverrideKeys = courseSubjectManualKeys,
                                 backgroundTransitionEvent = activeBackgroundTransition,
                                 isAppForeground = isAppForeground && !motionController.isMoving,
                                 onOpenAuthSheet = { showAuthHalfSheet = true },
@@ -535,6 +547,17 @@ fun LiquidGlassScaffold(
                                 reminderConfig = reminderConfig,
                                 onReminderToggleChange = { syncViewModel.toggleReminderEnabled(it) },
                                 onOpenReminderSheet = { showReminderSheet = true },
+                                deadlineReminderConfig = deadlineReminderConfig,
+                                deadlineReminderSummary = deadlineReminderSummary,
+                                onDeadlineReminderToggleChange = { enabled ->
+                                    scope.launch {
+                                        DeadlineReminderScheduler.saveConfigAndReschedule(
+                                            context = context,
+                                            config = deadlineReminderConfig.copy(enabled = enabled)
+                                        )
+                                    }
+                                },
+                                onOpenDeadlineReminderSheet = { showDeadlineReminderSheet = true },
                                 exportedCalendarCount = exportedCalendarEvents.size,
                                 lastCalendarExportMillis = exportedCalendarEvents.maxOfOrNull { it.exportedAt } ?: 0L,
                                 onOpenSystemCalendarSheet = { showSystemCalendarSheet = true },
@@ -589,6 +612,13 @@ fun LiquidGlassScaffold(
                             savedList = savedLocalFiles
                         )
                     }
+                    val availableCourseSubjects = remember(scheduleCoursesSnapshot, courseSubjectMap, courseSubjectManualKeys) {
+                        CourseSubjectClassifier.summarizeSubjects(
+                            courses = scheduleCoursesSnapshot,
+                            persistedOverrides = courseSubjectMap,
+                            manualOverrideKeys = courseSubjectManualKeys
+                        ).map { it.first }
+                    }
                     CourseDetailSheet(
                         course = inspectingCourse,
                         timeConfig = syncViewModel.timeConfigState,
@@ -598,7 +628,25 @@ fun LiquidGlassScaffold(
                             CourseBackgroundIdentity.resolve(it, courseBackgroundsMap, courseSubjectMap)
                         },
                         resolvedSubjectCategory = inspectingCourse?.let {
-                            CourseSubjectClassifier.resolveCategory(it, courseSubjectMap)
+                            CourseSubjectClassifier.resolveCategory(it, courseSubjectMap, courseSubjectManualKeys)
+                        },
+                        resolvedSubjectDetail = inspectingCourse?.let {
+                            CourseSubjectClassifier.resolveDetailed(it, courseSubjectMap, courseSubjectManualKeys)
+                        },
+                        availableSubjects = availableCourseSubjects,
+                        onUpdateSubjectCategory = { targetCourse, newSubject ->
+                            scope.launch {
+                                courseBackgroundRepo.updateSubjectCategory(targetCourse, newSubject)
+                                Toast.makeText(context, "已将科目修改为「$newSubject」", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onResetSubjectCategory = { targetCourse ->
+                            scope.launch {
+                                courseBackgroundRepo.resetSubjectCategoryToAuto(targetCourse)
+                                    .onSuccess { restored ->
+                                        Toast.makeText(context, "已恢复自动识别科目「$restored」", Toast.LENGTH_SHORT).show()
+                                    }
+                            }
                         },
                         linkedFiles = linkedFilesForInspecting,
                         imageLoader = homeworkViewModel.imageLoader,
@@ -736,6 +784,19 @@ fun LiquidGlassScaffold(
                         onDismiss = { showReminderSheet = false }
                     )
 
+                    // TIER 3A4b2: Homework & Exam Deadline Reminder Half-Sheet (above Dock)
+                    DeadlineReminderSheet(
+                        show = showDeadlineReminderSheet,
+                        config = deadlineReminderConfig,
+                        lastSummary = deadlineReminderSummary,
+                        onSaveConfig = { updatedCfg ->
+                            scope.launch {
+                                DeadlineReminderScheduler.saveConfigAndReschedule(context, updatedCfg)
+                            }
+                        },
+                        onDismiss = { showDeadlineReminderSheet = false }
+                    )
+
                     // TIER 3A4c: Android System Calendar Export & Exact Delete Half-Sheet (above Dock)
                     SystemCalendarSheet(
                         show = showSystemCalendarSheet,
@@ -807,7 +868,12 @@ fun LiquidGlassScaffold(
                         }
                     )
 
-                    // TIER 3E: GitHub Update Details, Changelog & Download Half-Sheet (strictly above Liquid Glass Dock)
+                    // TIER 3E: Update Strong Modal Prompt + Details/Download Half-Sheet (strictly above Dock)
+                    UpdateStrongPromptDialog(
+                        screenState = updateScreenState,
+                        onUpdateNow = { updateViewModel.startUpdateFromStrongPrompt() },
+                        onDismiss = { updateViewModel.dismissStrongUpdatePrompt() }
+                    )
                     UpdateDialog(
                         screenState = updateScreenState,
                         onDismiss = { updateViewModel.dismissUpdateSheet() },

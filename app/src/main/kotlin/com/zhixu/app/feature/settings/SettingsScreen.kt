@@ -1,5 +1,10 @@
 package com.zhixu.app.feature.settings
 
+import android.Manifest
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Alarm
+import androidx.compose.material.icons.rounded.AssignmentLate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.BlurLinear
@@ -35,6 +41,7 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Timer
@@ -61,6 +68,11 @@ import com.zhixu.app.core.ThemeMode
 import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.data.hitokoto.HitokotoTransitionStyle
 import com.zhixu.app.data.homework.CourseReminderConfigEntity
+import com.zhixu.app.data.homework.reminder.DeadlineReminderConfig
+import com.zhixu.app.data.homework.reminder.DeadlineReminderPolicy
+import com.zhixu.app.data.homework.reminder.DeadlineReminderScheduler
+import com.zhixu.app.data.homework.reminder.DeadlineReminderStore
+import com.zhixu.app.data.homework.reminder.DeadlineReminderSummary
 import com.zhixu.app.data.schedule.ZxPortalApiClient
 import com.zhixu.app.data.schedule.maintenance.CredentialHealthState
 import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceConfig
@@ -68,6 +80,8 @@ import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenancePolicy
 import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceSnapshot
 import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyle
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyleStore
 import com.zhixu.app.feature.homework.widget.HomeworkWidgetSettings
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggSettings
 import com.zhixu.app.feature.schedule.model.ScheduleSchoolSource
@@ -138,6 +152,10 @@ fun SettingsScreen(
     reminderConfig: CourseReminderConfigEntity = CourseReminderConfigEntity(),
     onReminderToggleChange: (Boolean) -> Unit = {},
     onOpenReminderSheet: () -> Unit = {},
+    deadlineReminderConfig: DeadlineReminderConfig = DeadlineReminderConfig(),
+    deadlineReminderSummary: DeadlineReminderSummary? = null,
+    onDeadlineReminderToggleChange: (Boolean) -> Unit = {},
+    onOpenDeadlineReminderSheet: () -> Unit = {},
     exportedCalendarCount: Int = 0,
     lastCalendarExportMillis: Long = 0L,
     onOpenSystemCalendarSheet: () -> Unit = {},
@@ -175,23 +193,34 @@ fun SettingsScreen(
     val hideEmptyWeekendInWidget by ScheduleWidgetSettings.hideEmptyWeekendState.collectAsState()
     remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
     val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
+    remember(context) { HomeworkCardStyleStore.ensureInitialized(context) }
+    val homeworkCardStyle by HomeworkCardStyleStore.styleState.collectAsState()
+    remember(context) { DeadlineReminderStore.ensureLoaded(context) }
+    val deadlineNotifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(context, "未授予通知权限，截止提醒可能无法显示，请在提醒设置中授权", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val themeModeEntries = ThemeMode.entries
     val viewModeEntries = ScheduleViewMode.entries
+    val homeworkCardStyleEntries = HomeworkCardStyle.entries
     val schoolSourceEntries = ScheduleSchoolSource.entries
     val syncMonthOptions = listOf(1, 3, 5, 7, 9, 12)
     val syncMonthLabels = listOf(
-        "仅当前月（1 个月）",
-        "前后各 1 月（共 3 个月）",
-        "前后各 2 月（共 5 个月，默认）",
-        "前后各 3 月（共 7 个月）",
-        "前后各 4 月（共 9 个月）",
-        "全年范围（共 12 个月）"
+        "1 个月",
+        "3 个月",
+        "5 个月（默认）",
+        "7 个月",
+        "9 个月",
+        "12 个月"
     )
     val selectedSyncMonthIndex = syncMonthOptions.indexOf(syncMonthCount)
         .takeIf { it >= 0 }
         ?: syncMonthOptions.indexOf(ZxPortalApiClient.DEFAULT_SYNC_MONTH_COUNT)
-    val subtitleText = "主题、课表与 Dock 光学配置"
+    val subtitleText = "外观、课表与提醒"
 
     ProgressivePageScaffold(
         title = "设置",
@@ -208,14 +237,14 @@ fun SettingsScreen(
                 top = topBarInset,
                 bottom = dockBottomPadding
             ),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item(key = "settings_large_title_spacer") {
                 Spacer(modifier = Modifier.height(CollapsingTitleDefaults.LargeTitleSlotHeight))
             }
             item(key = "theme_section_title") {
                 SmallTitle(
-                    text = "外观与主题（MIUIX）",
+                    text = "外观与课表",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -224,7 +253,6 @@ fun SettingsScreen(
                 Card(modifier = Modifier.fillMaxWidth()) {
                     LiquidDropdownPreference(
                         title = "深浅色模式",
-                        summary = "切换浅色、深色或跟随系统",
                         items = themeModeEntries.map { it.label },
                         selectedIndex = themeModeEntries.indexOf(appState.themeMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -241,8 +269,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "Monet 动态取色",
-                        summary = "跟随系统壁纸动态配色",
+                        title = "动态取色",
+                        summary = "跟随壁纸配色",
                         checked = appState.useMonetColor,
                         onCheckedChange = { appState.useMonetColor = it },
                         startAction = {
@@ -256,8 +284,7 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
-                        title = "课表默认展示模式",
-                        summary = "默认打开传统课表或日历周视图",
+                        title = "默认课表视图",
                         items = viewModeEntries.map { it.label },
                         selectedIndex = viewModeEntries.indexOf(appState.scheduleViewMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -273,9 +300,27 @@ fun SettingsScreen(
                         }
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    LiquidDropdownPreference(
+                        title = "作业卡片风格",
+                        items = homeworkCardStyleEntries.map { it.label },
+                        selectedIndex = homeworkCardStyleEntries.indexOf(homeworkCardStyle).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            val chosen = homeworkCardStyleEntries.getOrElse(idx) { HomeworkCardStyle.DEFAULT }
+                            HomeworkCardStyleStore.setStyle(context, chosen)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Style,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "课程表彩蛋",
-                        summary = "空白时段随机出现永雏塔菲与奶娃",
+                        title = "课表彩蛋",
+                        summary = "空白时段随机角色",
                         checked = easterEggPrefs.enabled,
                         onCheckedChange = { enabled ->
                             ScheduleEasterEggSettings.setEnabled(context, enabled)
@@ -291,8 +336,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
-                        title = "课表获取方式",
-                        summary = "${activeSchoolSource.shortName} · 切换保留已有课程",
+                        title = "课表来源",
+                        summary = "切换保留现有课程",
                         items = schoolSourceEntries.map { it.displayName },
                         selectedIndex = schoolSourceEntries.indexOf(activeSchoolSource).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -311,12 +356,12 @@ fun SettingsScreen(
                     if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         val cxSummary = when {
-                            !chaoxingSyncState.isLoggedIn -> "未登录 · 点击登录并同步课表"
-                            chaoxingSyncState.totalSyncedCourses > 0 -> "已登录 · 已同步 ${chaoxingSyncState.totalSyncedCourses} 节课程"
-                            else -> "已登录 · 点击同步整学期课表"
+                            !chaoxingSyncState.isLoggedIn -> "未登录"
+                            chaoxingSyncState.totalSyncedCourses > 0 -> "已同步 ${chaoxingSyncState.totalSyncedCourses} 节课"
+                            else -> "已登录 · 待同步"
                         }
                         ArrowPreference(
-                            title = "学习通课表同步",
+                            title = "学习通课表",
                             summary = cxSummary,
                             startAction = {
                                 Icon(
@@ -332,7 +377,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
                         title = "当前教学周",
-                        summary = "第 $baseTeachingWeek 周 · 点击调整教学周",
+                        summary = "第 $baseTeachingWeek 周",
                         startAction = {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.EventNote,
@@ -345,11 +390,11 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "课程时间配置",
+                        title = "节次时间",
                         summary = buildString {
-                            append("${activeSchoolSource.shortName} · ${timeConfig.sectionCount} 节")
+                            append("${timeConfig.sectionCount} 节")
                             if (hasPendingTimeConfigUpdate) {
-                                append(" · 有新时间表")
+                                append(" · 有更新")
                             } else {
                                 activeTimeConfigSnapshot?.let { append(" · ${it.origin.label}") }
                             }
@@ -366,13 +411,11 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
-                        title = "课表同步抓取范围",
-                        summary = if (activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB) {
-                            "仅门户模式生效，学习通按整学期同步"
-                        } else if (syncRangeSummary.isNotBlank()) {
-                            "$syncRangeSummary（下次同步生效）"
-                        } else {
-                            "前后各 2 个月（共 5 个月）"
+                        title = "同步范围",
+                        summary = when {
+                            activeSchoolSource == ScheduleSchoolSource.CHAOXING_KB -> "仅门户模式生效"
+                            syncRangeSummary.isNotBlank() -> syncRangeSummary
+                            else -> null
                         },
                         items = syncMonthLabels,
                         selectedIndex = selectedSyncMonthIndex,
@@ -394,7 +437,7 @@ fun SettingsScreen(
 
             item(key = "background_maintenance_section_title") {
                 SmallTitle(
-                    text = "后台同步与凭证维护",
+                    text = "后台同步",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -418,20 +461,20 @@ fun SettingsScreen(
 
                 val lastSyncStr = ScheduleMaintenancePolicy.formatTimestamp(maintenanceState.lastSyncAtMillis)
                 val nextSyncStr = when {
-                    !maintenanceState.config.autoSyncEnabled -> "已关闭"
-                    maintenanceState.config.pausedDueToExpiry -> "已暂停（待重新授权）"
+                    !maintenanceState.config.autoSyncEnabled -> null
+                    maintenanceState.config.pausedDueToExpiry -> "已暂停"
                     maintenanceState.nextScheduledAtMillis > 0L ->
                         ScheduleMaintenancePolicy.formatTimestamp(maintenanceState.nextScheduledAtMillis)
-                    else -> "等待系统调度"
+                    else -> null
                 }
 
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
-                        title = "后台自动同步",
+                        title = "自动同步",
                         summary = when {
-                            !maintenanceState.config.autoSyncEnabled -> "已关闭 · 不影响手动刷新与正常使用"
-                            maintenanceState.config.pausedDueToExpiry -> "凭证已过期，恢复授权后自动继续"
-                            else -> "默认每 ${maintenanceState.config.effectiveIntervalHours} 小时在联网低耗条件下维护凭证并同步课表"
+                            !maintenanceState.config.autoSyncEnabled -> null
+                            maintenanceState.config.pausedDueToExpiry -> "凭证过期已暂停"
+                            else -> "每 ${maintenanceState.config.effectiveIntervalHours} 小时维护凭证与课表"
                         },
                         checked = maintenanceState.config.autoSyncEnabled,
                         onCheckedChange = onSetBackgroundAutoSyncEnabled,
@@ -447,11 +490,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
                         title = "同步间隔",
-                        summary = if (maintenanceState.config.autoSyncEnabled) {
-                            "实际执行时间由系统 WorkManager 调度决定"
-                        } else {
-                            "开启后台自动同步后生效"
-                        },
+                        summary = if (maintenanceState.config.autoSyncEnabled) null else "需先开启自动同步",
                         items = intervalLabels,
                         selectedIndex = selectedIntervalIdx,
                         enabled = maintenanceState.config.autoSyncEnabled,
@@ -496,9 +535,15 @@ fun SettingsScreen(
                         onClick = onOpenCredentialRecovery
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val syncStatusSummary = buildString {
+                        append("上次 $lastSyncStr · ${maintenanceState.lastSyncOutcome.label}")
+                        if (nextSyncStr != null) {
+                            append(" · 下次 $nextSyncStr")
+                        }
+                    }
                     ArrowPreference(
-                        title = "立即同步与检查",
-                        summary = "最近：$lastSyncStr（${maintenanceState.lastSyncOutcome.label}）· 下次：$nextSyncStr",
+                        title = "立即同步",
+                        summary = syncStatusSummary,
                         enabled = !maintenanceState.isRunning,
                         startAction = {
                             Icon(
@@ -529,15 +574,6 @@ fun SettingsScreen(
                                         softWrap = false
                                     )
                                 }
-                            } else {
-                                Text(
-                                    text = "立即同步",
-                                    style = MiuixTheme.textStyles.footnote1,
-                                    color = MiuixTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(end = 4.dp)
-                                )
                             }
                         },
                         onClick = onTriggerImmediateMaintenanceSync
@@ -547,7 +583,7 @@ fun SettingsScreen(
 
             item(key = "schedule_extensions_section_title") {
                 SmallTitle(
-                    text = "提醒、日历与桌面组件",
+                    text = "提醒与组件",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -555,12 +591,8 @@ fun SettingsScreen(
             item(key = "schedule_extensions_card") {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
-                        title = "课前上课提醒",
-                        summary = if (reminderConfig.enabled) {
-                            "已开启 · 课前 ${reminderConfig.leadMinutes} 分钟提醒"
-                        } else {
-                            "上课前按节次时间准时通知"
-                        },
+                        title = "上课提醒",
+                        summary = if (reminderConfig.enabled) "提前 ${reminderConfig.leadMinutes} 分钟" else null,
                         checked = reminderConfig.enabled,
                         onCheckedChange = onReminderToggleChange,
                         startAction = {
@@ -574,8 +606,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "提醒提前时间与权限",
-                        summary = "提前 ${reminderConfig.leadMinutes} 分钟 · 设置时间与权限",
+                        title = "上课提醒设置",
+                        summary = "提前 ${reminderConfig.leadMinutes} 分钟",
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.Alarm,
@@ -587,6 +619,66 @@ fun SettingsScreen(
                         onClick = onOpenReminderSheet
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    val deadlineSummaryText = when {
+                        !deadlineReminderConfig.enabled -> null
+                        !DeadlineReminderScheduler.hasNotificationPermission(context) -> "缺少通知权限"
+                        else -> buildString {
+                            val parts = buildList {
+                                if (deadlineReminderConfig.homeworkEnabled) {
+                                    add("作业 ${DeadlineReminderPolicy.formatLeadDuration(deadlineReminderConfig.safeHomeworkLeadMinutes)}")
+                                }
+                                if (deadlineReminderConfig.examEnabled) {
+                                    add("考试 ${DeadlineReminderPolicy.formatLeadDuration(deadlineReminderConfig.safeExamLeadMinutes)}")
+                                }
+                            }
+                            append(if (parts.isEmpty()) "未勾选类型" else parts.joinToString(" · "))
+                            val scheduled = deadlineReminderSummary?.scheduledCount ?: 0
+                            if (scheduled > 0) append(" · $scheduled 项")
+                        }
+                    }
+                    SwitchPreference(
+                        title = "截止提醒",
+                        summary = deadlineSummaryText,
+                        checked = deadlineReminderConfig.enabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !DeadlineReminderScheduler.hasNotificationPermission(context)
+                            ) {
+                                deadlineNotifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            onDeadlineReminderToggleChange(enabled)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.AssignmentLate,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                    ArrowPreference(
+                        title = "截止提醒设置",
+                        summary = buildString {
+                            append("作业 ${DeadlineReminderPolicy.formatLeadDuration(deadlineReminderConfig.safeHomeworkLeadMinutes)}")
+                            append(" · 考试 ${DeadlineReminderPolicy.formatLeadDuration(deadlineReminderConfig.safeExamLeadMinutes)}")
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !DeadlineReminderScheduler.canScheduleExactAlarms(context)) {
+                                append(" · 节能")
+                            }
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.Alarm,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        },
+                        onClick = onOpenDeadlineReminderSheet
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     val calendarSummary = if (exportedCalendarCount > 0) {
                         val lastStr = if (lastCalendarExportMillis > 0L) {
                             java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
@@ -595,15 +687,15 @@ fun SettingsScreen(
                             ""
                         }
                         if (lastStr.isNotEmpty()) {
-                            "已写入 $exportedCalendarCount 条 · $lastStr"
+                            "已同步 $exportedCalendarCount 条 · $lastStr"
                         } else {
-                            "已写入 $exportedCalendarCount 条日程 · 支持一键清除"
+                            "已同步 $exportedCalendarCount 条"
                         }
                     } else {
-                        "按教学周批量同步至系统日历"
+                        null
                     }
                     ArrowPreference(
-                        title = "写入系统日历",
+                        title = "同步系统日历",
                         summary = calendarSummary,
                         startAction = {
                             Icon(
@@ -621,8 +713,7 @@ fun SettingsScreen(
                         .takeIf { it >= 0 }
                         ?: overdueOptions.indexOf(HomeworkWidgetSettings.DEFAULT_OVERDUE_WINDOW_DAYS)
                     LiquidDropdownPreference(
-                        title = "作业组件逾期显示",
-                        summary = HomeworkWidgetSettings.summaryLabel(homeworkOverdueDays),
+                        title = "作业组件逾期",
                         items = overdueOptions.map { HomeworkWidgetSettings.optionLabel(it) },
                         selectedIndex = selectedOverdueIndex,
                         onSelectedIndexChange = { idx ->
@@ -645,8 +736,7 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     val scrimModeEntries = WidgetTextScrimMode.entries
                     LiquidDropdownPreference(
-                        title = "课表组件文字遮罩",
-                        summary = scheduleWidgetScrimMode.summary,
+                        title = "课表组件遮罩",
                         items = scrimModeEntries.map { it.label },
                         selectedIndex = scrimModeEntries.indexOf(scheduleWidgetScrimMode).coerceAtLeast(0),
                         onSelectedIndexChange = { idx ->
@@ -668,8 +758,7 @@ fun SettingsScreen(
                     if (scheduleWidgetScrimMode == WidgetTextScrimMode.PROGRESSIVE_BLUR) {
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         SliderPreference(
-                            title = "渐进模糊遮罩宽度",
-                            summary = "调节背景左侧高斯模糊向右延伸的覆盖范围",
+                            title = "模糊遮罩宽度",
                             value = scheduleWidgetBlurWidth,
                             onValueChange = { raw ->
                                 val snapped = (raw * 100f).roundToInt() / 100f
@@ -686,8 +775,8 @@ fun SettingsScreen(
                     }
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "无课时隐藏周末",
-                        summary = "课表页面与桌面小组件按当前显示周自动隐藏无课周六或周日",
+                        title = "隐藏无课周末",
+                        summary = "课表与小组件生效",
                         checked = hideEmptyWeekendInWidget,
                         onCheckedChange = { enabled ->
                             ScheduleWidgetSettings.setHideEmptyWeekendEnabled(context, enabled)
@@ -708,7 +797,7 @@ fun SettingsScreen(
 
             item(key = "hitokoto_section_title") {
                 SmallTitle(
-                    text = "动态一言（Hitokoto）",
+                    text = "动态一言",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -716,8 +805,8 @@ fun SettingsScreen(
             item(key = "hitokoto_settings_card") {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
-                        title = "启用动态一言",
-                        summary = "顶栏显示一言，点击切换下一条",
+                        title = "显示一言",
+                        summary = "顶栏展示，点击切换",
                         checked = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoMasterChange,
                         startAction = {
@@ -731,8 +820,7 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "文字随机漂浮",
-                        summary = if (hitokotoSettings.enabled) "字符轻缓浮动，关闭后静止" else "需先开启「启用动态一言」",
+                        title = "文字漂浮",
                         checked = hitokotoSettings.floatingEnabled,
                         enabled = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoFloatingChange,
@@ -758,13 +846,6 @@ fun SettingsScreen(
                     }
                     LiquidDropdownPreference(
                         title = "切换动效",
-                        summary = if (!hitokotoSettings.enabled) {
-                            "需先开启「启用动态一言」"
-                        } else when (selectedTransitionIndex) {
-                            0 -> "水波沉浮切换，柔和自然"
-                            1 -> "逐字随机倾落消散，模糊重组浮现"
-                            else -> "简洁淡入淡出，无附加特效"
-                        },
                         items = transitionLabels,
                         selectedIndex = selectedTransitionIndex,
                         enabled = hitokotoSettings.enabled,
@@ -786,8 +867,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "空闲标题替换",
-                        summary = if (hitokotoSettings.enabled) "静置 10 秒后居中放大展示" else "需先开启「启用动态一言」",
+                        title = "空闲居中展示",
+                        summary = if (hitokotoSettings.enabled) "静置 10 秒触发" else null,
                         checked = hitokotoSettings.idleTitleTakeoverEnabled,
                         enabled = hitokotoSettings.enabled,
                         onCheckedChange = onHitokotoIdleTakeoverChange,
@@ -802,13 +883,11 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SwitchPreference(
-                        title = "自动更新语句",
-                        summary = if (!hitokotoSettings.enabled) {
-                            "需先开启「启用动态一言」"
-                        } else if (hitokotoSettings.autoRefreshEnabled) {
-                            "每 ${hitokotoSettings.formatAutoRefreshInterval()}自动切换（后台暂停）"
+                        title = "自动切换",
+                        summary = if (hitokotoSettings.enabled && hitokotoSettings.autoRefreshEnabled) {
+                            "每 ${hitokotoSettings.formatAutoRefreshInterval()}"
                         } else {
-                            "关闭后仅手动点击切换"
+                            null
                         },
                         checked = hitokotoSettings.autoRefreshEnabled,
                         enabled = hitokotoSettings.enabled,
@@ -824,12 +903,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "自动更新间隔",
-                        summary = if (hitokotoSettings.effectiveAutoRefresh) {
-                            "每 ${hitokotoSettings.formatAutoRefreshInterval()} · 点击修改"
-                        } else {
-                            "${hitokotoSettings.formatAutoRefreshInterval()} · 需先开启自动更新"
-                        },
+                        title = "切换间隔",
+                        summary = hitokotoSettings.formatAutoRefreshInterval(),
                         enabled = hitokotoSettings.effectiveAutoRefresh,
                         startAction = {
                             Icon(
@@ -846,7 +921,7 @@ fun SettingsScreen(
 
             item(key = "dock_section_title") {
                 SmallTitle(
-                    text = "底部 Dock 液态玻璃光学参数（Backdrop）",
+                    text = "Dock 光学",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -854,8 +929,7 @@ fun SettingsScreen(
             item(key = "dock_optics_card") {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     SwitchPreference(
-                        title = "指示器边缘光谱色散",
-                        summary = "切换 Dock 时启用光谱色散",
+                        title = "光谱色散",
                         checked = appState.chromaticAberrationEnabled,
                         onCheckedChange = { appState.chromaticAberrationEnabled = it },
                         startAction = {
@@ -869,8 +943,7 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SliderPreference(
-                        title = "Dock 透镜折射强度",
-                        summary = "调节玻璃边缘折射强度",
+                        title = "透镜折射",
                         value = appState.refractionScale,
                         onValueChange = { appState.refractionScale = it },
                         valueRange = 0.25f..1.6f,
@@ -878,8 +951,7 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     SliderPreference(
-                        title = "Dock 背景高斯模糊",
-                        summary = "调节玻璃背景模糊半径",
+                        title = "背景模糊",
                         value = appState.blurScale,
                         onValueChange = { appState.blurScale = it },
                         valueRange = 0.2f..1.8f,
@@ -890,7 +962,7 @@ fun SettingsScreen(
 
             item(key = "about_section_title") {
                 SmallTitle(
-                    text = "关于知序 · 版本与更新",
+                    text = "关于与更新",
                     insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                 )
             }
@@ -910,7 +982,7 @@ fun SettingsScreen(
 
                 Card(modifier = Modifier.fillMaxWidth()) {
                     ArrowPreference(
-                        title = "知序 ZHIXU · v${updateState.currentVersionName} (${updateState.currentVersionCode})",
+                        title = "版本 v${updateState.currentVersionName}",
                         summary = if (updateState.lastCheckedAt > 0L) "$statusLabel · $lastCheckLabel" else statusLabel,
                         enabled = !isChecking,
                         startAction = {
@@ -961,7 +1033,6 @@ fun SettingsScreen(
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
                         title = "更新渠道",
-                        summary = "当前：${currentChannel.displayName}",
                         items = channelLabels,
                         selectedIndex = updateChannels.indexOf(currentChannel).coerceAtLeast(0),
                         enabled = !isChecking && !isTransferBusy,
@@ -981,7 +1052,7 @@ fun SettingsScreen(
 
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "打开仓库",
+                        title = "项目仓库",
                         summary = currentChannel.repoPageUrl.removePrefix("https://"),
                         startAction = {
                             Icon(
@@ -996,8 +1067,7 @@ fun SettingsScreen(
 
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "恢复默认光学参数",
-                        summary = "折射与模糊恢复为 100%",
+                        title = "重置光学参数",
                         startAction = {
                             Icon(
                                 imageVector = Icons.Rounded.RestartAlt,
@@ -1014,8 +1084,8 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     ArrowPreference(
-                        title = "关于混合 UI 架构",
-                        summary = "Liquid Glass Dock + MIUIX 0.9.4",
+                        title = "关于知序",
+                        summary = "v${updateState.currentVersionName} (${updateState.currentVersionCode})",
                         holdDownState = showAboutDialog,
                         startAction = {
                             Icon(

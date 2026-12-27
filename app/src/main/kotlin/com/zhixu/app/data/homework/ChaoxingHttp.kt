@@ -7,6 +7,8 @@ package com.zhixu.app.data.homework
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -45,7 +47,6 @@ class ChaoxingHttp(
             .header("User-Agent", if (mobileUa) MOBILE_UA else DESKTOP_UA)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
-            .header("Accept-Encoding", "identity")
             .header("Referer", referer)
         if (cookie.isNotEmpty() && ChaoxingCookieVault.isAllowedCookieTarget(url)) {
             builder.header("Cookie", cookie)
@@ -159,23 +160,31 @@ class ChaoxingHttp(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .callTimeout(40, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .addNetworkInterceptor { chain ->
-                val req = chain.request()
-                val sanitized = if (req.header("Cookie") != null &&
-                    !ChaoxingCookieVault.isAllowedCookieTarget(req.url.toString())
-                ) {
-                    req.newBuilder().removeHeader("Cookie").build()
-                } else {
-                    req
-                }
-                chain.proceed(sanitized)
+        fun defaultClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 6
             }
-            .build()
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(32, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .addNetworkInterceptor { chain ->
+                    val req = chain.request()
+                    val sanitized = if (req.header("Cookie") != null &&
+                        !ChaoxingCookieVault.isAllowedCookieTarget(req.url.toString())
+                    ) {
+                        req.newBuilder().removeHeader("Cookie").build()
+                    } else {
+                        req
+                    }
+                    chain.proceed(sanitized)
+                }
+                .build()
+        }
     }
 }

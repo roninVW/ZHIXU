@@ -95,6 +95,7 @@ fun ScheduleScreen(
     authStatus: AuthStatus,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
     subjectCategories: Map<String, String> = emptyMap(),
+    manualSubjectOverrideKeys: Set<String> = emptySet(),
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isAppForeground: Boolean = true,
     onOpenAuthSheet: () -> Unit,
@@ -184,6 +185,7 @@ fun ScheduleScreen(
 
     var showMoreMenu by remember { mutableStateOf(false) }
     var showTeacherOnCards by rememberSaveable { mutableStateOf(false) }
+    var selectedSubjectFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
     val titleText = ScheduleDateUtils.formatMonthYear(weekDays)
     val subtitleText = ScheduleDateUtils.formatWeekRange(weekDays)
@@ -398,6 +400,9 @@ fun ScheduleScreen(
                     hideEmptyWeekend = hideEmptyWeekend,
                     courseBackgrounds = courseBackgrounds,
                     subjectCategories = subjectCategories,
+                    manualSubjectOverrideKeys = manualSubjectOverrideKeys,
+                    selectedSubjectFilter = selectedSubjectFilter,
+                    onSelectSubjectFilter = { selectedSubjectFilter = it },
                     backgroundTransitionEvent = backgroundTransitionEvent,
                     isPageVisible = isScheduleActive && isAppForeground,
                     easterEggPrefs = easterEggPrefs,
@@ -429,6 +434,9 @@ fun ScheduleScreen(
                     hideEmptyWeekend = hideEmptyWeekend,
                     courseBackgrounds = courseBackgrounds,
                     subjectCategories = subjectCategories,
+                    manualSubjectOverrideKeys = manualSubjectOverrideKeys,
+                    selectedSubjectFilter = selectedSubjectFilter,
+                    onSelectSubjectFilter = { selectedSubjectFilter = it },
                     backgroundTransitionEvent = backgroundTransitionEvent,
                     isPageVisible = isScheduleActive && isAppForeground,
                     easterEggPrefs = easterEggPrefs,

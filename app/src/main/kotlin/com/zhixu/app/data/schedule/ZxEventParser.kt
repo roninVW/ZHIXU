@@ -178,7 +178,10 @@ object ZxEventParser {
         timeConfig: ScheduleTimeConfigState,
         sourceMonthKey: String?
     ): CourseItem? {
-        val title = firstNonBlank(obj, "title", "Title", "name", "Name", "subject", "Subject", "courseName", "CourseName")
+        val primaryTitle = firstNonBlank(obj, "title", "Title", "name", "Name", "courseName", "CourseName")
+        val titleFromSubjectFallback = primaryTitle == null
+        val title = primaryTitle
+            ?: firstNonBlank(obj, "subject", "Subject")
             ?: return null
 
         val rawEventId = firstNonBlank(obj, "eventId", "EventId", "id", "Id", "ID", "schId", "SchId")
@@ -262,7 +265,11 @@ object ZxEventParser {
             else -> abs(title.hashCode()) % CoursePalette.swatchNames.size
         }
         val tagLabel = rawTypeName.ifBlank { eventType.defaultLabel }
-        val remoteSubjectHint = CourseSubjectClassifier.extractRemoteSubjectHint(obj)
+        val remoteSubjectHint = CourseSubjectClassifier.extractRemoteSubjectHint(
+            obj = obj,
+            notes = notes,
+            excludeSameAsTitle = if (titleFromSubjectFallback) title else null
+        )
         val resolvedSubjectCategory = CourseSubjectClassifier.classifyCourse(
             title = title,
             explicitRemoteSubject = remoteSubjectHint,

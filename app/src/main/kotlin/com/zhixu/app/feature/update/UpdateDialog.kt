@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -46,11 +47,108 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+
+/**
+ * Prominent MIUIX modal alert dialog shown immediately whenever an available update is detected
+ * (startup cached update, background auto-check, or manual check).
+ */
+@Composable
+fun UpdateStrongPromptDialog(
+    screenState: UpdateScreenState,
+    onUpdateNow: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val update = screenState.cachedAvailableUpdate
+    val show = screenState.showStrongUpdatePrompt && update != null
+    val sizeText = update?.apkAsset?.size
+        ?.takeIf { it > 0L }
+        ?.let { ChaoxingDetailParser.formatFileSize(it) }
+    val summaryLine = update?.let { pkg ->
+        buildList {
+            add("v${screenState.currentVersionName} → v${pkg.metadata.versionName}")
+            add(pkg.channel.displayName)
+            if (sizeText != null) add(sizeText)
+        }.joinToString(" · ")
+    }
+
+    OverlayDialog(
+        title = update?.let { "发现新版本 v${it.metadata.versionName}" } ?: "发现新版本",
+        summary = summaryLine,
+        show = show,
+        onDismissRequest = onDismiss
+    ) {
+        if (update != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (update.isMandatory) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MiuixTheme.colorScheme.error.copy(alpha = 0.12f))
+                            .border(
+                                0.75.dp,
+                                MiuixTheme.colorScheme.error.copy(alpha = 0.35f),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NewReleases,
+                            contentDescription = null,
+                            tint = MiuixTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (update.belowMinSupported) "当前版本低于最低支持版本，请尽快升级" else "包含重要修复，建议立即升级",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 210.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MiuixTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f))
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    MarkdownReleaseNotes(
+                        markdown = update.release.body.ifBlank { "本次更新暂无详细说明。" }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TextButton(
+                        text = "暂不更新",
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        text = "立即更新",
+                        colors = ButtonDefaults.textButtonColorsPrimary(),
+                        onClick = onUpdateNow,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
 
 /**
  * MIUIX-styled Update Details, Changelog & Download Half-Sheet built directly on the project's

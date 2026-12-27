@@ -19,13 +19,13 @@ enum class WidgetTextScrimMode(
 ) {
     GRADIENT_ALPHA(
         wire = "gradient_alpha",
-        label = "渐变透明度遮罩",
-        summary = "背景从左向右平滑降低透明度，右侧清晰展示图片"
+        label = "渐变透明",
+        summary = "左侧文字区渐隐遮罩"
     ),
     PROGRESSIVE_BLUR(
         wire = "progressive_blur",
-        label = "渐进式高斯模糊遮罩",
-        summary = "仅模糊背景左侧文字区，向右平滑恢复清晰"
+        label = "渐进模糊",
+        summary = "左侧文字区渐进高斯模糊"
     );
 
     companion object {

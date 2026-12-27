@@ -39,8 +39,15 @@ import com.zhixu.app.data.homework.SubjectClassifier
 import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.data.homework.normalizeCourseLinkKey
+import com.zhixu.app.data.homework.reminder.DeadlineReminderScheduler
 import com.zhixu.app.data.homework.toDomain
 import com.zhixu.app.data.homework.toEntity
+import com.zhixu.app.feature.homework.geometric.HomeworkAnimationQueue
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyle
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyleStore
+import com.zhixu.app.feature.homework.geometric.HomeworkRefreshController
+import com.zhixu.app.feature.homework.geometric.HomeworkRefreshState
+import com.zhixu.app.feature.homework.geometric.QueuedStatusTransition
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -196,6 +203,15 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
     private val _downloadStates = MutableStateFlow<Map<String, AttachmentDownloadProgress>>(emptyMap())
     val downloadStates: StateFlow<Map<String, AttachmentDownloadProgress>> = _downloadStates.asStateFlow()
 
+    val animationQueue = HomeworkAnimationQueue()
+    val refreshController = HomeworkRefreshController(viewModelScope, animationQueue)
+    val refreshState: StateFlow<HomeworkRefreshState> = refreshController.state
+    val activeStatusTransitions: StateFlow<Map<String, QueuedStatusTransition>> = animationQueue.activeTransitions
+    val pinnedTransitionTaskKeys: StateFlow<Set<String>> = animationQueue.pinnedTaskKeys
+
+    @Volatile
+    private var latestVisibleTaskKeysOrder: List<String> = emptyList()
+
     // Deduplicates concurrent per-task detail fetches cleanly
     private val inflightDetails = ConcurrentHashMap<String, Deferred<Unit>>()
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
@@ -228,20 +244,39 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    fun syncNow() = syncWithScope(HomeworkSyncScope.ALL)
+    fun updateVisibleTaskKeysOrder(orderedKeys: List<String>) {
+        latestVisibleTaskKeysOrder = orderedKeys
+    }
 
-    fun syncWorksNow() = syncWithScope(HomeworkSyncScope.WORKS_ONLY)
+    fun onStatusTransitionFinished(taskKey: String, eventId: Long) {
+        animationQueue.markCompleted(taskKey, eventId)
+    }
 
-    fun syncExamsNow() = syncWithScope(HomeworkSyncScope.EXAMS_ONLY)
+    fun cancelStatusTransitions() {
+        animationQueue.cancelAll()
+    }
 
-    private fun syncWithScope(scope: HomeworkSyncScope) {
-        val cur = _uiState.value
-        val alreadyBusy = when (scope) {
-            HomeworkSyncScope.ALL -> cur.syncingWorks || cur.syncingExams
-            HomeworkSyncScope.WORKS_ONLY -> cur.syncingWorks
-            HomeworkSyncScope.EXAMS_ONLY -> cur.syncingExams
+    fun syncNow() = syncWithScope(HomeworkSyncScope.ALL, fromPullToRefresh = false)
+
+    fun syncWorksNow() = syncWithScope(HomeworkSyncScope.WORKS_ONLY, fromPullToRefresh = false)
+
+    fun syncExamsNow() = syncWithScope(HomeworkSyncScope.EXAMS_ONLY, fromPullToRefresh = false)
+
+    /**
+     * Pull-to-refresh entry point for the Homework screen.
+     * Refreshes the currently active tab (作业 -> WORKS_ONLY, 考试 -> EXAMS_ONLY) for fast turnaround,
+     * coalesces duplicate pulls, and triggers geometric status transition animations on verified diffs.
+     */
+    fun pullToRefreshActiveTab() {
+        val targetScope = if (_uiState.value.selectedTypeTab == 1) {
+            HomeworkSyncScope.EXAMS_ONLY
+        } else {
+            HomeworkSyncScope.WORKS_ONLY
         }
-        if (alreadyBusy) return
+        syncWithScope(targetScope, fromPullToRefresh = true)
+    }
+
+    private fun syncWithScope(scope: HomeworkSyncScope, fromPullToRefresh: Boolean = false) {
         if (!vault.hasCookie()) {
             _uiState.value = _uiState.value.copy(
                 needLogin = true,
@@ -254,42 +289,63 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
         val trackExams = scope == HomeworkSyncScope.ALL || scope == HomeworkSyncScope.EXAMS_ONLY
 
         viewModelScope.launch {
-            _uiState.value = _uiState.value.copy(
-                syncing = true,
-                syncingWorks = if (trackWorks) true else _uiState.value.syncingWorks,
-                syncingExams = if (trackExams) true else _uiState.value.syncingExams,
-                syncStep = when (scope) {
-                    HomeworkSyncScope.EXAMS_ONLY -> "正在同步学习通考试…"
-                    HomeworkSyncScope.WORKS_ONLY -> "正在同步学习通作业…"
-                    HomeworkSyncScope.ALL -> "正在连接学习通…"
+            val result = refreshController.refresh(
+                syncScope = scope,
+                fromPullToRefresh = fromPullToRefresh,
+                orderedVisibleKeysProvider = {
+                    if (HomeworkCardStyleStore.getStyle(getApplication()) == HomeworkCardStyle.GEOMETRIC) {
+                        latestVisibleTaskKeysOrder
+                    } else {
+                        emptyList()
+                    }
                 },
-                statusMessage = "",
-                workSyncError = if (trackWorks) null else _uiState.value.workSyncError,
-                examSyncError = if (trackExams) null else _uiState.value.examSyncError,
-                needLogin = false
-            )
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    syncEngine.sync(
-                        scope = scope,
-                        onProgress = { step ->
-                            _uiState.value = _uiState.value.copy(syncStep = step)
+                executeSync = { effectiveScope ->
+                    val runWorks = effectiveScope == HomeworkSyncScope.ALL || effectiveScope == HomeworkSyncScope.WORKS_ONLY
+                    val runExams = effectiveScope == HomeworkSyncScope.ALL || effectiveScope == HomeworkSyncScope.EXAMS_ONLY
+                    _uiState.value = _uiState.value.copy(
+                        syncing = true,
+                        syncingWorks = if (runWorks) true else _uiState.value.syncingWorks,
+                        syncingExams = if (runExams) true else _uiState.value.syncingExams,
+                        syncStep = when (effectiveScope) {
+                            HomeworkSyncScope.EXAMS_ONLY -> "正在同步学习通考试…"
+                            HomeworkSyncScope.WORKS_ONLY -> "正在同步学习通作业…"
+                            HomeworkSyncScope.ALL -> "正在连接学习通…"
+                        },
+                        statusMessage = "",
+                        workSyncError = if (runWorks) null else _uiState.value.workSyncError,
+                        examSyncError = if (runExams) null else _uiState.value.examSyncError,
+                        needLogin = false
+                    )
+                    val syncOutcome = withContext(Dispatchers.IO) {
+                        runCatching {
+                            syncEngine.sync(
+                                scope = effectiveScope,
+                                onProgress = { step ->
+                                    _uiState.value = _uiState.value.copy(syncStep = step)
+                                }
+                            )
+                        }.getOrElse { err ->
+                            val errMsg = err.message ?: "同步失败，请检查网络连接"
+                            com.zhixu.app.data.homework.HomeworkSyncResult(
+                                courseCount = 0,
+                                taskCount = 0,
+                                workCount = 0,
+                                examCount = 0,
+                                workSyncError = if (runWorks) errMsg else null,
+                                examSyncError = if (runExams) errMsg else null,
+                                authExpired = err is ChaoxingAuthExpiredException,
+                                message = errMsg
+                            )
                         }
-                    )
-                }.getOrElse { err ->
-                    val errMsg = err.message ?: "同步失败，请检查网络连接"
-                    com.zhixu.app.data.homework.HomeworkSyncResult(
-                        courseCount = 0,
-                        taskCount = 0,
-                        workCount = 0,
-                        examCount = 0,
-                        workSyncError = if (trackWorks) errMsg else null,
-                        examSyncError = if (trackExams) errMsg else null,
-                        authExpired = err is ChaoxingAuthExpiredException,
-                        message = errMsg
-                    )
+                    }
+                    // Only pass statusChanges to animationQueue when Geometric style is currently active
+                    if (HomeworkCardStyleStore.getStyle(getApplication()) != HomeworkCardStyle.GEOMETRIC) {
+                        syncOutcome.copy(statusChanges = emptyList())
+                    } else {
+                        syncOutcome
+                    }
                 }
-            }
+            )
             val nextSyncingWorks = if (trackWorks) false else _uiState.value.syncingWorks
             val nextSyncingExams = if (trackExams) false else _uiState.value.syncingExams
             _uiState.value = _uiState.value.copy(
@@ -303,8 +359,11 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                 examSyncError = if (trackExams) result.examSyncError else _uiState.value.examSyncError,
                 lastSyncedAt = if (!result.authExpired && result.courseCount > 0) System.currentTimeMillis() else _uiState.value.lastSyncedAt
             )
-            if (!result.authExpired && (result.courseCount > 0 || result.taskCount > 0)) {
+            if (!result.authExpired && result.hasDataChanged) {
                 ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
+            }
+            if (!result.authExpired) {
+                DeadlineReminderScheduler.rescheduleAsync(getApplication())
             }
         }
     }
@@ -332,10 +391,12 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun logoutChaoxing() {
+        animationQueue.cancelAll()
         viewModelScope.launch(Dispatchers.IO) {
             vault.clear()
             // Clears remote homework cache ONLY — NEVER deletes user's saved files in `local_files`!
             dao.clearAllUserHomeworkData()
+            DeadlineReminderScheduler.rescheduleAll(getApplication(), allowImmediateTrigger = false)
             ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
             _uiState.value = HomeworkBoardUiState(
                 isLoggedIn = false,
@@ -476,6 +537,9 @@ class HomeworkViewModel(application: Application) : AndroidViewModel(application
                     )
                     dao.upsertTasks(listOf(updated))
                     ScheduleWidgetRefreshCoordinator.notifyHomeworkDataChanged(getApplication())
+                    if (updated.dueAt != existing.dueAt) {
+                        DeadlineReminderScheduler.rescheduleAsync(getApplication())
+                    }
                 }
                 if (parsed.questions.isNotEmpty()) {
                     dao.replaceQuestionsIfNonEmpty(taskKey, parsed.questions.map { it.toEntity() })

@@ -255,7 +255,7 @@ fun HomeworkTaskCard(
 
                 Spacer(modifier = Modifier.width(10.dp))
 
-                // Right column: Fluorescent Highlighter MarkBadge + Chaoxing Jump + subtle expand chevron
+                // Right column: Fluorescent Highlighter MarkBadge + subtle expand chevron (Chaoxing jump button removed from card face)
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -267,23 +267,14 @@ fun HomeworkTaskCard(
                         nowMillis = nowMillis,
                         tokens = tokens
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        ChaoxingJumpButton(
-                            tokens = tokens,
-                            onClick = onJumpChaoxing
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.ExpandMore,
-                            contentDescription = if (expanded) "收起详情" else "展开详情",
-                            tint = tokens.muted,
-                            modifier = Modifier
-                                .size(17.dp)
-                                .graphicsLayer { rotationZ = chevronRotation }
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "收起详情" else "展开详情",
+                        tint = tokens.muted,
+                        modifier = Modifier
+                            .size(17.dp)
+                            .graphicsLayer { rotationZ = chevronRotation }
+                    )
                 }
             }
         }
@@ -433,37 +424,6 @@ fun MarkBadge(
     }
 }
 
-@Composable
-private fun ChaoxingJumpButton(
-    tokens: HomeworkBoardTokens,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (tokens.dark) Color(0x0DFFFFFF) else tokens.card.copy(alpha = 0.72f))
-            .border(1.dp, tokens.cardBorderSoft, RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 3.5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = "学习通",
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
-            letterSpacing = 0.2.sp,
-            color = tokens.ink2
-        )
-        Spacer(modifier = Modifier.width(2.5.dp))
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-            contentDescription = "在学习通中打开",
-            tint = tokens.ink2,
-            modifier = Modifier.size(10.dp)
-        )
-    }
-}
-
 /**
  * Compact low-contrast attachment capsule row placed directly on the task card.
  * Displays at most 2 capsules + a `"+N"` overflow capsule so card height stays scannable
@@ -540,7 +500,7 @@ private fun AttachmentCapsuleRow(
 }
 
 @Composable
-private fun HomeworkExpandedDetailPanel(
+internal fun HomeworkExpandedDetailPanel(
     item: HomeworkTaskWithDetails,
     effectiveStatus: TaskStatus,
     loading: Boolean,

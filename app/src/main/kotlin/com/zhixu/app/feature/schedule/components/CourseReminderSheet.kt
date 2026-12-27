@@ -133,8 +133,8 @@ fun CourseReminderSheet(
         ) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 SwitchPreference(
-                    title = "开启课前提醒通知",
-                    summary = "严格按当前课表时间配置计算上课时间，每节课仅提醒一次，点击通知直达课程详情",
+                    title = "开启上课提醒",
+                    summary = "按课表时间单次提醒，点击直达详情",
                     checked = draftEnabled,
                     onCheckedChange = { checked ->
                         draftEnabled = checked

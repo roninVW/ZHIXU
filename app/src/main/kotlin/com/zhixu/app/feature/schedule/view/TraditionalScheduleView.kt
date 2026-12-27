@@ -51,6 +51,7 @@ import com.zhixu.app.data.schedule.background.CourseBlockGifBackdrop
 import com.zhixu.app.data.schedule.background.ResolvedCourseBackground
 import com.zhixu.app.feature.schedule.components.CourseBackgroundTransitionEvent
 import com.zhixu.app.feature.schedule.components.CourseBlockBlurTransitionSurface
+import com.zhixu.app.feature.schedule.components.ScheduleSubjectFilterBar
 import com.zhixu.app.feature.schedule.easteregg.PlushEasterEggButton
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggCharacter
 import com.zhixu.app.feature.schedule.easteregg.ScheduleEasterEggGenerator
@@ -86,6 +87,9 @@ fun TraditionalScheduleView(
     hideEmptyWeekend: Boolean = false,
     courseBackgrounds: Map<String, CourseBlockBackground> = emptyMap(),
     subjectCategories: Map<String, String> = emptyMap(),
+    manualSubjectOverrideKeys: Set<String> = emptySet(),
+    selectedSubjectFilter: String? = null,
+    onSelectSubjectFilter: (String?) -> Unit = {},
     backgroundTransitionEvent: CourseBackgroundTransitionEvent? = null,
     isPageVisible: Boolean = true,
     easterEggPrefs: ScheduleEasterEggPrefs = ScheduleEasterEggPrefs(enabled = false),
@@ -118,7 +122,33 @@ fun TraditionalScheduleView(
         visibleDays = visibleDayNumbers
     )
     val selectedDayInfo = weekDays[(selectedDay - 1).coerceIn(0, 6)]
-    val dayOccurrences = occurrencesByDay[(selectedDay - 1).coerceIn(0, 6)]
+    val allWeekVisibleCourses = remember(visibleDays, occurrencesByDay) {
+        visibleDays.flatMap { day -> occurrencesByDay[day.dayOfWeek - 1].map { it.course } }
+    }
+    val weekSubjectSummary = remember(allWeekVisibleCourses, subjectCategories, manualSubjectOverrideKeys) {
+        CourseSubjectClassifier.summarizeSubjects(
+            courses = allWeekVisibleCourses,
+            persistedOverrides = subjectCategories,
+            manualOverrideKeys = manualSubjectOverrideKeys
+        )
+    }
+    val effectiveSubjectFilter = selectedSubjectFilter?.takeIf { sel ->
+        weekSubjectSummary.any { it.first == sel }
+    }
+    val unfilteredDayOccurrences = occurrencesByDay[(selectedDay - 1).coerceIn(0, 6)]
+    val dayOccurrences = remember(unfilteredDayOccurrences, effectiveSubjectFilter, subjectCategories, manualSubjectOverrideKeys) {
+        if (effectiveSubjectFilter == null) {
+            unfilteredDayOccurrences
+        } else {
+            unfilteredDayOccurrences.filter { occ ->
+                CourseSubjectClassifier.resolveCategory(
+                    occ.course,
+                    subjectCategories,
+                    manualSubjectOverrideKeys
+                ) == effectiveSubjectFilter
+            }
+        }
+    }
     val allDayOccurrences = dayOccurrences.filter { it.renderAsAllDay }
     val timedOccurrences = dayOccurrences.filterNot { it.renderAsAllDay }
     val sectionsSnapshot = timeConfig.sections.toList()
@@ -171,9 +201,27 @@ fun TraditionalScheduleView(
             )
         }
 
+        if (weekSubjectSummary.size >= 2) {
+            item(key = "traditional_subject_filter") {
+                ScheduleSubjectFilterBar(
+                    subjects = weekSubjectSummary,
+                    totalCount = allWeekVisibleCourses.size,
+                    selectedSubject = effectiveSubjectFilter,
+                    onSelectSubject = onSelectSubjectFilter,
+                    isDark = isDark,
+                    contentPadding = PaddingValues(horizontal = 2.dp)
+                )
+            }
+        }
+
         item(key = "traditional_day_header") {
+            val headerText = if (effectiveSubjectFilter != null) {
+                "${selectedDayInfo.month}月${selectedDayInfo.dayOfMonth}日 ${selectedDayInfo.weekdayShort} · 「$effectiveSubjectFilter」${dayOccurrences.size} 项"
+            } else {
+                "${selectedDayInfo.month}月${selectedDayInfo.dayOfMonth}日 ${selectedDayInfo.weekdayShort} · 共 ${dayOccurrences.size} 项安排"
+            }
             SmallTitle(
-                text = "${selectedDayInfo.month}月${selectedDayInfo.dayOfMonth}日 ${selectedDayInfo.weekdayShort} · 共 ${dayOccurrences.size} 项安排",
+                text = headerText,
                 insideMargin = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
             )
         }
@@ -189,24 +237,37 @@ fun TraditionalScheduleView(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (emptyDayEasterEgg != null) {
-                            PlushEasterEggButton(
-                                placement = emptyDayEasterEgg,
-                                isDark = isDark,
-                                onPlaySound = onPlayEasterEggSound,
-                                modifier = Modifier.size(92.dp)
+                        if (effectiveSubjectFilter != null && unfilteredDayOccurrences.isNotEmpty()) {
+                            Text(
+                                text = "${selectedDayInfo.weekdayShort}暂无「$effectiveSubjectFilter」课程",
+                                style = MiuixTheme.textStyles.headline2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            TextButton(
+                                text = "查看全部科目（${unfilteredDayOccurrences.size}）",
+                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                onClick = { onSelectSubjectFilter(null) }
+                            )
+                        } else {
+                            if (emptyDayEasterEgg != null) {
+                                PlushEasterEggButton(
+                                    placement = emptyDayEasterEgg,
+                                    isDark = isDark,
+                                    onPlaySound = onPlayEasterEggSound,
+                                    modifier = Modifier.size(92.dp)
+                                )
+                            }
+                            Text(
+                                text = "${selectedDayInfo.weekdayShort}暂无安排",
+                                style = MiuixTheme.textStyles.headline2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                            TextButton(
+                                text = "添加${selectedDayInfo.weekdayShort}课程",
+                                colors = ButtonDefaults.textButtonColorsPrimary(),
+                                onClick = { onAddCourseForDay(selectedDay) }
                             )
                         }
-                        Text(
-                            text = "${selectedDayInfo.weekdayShort}暂无安排",
-                            style = MiuixTheme.textStyles.headline2,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                        )
-                        TextButton(
-                            text = "添加${selectedDayInfo.weekdayShort}课程",
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
-                            onClick = { onAddCourseForDay(selectedDay) }
-                        )
                     }
                 }
             }
@@ -230,7 +291,11 @@ fun TraditionalScheduleView(
                             courseBackgrounds,
                             subjectCategories
                         ),
-                        subjectCategory = CourseSubjectClassifier.resolveCategory(occurrence.course, subjectCategories),
+                        subjectCategory = CourseSubjectClassifier.resolveCategory(
+                            occurrence.course,
+                            subjectCategories,
+                            manualSubjectOverrideKeys
+                        ),
                         backgroundTransitionEvent = backgroundTransitionEvent,
                         isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
@@ -260,7 +325,11 @@ fun TraditionalScheduleView(
                             courseBackgrounds,
                             subjectCategories
                         ),
-                        subjectCategory = CourseSubjectClassifier.resolveCategory(occurrence.course, subjectCategories),
+                        subjectCategory = CourseSubjectClassifier.resolveCategory(
+                            occurrence.course,
+                            subjectCategories,
+                            manualSubjectOverrideKeys
+                        ),
                         backgroundTransitionEvent = backgroundTransitionEvent,
                         isPageVisible = isPageVisible,
                         timeConfig = timeConfig,
@@ -422,13 +491,17 @@ private fun TraditionalScheduleItemCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     val effectiveSubject = subjectCategory.ifBlank { CourseSubjectClassifier.resolveCategory(course) }
+                    val subjectAccent = CourseSubjectClassifier.accentColorFor(
+                        effectiveSubject,
+                        isDark = LocalAppState.current.isDarkTheme
+                    )
                     val showSeparateType = course.displayTypeName != "课程" && course.displayTypeName != "课务类"
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (effectiveSubject.isNotBlank()) {
-                            MiuixTagBadge(text = effectiveSubject, accent = accentColor)
+                            MiuixTagBadge(text = effectiveSubject, accent = subjectAccent)
                         }
                         if (showSeparateType || effectiveSubject.isBlank()) {
                             MiuixTagBadge(

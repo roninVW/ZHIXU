@@ -3,8 +3,11 @@ package com.zhixu.app
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import com.zhixu.app.data.homework.reminder.DeadlineReminderScheduler
+import com.zhixu.app.data.homework.reminder.DeadlineReminderStore
 import com.zhixu.app.data.schedule.maintenance.ScheduleMaintenanceScheduler
 import com.zhixu.app.feature.hitokoto.HitokotoTypography
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyleStore
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,6 +38,10 @@ class ZhixuApplication : Application() {
 
         // Preload bundled Noto Serif SC font off the main thread for instant Hitokoto serif rendering
         HitokotoTypography.preloadAsync(appContext)
+        HomeworkCardStyleStore.ensureInitialized(appContext)
+        if (DeadlineReminderStore.ensureLoaded(appContext).enabled) {
+            DeadlineReminderScheduler.rescheduleAsync(appContext)
+        }
 
         // Ensure WorkManager periodic schedule sync & credential maintenance matches persisted config
         ScheduleMaintenanceScheduler.ensureScheduled(appContext)

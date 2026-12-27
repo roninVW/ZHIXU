@@ -534,7 +534,11 @@ object ChaoxingLessonParser {
         )
 
         val noteWarnings = listOfNotNull(resolvedTime.warning, dayOfWeekMismatchWarning).joinToString("；")
-        val remoteSubjectHint = CourseSubjectClassifier.extractRemoteSubjectHint(obj)
+        val remoteSubjectHint = CourseSubjectClassifier.extractRemoteSubjectHint(
+            obj = obj,
+            notes = noteWarnings,
+            excludeSameAsTitle = name
+        )
         val resolvedSubjectCategory = CourseSubjectClassifier.classifyCourse(
             title = name,
             explicitRemoteSubject = remoteSubjectHint,

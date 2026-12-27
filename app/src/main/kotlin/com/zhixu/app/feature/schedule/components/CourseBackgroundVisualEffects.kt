@@ -296,7 +296,7 @@ object CourseBackgroundBlurTransitionMath {
  * all simultaneously transitioning course blocks so multi-block switches allocate zero per-frame
  * RenderEffects and minimize GPU churn on mid/low-end devices.
  */
-private object SharedBlurEffectPool {
+internal object SharedBlurEffectPool {
     private val cache = ConcurrentHashMap<Int, BlurEffect>()
 
     fun getOrNull(quantizedPx: Int): BlurEffect? {

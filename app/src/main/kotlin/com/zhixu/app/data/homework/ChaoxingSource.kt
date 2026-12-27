@@ -4,6 +4,7 @@
  */
 package com.zhixu.app.data.homework
 
+import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -82,6 +83,11 @@ class ChaoxingSource(
             val name = c.optString("name").trim()
             if (courseId.isEmpty() || name.isEmpty() || clazzId.isEmpty()) continue
             val teacher = c.optString("teacherfactor").trim()
+            val remoteHint = CourseSubjectClassifier.extractRemoteSubjectHint(c, excludeSameAsTitle = name)
+            val resolvedSubject = remoteHint
+                ?.let { CourseSubjectClassifier.classifyTextToSubject(it) }
+                ?.takeIf { it != Subject.OTHER }
+                ?: SubjectClassifier.classify(name)
             val dedupKey = "$courseId|$clazzId"
             if (!courses.containsKey(dedupKey)) {
                 courses[dedupKey] = ChaoxingCourse(
@@ -89,7 +95,7 @@ class ChaoxingSource(
                     name = name,
                     clazzId = clazzId,
                     teacher = teacher,
-                    subject = SubjectClassifier.classify(name),
+                    subject = resolvedSubject,
                     cpi = cpi
                 )
             }

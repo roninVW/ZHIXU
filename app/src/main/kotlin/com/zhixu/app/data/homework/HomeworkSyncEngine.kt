@@ -4,7 +4,15 @@
  */
 package com.zhixu.app.data.homework
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Bucketing & secondary expiration check ported directly from xuexitong-tool.
@@ -49,28 +57,44 @@ enum class HomeworkSyncScope {
 }
 
 /**
- * Full Chaoxing sync engine preserving:
+ * High-throughput Chaoxing sync engine preserving:
+ * - Bounded concurrent per-course fetching ([Semaphore]) reusing HTTP keep-alive connections
+ *   instead of serial course-by-course loops with artificial sleeps
  * - Independent homework (`workList`) and exam (`examList`) pipelines: failure in either NEVER affects the other
- * - Polite spacing between per-course requests
  * - Partial course failure isolation (failed courses keep their cached tasks intact)
  * - Exam deduplication & non-destructive historical record preservation (merges updates without wiping history)
- * - Status transition history tracking in `status_history`
- * - Due-time & score detail fetch budgets (`DUE_BUDGET = 24`, `SCORE_BUDGET = 24`) with TTLs
+ * - Diff-before-write batched Room persistence (skips redundant writes & UI emissions when nothing changed)
+ * - Accurate [HomeworkStatusChange] detection and `status_history` tracking
+ * - Budgeted concurrent due-time & score detail enrichment (`DUE_BUDGET = 24`, `SCORE_BUDGET = 24`) with TTLs
  * - STRICT preservation of cached questions, attachments, requirements, and resolved `answerUrl`
  *   so background syncs NEVER overwrite previously parsed card details with empty data.
  */
 class HomeworkSyncEngine(
     private val source: ChaoxingSource,
     private val dao: HomeworkDao,
-    private val courseDelayMs: Long = 250L,
-    private val detailDelayMs: Long = 180L
+    private val courseDelayMs: Long = 0L,
+    private val detailDelayMs: Long = 0L,
+    private val maxConcurrency: Int = DEFAULT_MAX_CONCURRENCY
 ) {
+
+    private sealed class CourseFetchOutcome {
+        data class Success(val course: ChaoxingCourse, val tasks: List<HomeworkTask>) : CourseFetchOutcome()
+        data class Failed(val course: ChaoxingCourse) : CourseFetchOutcome()
+        data class AuthExpired(val message: String) : CourseFetchOutcome()
+    }
+
+    private sealed class DetailFetchOutcome {
+        data class Success(val entity: HomeworkTaskEntity, val parsed: ParsedTaskDetails?) : DetailFetchOutcome()
+        data class AuthExpired(val message: String) : DetailFetchOutcome()
+        data object Failed : DetailFetchOutcome()
+    }
 
     suspend fun sync(
         scope: HomeworkSyncScope = HomeworkSyncScope.ALL,
         onProgress: (String) -> Unit = {},
         nowProvider: () -> Long = { System.currentTimeMillis() }
     ): HomeworkSyncResult {
+        val startWallMs = System.currentTimeMillis()
         val now = nowProvider()
         onProgress("正在获取学习通课程列表…")
         val courses = try {
@@ -82,7 +106,8 @@ class HomeworkSyncEngine(
                 workCount = 0,
                 examCount = 0,
                 authExpired = true,
-                message = e.message ?: "学习通登录已过期"
+                message = e.message ?: "学习通登录已过期",
+                elapsedMs = (System.currentTimeMillis() - startWallMs).coerceAtLeast(0L)
             )
         }
 
@@ -92,46 +117,88 @@ class HomeworkSyncEngine(
                 taskCount = 0,
                 workCount = 0,
                 examCount = 0,
-                message = "未找到学习通课程（请确认账号已选课）"
+                message = "未找到学习通课程（请确认账号已选课）",
+                elapsedMs = (System.currentTimeMillis() - startWallMs).coerceAtLeast(0L)
             )
         }
 
-        // Real account synced -> clear any offline preview demo tasks
-        dao.deletePreviewDemoTasks()
+        val existingTasksList = dao.allTasks()
+        val hadPreviewDemo = existingTasksList.any { it.isPreviewDemo != 0 }
+        var hasDataChanged = false
+        if (hadPreviewDemo) {
+            dao.deletePreviewDemoTasks()
+            hasDataChanged = true
+        }
 
-        dao.upsertCourses(
-            courses.map { c ->
-                ChaoxingCourseEntity(
-                    id = c.id,
-                    name = c.name,
-                    clazzId = c.clazzId,
-                    teacher = c.teacher,
-                    subject = c.subject.code,
-                    updatedAt = now,
-                    cpi = c.cpi
-                )
+        // Only write courses table when course metadata actually changed
+        val existingCoursesById = dao.allCourses().associateBy { it.id }
+        val changedCourses = courses.mapNotNull { c ->
+            val prev = existingCoursesById[c.id]
+            val candidate = ChaoxingCourseEntity(
+                id = c.id,
+                name = c.name,
+                clazzId = c.clazzId,
+                teacher = c.teacher,
+                subject = c.subject.code,
+                updatedAt = now,
+                cpi = c.cpi
+            )
+            if (prev == null ||
+                prev.name != candidate.name ||
+                prev.clazzId != candidate.clazzId ||
+                prev.teacher != candidate.teacher ||
+                prev.subject != candidate.subject ||
+                prev.cpi != candidate.cpi
+            ) {
+                candidate
+            } else {
+                null
             }
-        )
+        }
+        if (changedCourses.isNotEmpty()) {
+            dao.upsertCourses(changedCourses)
+            hasDataChanged = true
+        }
 
-        val existingByKey = dao.allTasks().associateBy { it.key }.toMutableMap()
+        val existingByKey = existingTasksList
+            .filter { it.isPreviewDemo == 0 }
+            .associateBy { it.key }
+            .toMutableMap()
+        val initialStatusByKey = existingByKey.mapValues { (_, entity) ->
+            TaskBuckets.effectiveStatus(entity.toDomain(), now)
+        }
+
         val failedWorkCourses = mutableListOf<String>()
         val failedExamCourses = mutableListOf<String>()
         val freshWorks = mutableListOf<HomeworkTaskEntity>()
         val freshExams = mutableListOf<HomeworkTaskEntity>()
+        val changedTasksBatch = LinkedHashMap<String, HomeworkTaskEntity>()
+        val statusChangesByKey = LinkedHashMap<String, HomeworkStatusChange>()
         val discoveredAttachments = mutableListOf<HomeworkAttachmentEntity>()
+        var prunedAnyCourse = false
 
         suspend fun mergeTask(task: HomeworkTask): HomeworkTaskEntity {
             val prev = existingByKey[task.key]
             val effectiveStatus = TaskBuckets.effectiveStatus(task, now)
-            if (prev != null && prev.status != effectiveStatus.wire) {
-                dao.addHistory(
-                    StatusHistoryEntity(
-                        taskKey = task.key,
-                        fromStatus = prev.status,
-                        toStatus = effectiveStatus.wire,
-                        at = now
+            if (prev != null) {
+                val prevEffective = initialStatusByKey[task.key] ?: TaskStatus.fromWire(prev.status)
+                if (prev.status != effectiveStatus.wire) {
+                    dao.addHistory(
+                        StatusHistoryEntity(
+                            taskKey = task.key,
+                            fromStatus = prev.status,
+                            toStatus = effectiveStatus.wire,
+                            at = now
+                        )
                     )
-                )
+                }
+                if (prevEffective != effectiveStatus) {
+                    statusChangesByKey[task.key] = HomeworkStatusChange(
+                        taskKey = task.key,
+                        fromStatus = prevEffective,
+                        toStatus = effectiveStatus
+                    )
+                }
             }
             val merged = HomeworkTaskEntity(
                 key = task.key,
@@ -154,7 +221,7 @@ class HomeworkSyncEngine(
                 requirementsSummary = prev?.requirementsSummary.orEmpty(),
                 questionCount = prev?.questionCount ?: 0,
                 firstSeenAt = prev?.firstSeenAt ?: now,
-                updatedAt = now,
+                updatedAt = if (prev != null && !hasMeaningfulTaskDiff(prev, task, effectiveStatus)) prev.updatedAt else now,
                 isPreviewDemo = 0,
                 cpi = task.cpi.ifBlank { prev?.cpi.orEmpty() },
                 workId = task.workId.ifBlank { prev?.workId.orEmpty() },
@@ -162,90 +229,165 @@ class HomeworkSyncEngine(
                 oldWorkId = task.oldWorkId.ifBlank { prev?.oldWorkId.orEmpty() },
                 workEnc = task.workEnc.ifBlank { prev?.workEnc.orEmpty() }
             )
+            if (prev == null || hasMeaningfulEntityDiff(prev, merged)) {
+                changedTasksBatch[merged.key] = merged
+                hasDataChanged = true
+            }
             existingByKey[merged.key] = merged
             return merged
         }
 
-        // 1. Independent Homework pipeline (never aborted by exam failures)
-        if (scope == HomeworkSyncScope.ALL || scope == HomeworkSyncScope.WORKS_ONLY) {
-            courses.forEachIndexed { idx, course ->
-                onProgress("正在同步作业 (${idx + 1}/${courses.size})：${course.name}")
-                if (idx > 0 && courseDelayMs > 0L) delay(courseDelayMs)
+        val syncWorks = scope == HomeworkSyncScope.ALL || scope == HomeworkSyncScope.WORKS_ONLY
+        val syncExams = scope == HomeworkSyncScope.ALL || scope == HomeworkSyncScope.EXAMS_ONLY
+        val concurrency = maxConcurrency.coerceIn(1, 8)
+        val semaphore = Semaphore(concurrency)
+        val authExpiredFlag = AtomicBoolean(false)
 
-                val fetchedWorks = try {
-                    source.fetchCourseWorks(course, now)
-                } catch (e: ChaoxingAuthExpiredException) {
-                    return HomeworkSyncResult(
-                        courseCount = courses.size,
-                        taskCount = freshWorks.size + freshExams.size,
-                        workCount = freshWorks.size,
-                        examCount = freshExams.size,
-                        failedCourses = failedWorkCourses,
-                        failedWorkCourses = failedWorkCourses,
-                        failedExamCourses = failedExamCourses,
-                        authExpired = true,
-                        message = e.message ?: "学习通登录已过期"
-                    )
-                } catch (_: Exception) {
-                    failedWorkCourses.add(course.name)
-                    return@forEachIndexed
+        val totalFetches = (if (syncWorks) courses.size else 0) + (if (syncExams) courses.size else 0)
+        val completedFetches = AtomicInteger(0)
+
+        onProgress(
+            when (scope) {
+                HomeworkSyncScope.WORKS_ONLY -> "正在并发同步 ${courses.size} 门课程作业…"
+                HomeworkSyncScope.EXAMS_ONLY -> "正在并发同步 ${courses.size} 门课程考试…"
+                HomeworkSyncScope.ALL -> "正在并发同步 ${courses.size} 门课程作业与考试…"
+            }
+        )
+
+        // 1 & 2. Run independent homework and exam course fetches concurrently under bounded semaphore
+        val (workOutcomes, examOutcomes) = coroutineScope {
+            val workDeferred = if (syncWorks) {
+                courses.mapIndexed { idx, course ->
+                    async {
+                        if (authExpiredFlag.get()) return@async CourseFetchOutcome.Failed(course)
+                        semaphore.withPermit {
+                            if (authExpiredFlag.get()) return@withPermit CourseFetchOutcome.Failed(course)
+                            if (idx > 0 && courseDelayMs > 0L) delay(courseDelayMs)
+                            val outcome = try {
+                                CourseFetchOutcome.Success(course, source.fetchCourseWorks(course, now))
+                            } catch (e: ChaoxingAuthExpiredException) {
+                                authExpiredFlag.set(true)
+                                CourseFetchOutcome.AuthExpired(e.message ?: "学习通登录已过期")
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                CourseFetchOutcome.Failed(course)
+                            }
+                            val done = completedFetches.incrementAndGet()
+                            onProgress("正在同步 (${done}/${totalFetches})：${course.name}")
+                            outcome
+                        }
+                    }
                 }
+            } else {
+                emptyList()
+            }
 
-                val mergedWorks = fetchedWorks
-                    .filter { it.type == TaskType.WORK }
-                    .distinctBy { it.key }
-                    .map { mergeTask(it) }
+            val examDeferred = if (syncExams) {
+                courses.mapIndexed { idx, course ->
+                    async {
+                        if (authExpiredFlag.get()) return@async CourseFetchOutcome.Failed(course)
+                        semaphore.withPermit {
+                            if (authExpiredFlag.get()) return@withPermit CourseFetchOutcome.Failed(course)
+                            if (idx > 0 && courseDelayMs > 0L) delay(courseDelayMs)
+                            val outcome = try {
+                                CourseFetchOutcome.Success(course, source.fetchCourseExams(course, now))
+                            } catch (e: ChaoxingAuthExpiredException) {
+                                authExpiredFlag.set(true)
+                                CourseFetchOutcome.AuthExpired(e.message ?: "学习通登录已过期")
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                CourseFetchOutcome.Failed(course)
+                            }
+                            val done = completedFetches.incrementAndGet()
+                            onProgress("正在同步 (${done}/${totalFetches})：${course.name}")
+                            outcome
+                        }
+                    }
+                }
+            } else {
+                emptyList()
+            }
 
-                if (mergedWorks.isNotEmpty()) {
-                    dao.upsertTasks(mergedWorks)
-                    dao.deleteStaleTasksInCourse(course.id, mergedWorks.map { it.key })
-                    freshWorks.addAll(mergedWorks)
-                } else {
-                    dao.deleteAllTasksInCourse(course.id)
+            workDeferred.awaitAll() to examDeferred.awaitAll()
+        }
+
+        // Check auth expiry immediately before touching local DB
+        val authFailure = (workOutcomes + examOutcomes)
+            .filterIsInstance<CourseFetchOutcome.AuthExpired>()
+            .firstOrNull()
+        if (authFailure != null) {
+            return HomeworkSyncResult(
+                courseCount = courses.size,
+                taskCount = 0,
+                workCount = 0,
+                examCount = 0,
+                failedCourses = (failedWorkCourses + failedExamCourses).distinct(),
+                failedWorkCourses = failedWorkCourses,
+                failedExamCourses = failedExamCourses,
+                authExpired = true,
+                message = authFailure.message,
+                elapsedMs = (System.currentTimeMillis() - startWallMs).coerceAtLeast(0L)
+            )
+        }
+
+        // Process work outcomes cleanly (preserving stale-task pruning per course)
+        val existingWorkKeysByCourse = existingTasksList
+            .filter { it.isPreviewDemo == 0 && it.type == TaskType.WORK.wire }
+            .groupBy({ it.courseId }, { it.key })
+
+        for (outcome in workOutcomes) {
+            when (outcome) {
+                is CourseFetchOutcome.Failed -> failedWorkCourses.add(outcome.course.name)
+                is CourseFetchOutcome.AuthExpired -> Unit
+                is CourseFetchOutcome.Success -> {
+                    val course = outcome.course
+                    val mergedWorks = outcome.tasks
+                        .filter { it.type == TaskType.WORK }
+                        .distinctBy { it.key }
+                        .map { mergeTask(it) }
+                    val existingCourseWorkKeys = existingWorkKeysByCourse[course.id].orEmpty().toSet()
+                    val keepKeys = mergedWorks.map { it.key }.toSet()
+                    if (mergedWorks.isNotEmpty()) {
+                        if (existingCourseWorkKeys.any { it !in keepKeys }) {
+                            dao.deleteStaleTasksInCourse(course.id, keepKeys.toList())
+                            prunedAnyCourse = true
+                            hasDataChanged = true
+                        }
+                        freshWorks.addAll(mergedWorks)
+                    } else if (existingCourseWorkKeys.isNotEmpty()) {
+                        dao.deleteAllTasksInCourse(course.id)
+                        prunedAnyCourse = true
+                        hasDataChanged = true
+                    }
                 }
             }
         }
 
-        // 2. Independent Exam pipeline (never aborted by homework failures; preserves historical exams)
-        if (scope == HomeworkSyncScope.ALL || scope == HomeworkSyncScope.EXAMS_ONLY) {
-            courses.forEachIndexed { idx, course ->
-                onProgress("正在同步考试 (${idx + 1}/${courses.size})：${course.name}")
-                if (idx > 0 && courseDelayMs > 0L) delay(courseDelayMs)
-
-                val fetchedExams = try {
-                    source.fetchCourseExams(course, now)
-                } catch (e: ChaoxingAuthExpiredException) {
-                    return HomeworkSyncResult(
-                        courseCount = courses.size,
-                        taskCount = freshWorks.size + freshExams.size,
-                        workCount = freshWorks.size,
-                        examCount = freshExams.size,
-                        failedCourses = (failedWorkCourses + failedExamCourses).distinct(),
-                        failedWorkCourses = failedWorkCourses,
-                        failedExamCourses = failedExamCourses,
-                        authExpired = true,
-                        message = e.message ?: "学习通登录已过期"
-                    )
-                } catch (_: Exception) {
-                    // Isolated exam failure: keep all cached exams untouched and continue remaining courses
-                    failedExamCourses.add(course.name)
-                    return@forEachIndexed
-                }
-
-                val mergedExams = fetchedExams
-                    .filter { it.type == TaskType.EXAM }
-                    .distinctBy { it.key }
-                    .map { mergeTask(it) }
-
-                // Upsert & deduplicate without ever deleting historical exam records
-                if (mergedExams.isNotEmpty()) {
-                    dao.upsertTasks(mergedExams)
-                    freshExams.addAll(mergedExams)
+        // Process exam outcomes cleanly (never deleting historical exam records)
+        for (outcome in examOutcomes) {
+            when (outcome) {
+                is CourseFetchOutcome.Failed -> failedExamCourses.add(outcome.course.name)
+                is CourseFetchOutcome.AuthExpired -> Unit
+                is CourseFetchOutcome.Success -> {
+                    val mergedExams = outcome.tasks
+                        .filter { it.type == TaskType.EXAM }
+                        .distinctBy { it.key }
+                        .map { mergeTask(it) }
+                    if (mergedExams.isNotEmpty()) {
+                        freshExams.addAll(mergedExams)
+                    }
                 }
             }
         }
 
-        // 3. Budgeted detail pass for both newly synced works and exams (errors isolated per item)
+        // Single batched write for all new/changed work & exam rows
+        if (changedTasksBatch.isNotEmpty()) {
+            dao.upsertTasks(changedTasksBatch.values.toList())
+        }
+
+        // 3. Budgeted concurrent detail pass for newly synced works & exams missing dueAt or score
         val freshAll = freshWorks + freshExams
         val needDue = freshAll
             .filter {
@@ -264,12 +406,37 @@ class HomeworkSyncEngine(
             .take(SCORE_BUDGET)
 
         val detailQueue = (needDue + needScore).distinctBy { it.key }
-        detailQueue.forEachIndexed { idx, entity ->
-            onProgress("正在补充截止时间与成绩 (${idx + 1}/${detailQueue.size})…")
-            if (idx > 0 && detailDelayMs > 0L) delay(detailDelayMs)
-            val parsed = try {
-                source.fetchTaskDetailMeta(entity.toDomain(), now)
-            } catch (e: ChaoxingAuthExpiredException) {
+        if (detailQueue.isNotEmpty()) {
+            val completedDetails = AtomicInteger(0)
+            val detailAuthExpired = AtomicBoolean(false)
+            val detailOutcomes = coroutineScope {
+                detailQueue.mapIndexed { idx, entity ->
+                    async {
+                        if (detailAuthExpired.get()) return@async DetailFetchOutcome.Failed
+                        semaphore.withPermit {
+                            if (detailAuthExpired.get()) return@withPermit DetailFetchOutcome.Failed
+                            if (idx > 0 && detailDelayMs > 0L) delay(detailDelayMs)
+                            val outcome = try {
+                                val parsed = source.fetchTaskDetailMeta(entity.toDomain(), now)
+                                DetailFetchOutcome.Success(entity, parsed)
+                            } catch (e: ChaoxingAuthExpiredException) {
+                                detailAuthExpired.set(true)
+                                DetailFetchOutcome.AuthExpired(e.message ?: "学习通登录已过期")
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                DetailFetchOutcome.Failed
+                            }
+                            val done = completedDetails.incrementAndGet()
+                            onProgress("正在补充截止时间与成绩 (${done}/${detailQueue.size})…")
+                            outcome
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            val detailAuth = detailOutcomes.filterIsInstance<DetailFetchOutcome.AuthExpired>().firstOrNull()
+            if (detailAuth != null) {
                 return HomeworkSyncResult(
                     courseCount = courses.size,
                     taskCount = freshAll.size,
@@ -279,47 +446,69 @@ class HomeworkSyncEngine(
                     failedWorkCourses = failedWorkCourses,
                     failedExamCourses = failedExamCourses,
                     authExpired = true,
-                    message = e.message ?: "学习通登录已过期"
+                    message = detailAuth.message,
+                    statusChanges = statusChangesByKey.values.toList(),
+                    hasDataChanged = hasDataChanged,
+                    elapsedMs = (System.currentTimeMillis() - startWallMs).coerceAtLeast(0L)
                 )
-            } catch (_: Exception) {
-                null
-            } ?: return@forEachIndexed
-
-            val updatedDue = parsed.dueAt ?: entity.dueAt
-            val tempTask = entity.toDomain().copy(dueAt = updatedDue)
-            val updatedStatus = TaskBuckets.effectiveStatus(tempTask, now)
-            val wp = parsed.workParams
-            val updated = entity.copy(
-                dueAt = updatedDue,
-                startAt = parsed.startAt ?: entity.startAt,
-                submittedAt = parsed.submittedAt ?: entity.submittedAt,
-                score = parsed.score ?: entity.score,
-                status = updatedStatus.wire,
-                answerUrl = parsed.resolvedAnswerUrl?.ifBlank { null } ?: entity.answerUrl,
-                requirementsSummary = parsed.requirementsSummary.ifBlank { entity.requirementsSummary },
-                questionCount = if (parsed.questions.isNotEmpty()) parsed.questions.size else entity.questionCount,
-                detailFetchedAt = now,
-                updatedAt = now,
-                cpi = wp?.cpi?.ifBlank { null } ?: entity.cpi,
-                workId = wp?.workId?.ifBlank { null } ?: entity.workId,
-                workAnswerId = wp?.workAnswerId?.ifBlank { null } ?: entity.workAnswerId,
-                oldWorkId = wp?.oldWorkId?.ifBlank { null } ?: entity.oldWorkId,
-                workEnc = wp?.enc?.ifBlank { null } ?: entity.workEnc
-            )
-            dao.upsertTasks(listOf(updated))
-            if (parsed.questions.isNotEmpty()) {
-                dao.replaceQuestionsIfNonEmpty(entity.key, parsed.questions.map { it.toEntity() })
             }
-            if (parsed.attachments.isNotEmpty()) {
-                discoveredAttachments.addAll(parsed.attachments.map { it.toEntity() })
+
+            val updatedDetailEntities = mutableListOf<HomeworkTaskEntity>()
+            for (outcome in detailOutcomes) {
+                if (outcome !is DetailFetchOutcome.Success) continue
+                val parsed = outcome.parsed ?: continue
+                val entity = outcome.entity
+                val updatedDue = parsed.dueAt ?: entity.dueAt
+                val tempTask = entity.toDomain().copy(dueAt = updatedDue)
+                val updatedStatus = TaskBuckets.effectiveStatus(tempTask, now)
+                val wp = parsed.workParams
+                val updated = entity.copy(
+                    dueAt = updatedDue,
+                    startAt = parsed.startAt ?: entity.startAt,
+                    submittedAt = parsed.submittedAt ?: entity.submittedAt,
+                    score = parsed.score ?: entity.score,
+                    status = updatedStatus.wire,
+                    answerUrl = parsed.resolvedAnswerUrl?.ifBlank { null } ?: entity.answerUrl,
+                    requirementsSummary = parsed.requirementsSummary.ifBlank { entity.requirementsSummary },
+                    questionCount = if (parsed.questions.isNotEmpty()) parsed.questions.size else entity.questionCount,
+                    detailFetchedAt = now,
+                    updatedAt = now,
+                    cpi = wp?.cpi?.ifBlank { null } ?: entity.cpi,
+                    workId = wp?.workId?.ifBlank { null } ?: entity.workId,
+                    workAnswerId = wp?.workAnswerId?.ifBlank { null } ?: entity.workAnswerId,
+                    oldWorkId = wp?.oldWorkId?.ifBlank { null } ?: entity.oldWorkId,
+                    workEnc = wp?.enc?.ifBlank { null } ?: entity.workEnc
+                )
+                val initialStatus = initialStatusByKey[entity.key]
+                if (initialStatus != null && initialStatus != updatedStatus) {
+                    statusChangesByKey[entity.key] = HomeworkStatusChange(
+                        taskKey = entity.key,
+                        fromStatus = initialStatus,
+                        toStatus = updatedStatus
+                    )
+                }
+                updatedDetailEntities.add(updated)
+                hasDataChanged = true
+                if (parsed.questions.isNotEmpty()) {
+                    dao.replaceQuestionsIfNonEmpty(entity.key, parsed.questions.map { it.toEntity() })
+                }
+                if (parsed.attachments.isNotEmpty()) {
+                    discoveredAttachments.addAll(parsed.attachments.map { it.toEntity() })
+                }
+            }
+            if (updatedDetailEntities.isNotEmpty()) {
+                dao.upsertTasks(updatedDetailEntities)
             }
         }
 
         if (discoveredAttachments.isNotEmpty()) {
             dao.mergeAttachmentsIfNonEmpty(discoveredAttachments)
+            hasDataChanged = true
         }
-        dao.pruneOrphanQuestions()
-        dao.pruneOrphanAttachments()
+        if (prunedAnyCourse || hadPreviewDemo) {
+            dao.pruneOrphanQuestions()
+            dao.pruneOrphanAttachments()
+        }
 
         val workError = when {
             failedWorkCourses.isEmpty() -> null
@@ -360,11 +549,81 @@ class HomeworkSyncEngine(
             workSyncError = workError,
             examSyncError = examError,
             authExpired = false,
-            message = summary
+            message = summary,
+            statusChanges = statusChangesByKey.values.toList(),
+            hasDataChanged = hasDataChanged,
+            elapsedMs = (System.currentTimeMillis() - startWallMs).coerceAtLeast(0L)
         )
     }
 
+    private fun hasMeaningfulTaskDiff(
+        prev: HomeworkTaskEntity,
+        incoming: HomeworkTask,
+        effectiveStatus: TaskStatus
+    ): Boolean {
+        val nextCourseName = incoming.courseName.ifBlank { prev.courseName }
+        val nextClazzId = incoming.clazzId.ifBlank { prev.clazzId }
+        val nextTitle = incoming.title.ifBlank { prev.title }
+        val nextStatusText = incoming.statusText.ifBlank { prev.statusText }
+        val nextDueAt = incoming.dueAt ?: prev.dueAt
+        val nextStartAt = incoming.startAt ?: prev.startAt
+        val nextSubmittedAt = incoming.submittedAt ?: prev.submittedAt
+        val nextScore = incoming.score?.takeIf { it.isNotBlank() } ?: prev.score
+        val nextUrl = incoming.url.ifBlank { prev.url }
+        val nextAnswerUrl = incoming.answerUrl.ifBlank { prev.answerUrl }
+        val nextCpi = incoming.cpi.ifBlank { prev.cpi }
+        val nextWorkId = incoming.workId.ifBlank { prev.workId }
+        val nextWorkAnswerId = incoming.workAnswerId.ifBlank { prev.workAnswerId }
+        val nextOldWorkId = incoming.oldWorkId.ifBlank { prev.oldWorkId }
+        val nextWorkEnc = incoming.workEnc.ifBlank { prev.workEnc }
+        return prev.courseId != incoming.courseId ||
+            prev.courseName != nextCourseName ||
+            prev.clazzId != nextClazzId ||
+            prev.subject != incoming.subject.code ||
+            prev.type != incoming.type.wire ||
+            prev.title != nextTitle ||
+            prev.status != effectiveStatus.wire ||
+            prev.statusText != nextStatusText ||
+            prev.dueAt != nextDueAt ||
+            prev.startAt != nextStartAt ||
+            prev.submittedAt != nextSubmittedAt ||
+            prev.score != nextScore ||
+            prev.url != nextUrl ||
+            prev.answerUrl != nextAnswerUrl ||
+            prev.cpi != nextCpi ||
+            prev.workId != nextWorkId ||
+            prev.workAnswerId != nextWorkAnswerId ||
+            prev.oldWorkId != nextOldWorkId ||
+            prev.workEnc != nextWorkEnc
+    }
+
+    private fun hasMeaningfulEntityDiff(
+        prev: HomeworkTaskEntity,
+        next: HomeworkTaskEntity
+    ): Boolean =
+        prev.courseId != next.courseId ||
+            prev.courseName != next.courseName ||
+            prev.clazzId != next.clazzId ||
+            prev.subject != next.subject ||
+            prev.type != next.type ||
+            prev.title != next.title ||
+            prev.status != next.status ||
+            prev.statusText != next.statusText ||
+            prev.dueAt != next.dueAt ||
+            prev.startAt != next.startAt ||
+            prev.submittedAt != next.submittedAt ||
+            prev.score != next.score ||
+            prev.url != next.url ||
+            prev.answerUrl != next.answerUrl ||
+            prev.cpi != next.cpi ||
+            prev.workId != next.workId ||
+            prev.workAnswerId != next.workAnswerId ||
+            prev.oldWorkId != next.oldWorkId ||
+            prev.workEnc != next.workEnc ||
+            prev.isPreviewDemo != next.isPreviewDemo
+
     companion object {
+        const val DEFAULT_MAX_CONCURRENCY = 5
         const val DUE_BUDGET = 24
         const val SCORE_BUDGET = 24
         const val DUE_RETRY_TTL_MS = 6L * 3600_000L

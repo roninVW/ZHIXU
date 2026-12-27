@@ -107,6 +107,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".data.homework.reminder.DeadlineReminderReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".data.schedule.reminder.ScheduleSystemEventReceiver"
             android:exported="true">
             <intent-filter>

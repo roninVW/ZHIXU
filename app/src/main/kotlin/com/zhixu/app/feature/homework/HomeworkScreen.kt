@@ -7,12 +7,19 @@
 package com.zhixu.app.feature.homework
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -68,6 +75,9 @@ import com.zhixu.app.data.homework.TaskBuckets
 import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.feature.hitokoto.LocalIsActivePage
+import com.zhixu.app.feature.homework.geometric.GeometricHomeworkCard
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyle
+import com.zhixu.app.feature.homework.geometric.HomeworkCardStyleStore
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
@@ -77,13 +87,17 @@ import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private val BoardTypeTabs = listOf("作业", "考试")
+private val HomeworkStyleSwitchEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+private val HomeworkPullRefreshTexts = listOf("下拉刷新", "松手立即刷新", "正在刷新…", "已刷新")
 
 @Composable
 fun HomeworkScreen(
@@ -103,14 +117,28 @@ fun HomeworkScreen(
     val localFiles by viewModel.localFiles.collectAsState()
     val homeworkCollections by viewModel.homeworkCollections.collectAsState()
     val downloadStates by viewModel.downloadStates.collectAsState()
+    val refreshState by viewModel.refreshState.collectAsState()
+    val activeStatusTransitions by viewModel.activeStatusTransitions.collectAsState()
+    val pinnedTransitionKeys by viewModel.pinnedTransitionTaskKeys.collectAsState()
 
-    // Reset filter to 「未完成」 strictly on every entry into the Homework page (never on recomposition/refresh)
+    remember(context) { HomeworkCardStyleStore.ensureInitialized(context) }
+    val cardStyle by HomeworkCardStyleStore.styleState.collectAsState()
+
+    // Reset filter to 「未完成」 strictly on every entry into the Homework page; cancel queued transitions on exit
     var wasActivePage by remember { mutableStateOf(false) }
     LaunchedEffect(isActivePage) {
         if (isActivePage && !wasActivePage) {
             viewModel.onEnterHomeworkPage()
+        } else if (!isActivePage && wasActivePage) {
+            viewModel.cancelStatusTransitions()
         }
         wasActivePage = isActivePage
+    }
+
+    LaunchedEffect(cardStyle) {
+        if (cardStyle != HomeworkCardStyle.GEOMETRIC) {
+            viewModel.cancelStatusTransitions()
+        }
     }
 
     val listState = rememberLazyListState()
@@ -179,11 +207,13 @@ fun HomeworkScreen(
         activeTypeList.groupingBy { TaskBuckets.effectiveStatus(it.task, nowMillis) }.eachCount()
     }
 
-    val filteredSorted = remember(activeTypeList, selectedStatus, selectedSubject, nowMillis) {
+    val filteredSorted = remember(activeTypeList, selectedStatus, selectedSubject, nowMillis, pinnedTransitionKeys) {
         TaskBuckets.sortForBoard(
             activeTypeList.filter { entry ->
                 val effStatus = TaskBuckets.effectiveStatus(entry.task, nowMillis)
-                val statusOk = selectedStatus == null || effStatus == selectedStatus
+                val statusOk = selectedStatus == null ||
+                    effStatus == selectedStatus ||
+                    entry.task.key in pinnedTransitionKeys
                 val subjectOk = selectedSubject == null || entry.task.subject == selectedSubject
                 statusOk && subjectOk
             },
@@ -196,6 +226,13 @@ fun HomeworkScreen(
             .groupBy { it.task.subject }
             .entries
             .sortedBy { it.key.ordinal }
+    }
+
+    val orderedVisibleKeys = remember(groupedBySubject) {
+        groupedBySubject.flatMap { it.value }.map { it.task.key }
+    }
+    LaunchedEffect(orderedVisibleKeys) {
+        viewModel.updateVisibleTaskKeysOrder(orderedVisibleKeys)
     }
 
     // When navigated from Files page to a specific taskKey, smoothly scroll to it
@@ -304,17 +341,32 @@ fun HomeworkScreen(
                 }
             }
         ) { topBarInset ->
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = 12.dp,
-                    end = 12.dp,
-                    top = topBarInset,
-                    bottom = dockBottomPadding
-                ),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            val pullToRefreshState = rememberPullToRefreshState()
+            PullToRefresh(
+                isRefreshing = refreshState.isPullRefreshing,
+                onRefresh = {
+                    if (uiState.isLoggedIn) {
+                        viewModel.pullToRefreshActiveTab()
+                    } else {
+                        viewModel.setShowLoginSheet(true)
+                    }
+                },
+                pullToRefreshState = pullToRefreshState,
+                contentPadding = PaddingValues(top = topBarInset),
+                refreshTexts = HomeworkPullRefreshTexts,
+                modifier = Modifier.fillMaxSize()
             ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = topBarInset,
+                        bottom = dockBottomPadding
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 item(key = "hw_title_slot_spacer") {
                     Spacer(modifier = Modifier.height(CollapsingTitleDefaults.LargeTitleSlotHeight))
                 }
@@ -526,62 +578,141 @@ fun HomeworkScreen(
                             val isExpanded = expandedTaskKey == key
                             val isLoadingDetail = key in uiState.detailLoadingKeys
                             val detailError = uiState.detailErrors[key]
+                            val activeTransition = activeStatusTransitions[key]
 
-                            HomeworkTaskCard(
-                                item = entry,
-                                nowMillis = nowMillis,
-                                expanded = isExpanded,
-                                loadingDetail = isLoadingDetail,
-                                detailError = detailError,
-                                tokens = tokens,
-                                imageLoader = viewModel.imageLoader,
-                                downloadStates = downloadStates,
-                                findSavedFile = { att -> viewModel.findMatchingSavedFile(att, localFiles) },
-                                onToggleExpand = { viewModel.toggleExpandedTask(key) },
-                                onRefreshDetail = {
-                                    viewModel.ensureTaskDetailsLoaded(key, forceRefresh = true)
+                            AnimatedContent(
+                                targetState = cardStyle,
+                                transitionSpec = {
+                                    (fadeIn(
+                                        animationSpec = tween(durationMillis = 280, easing = HomeworkStyleSwitchEasing)
+                                    ) + scaleIn(
+                                        initialScale = 0.985f,
+                                        animationSpec = tween(durationMillis = 280, easing = HomeworkStyleSwitchEasing)
+                                    )) togetherWith (fadeOut(
+                                        animationSpec = tween(durationMillis = 200, easing = HomeworkStyleSwitchEasing)
+                                    ) + scaleOut(
+                                        targetScale = 0.985f,
+                                        animationSpec = tween(durationMillis = 200, easing = HomeworkStyleSwitchEasing)
+                                    ))
                                 },
-                                onJumpChaoxing = {
-                                    launchFreshHomeworkPage(entry.task)
-                                },
-                                onAttachmentClick = { att ->
-                                    previewAttachmentPair = entry.task to att
-                                },
-                                onPreviewAttachment = { att ->
-                                    ChaoxingWebActivity.open(
-                                        context = context,
-                                        url = att.url,
-                                        title = att.name,
-                                        taskKey = entry.task.key,
-                                        taskTitle = entry.task.title,
-                                        courseId = entry.task.courseId,
-                                        courseName = entry.task.courseName,
-                                        subjectCode = entry.task.subject.code
-                                    )
-                                },
-                                onDownloadAttachment = { att ->
-                                    viewModel.downloadAttachment(entry.task, att)
-                                },
-                                onDownloadAllAttachments = {
-                                    viewModel.downloadAllAttachments(entry.task, entry.attachments)
-                                },
-                                onCancelDownload = { attId ->
-                                    viewModel.cancelAttachmentDownload(attId)
-                                },
-                                onOpenLocalFile = { savedFile ->
-                                    LocalFileOpener.open(context, savedFile).onFailure { err ->
-                                        Toast.makeText(
-                                            context,
-                                            err.message ?: "未找到可打开此文件的应用",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                },
+                                label = "HomeworkCardStyleSwitch_$key",
                                 modifier = Modifier.animateItem()
-                            )
+                            ) { styleMode ->
+                                when (styleMode) {
+                                    HomeworkCardStyle.DEFAULT -> HomeworkTaskCard(
+                                        item = entry,
+                                        nowMillis = nowMillis,
+                                        expanded = isExpanded,
+                                        loadingDetail = isLoadingDetail,
+                                        detailError = detailError,
+                                        tokens = tokens,
+                                        imageLoader = viewModel.imageLoader,
+                                        downloadStates = downloadStates,
+                                        findSavedFile = { att -> viewModel.findMatchingSavedFile(att, localFiles) },
+                                        onToggleExpand = { viewModel.toggleExpandedTask(key) },
+                                        onRefreshDetail = {
+                                            viewModel.ensureTaskDetailsLoaded(key, forceRefresh = true)
+                                        },
+                                        onJumpChaoxing = {
+                                            launchFreshHomeworkPage(entry.task)
+                                        },
+                                        onAttachmentClick = { att ->
+                                            previewAttachmentPair = entry.task to att
+                                        },
+                                        onPreviewAttachment = { att ->
+                                            ChaoxingWebActivity.open(
+                                                context = context,
+                                                url = att.url,
+                                                title = att.name,
+                                                taskKey = entry.task.key,
+                                                taskTitle = entry.task.title,
+                                                courseId = entry.task.courseId,
+                                                courseName = entry.task.courseName,
+                                                subjectCode = entry.task.subject.code
+                                            )
+                                        },
+                                        onDownloadAttachment = { att ->
+                                            viewModel.downloadAttachment(entry.task, att)
+                                        },
+                                        onDownloadAllAttachments = {
+                                            viewModel.downloadAllAttachments(entry.task, entry.attachments)
+                                        },
+                                        onCancelDownload = { attId ->
+                                            viewModel.cancelAttachmentDownload(attId)
+                                        },
+                                        onOpenLocalFile = { savedFile ->
+                                            LocalFileOpener.open(context, savedFile).onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    err.message ?: "未找到可打开此文件的应用",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    )
+
+                                    HomeworkCardStyle.GEOMETRIC -> GeometricHomeworkCard(
+                                        item = entry,
+                                        nowMillis = nowMillis,
+                                        expanded = isExpanded,
+                                        loadingDetail = isLoadingDetail,
+                                        detailError = detailError,
+                                        tokens = tokens,
+                                        imageLoader = viewModel.imageLoader,
+                                        downloadStates = downloadStates,
+                                        findSavedFile = { att -> viewModel.findMatchingSavedFile(att, localFiles) },
+                                        activeTransition = activeTransition,
+                                        isPageVisible = isActivePage,
+                                        onTransitionFinished = { finishedKey, eventId ->
+                                            viewModel.onStatusTransitionFinished(finishedKey, eventId)
+                                        },
+                                        onToggleExpand = { viewModel.toggleExpandedTask(key) },
+                                        onRefreshDetail = {
+                                            viewModel.ensureTaskDetailsLoaded(key, forceRefresh = true)
+                                        },
+                                        onJumpChaoxing = {
+                                            launchFreshHomeworkPage(entry.task)
+                                        },
+                                        onAttachmentClick = { att ->
+                                            previewAttachmentPair = entry.task to att
+                                        },
+                                        onPreviewAttachment = { att ->
+                                            ChaoxingWebActivity.open(
+                                                context = context,
+                                                url = att.url,
+                                                title = att.name,
+                                                taskKey = entry.task.key,
+                                                taskTitle = entry.task.title,
+                                                courseId = entry.task.courseId,
+                                                courseName = entry.task.courseName,
+                                                subjectCode = entry.task.subject.code
+                                            )
+                                        },
+                                        onDownloadAttachment = { att ->
+                                            viewModel.downloadAttachment(entry.task, att)
+                                        },
+                                        onDownloadAllAttachments = {
+                                            viewModel.downloadAllAttachments(entry.task, entry.attachments)
+                                        },
+                                        onCancelDownload = { attId ->
+                                            viewModel.cancelAttachmentDownload(attId)
+                                        },
+                                        onOpenLocalFile = { savedFile ->
+                                            LocalFileOpener.open(context, savedFile).onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    err.message ?: "未找到可打开此文件的应用",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+            }
             }
         }
 

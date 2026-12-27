@@ -41,7 +41,7 @@
 | `app/src/test/kotlin/com/zhixu/app/` | 9 个 JVM 单元测试（见 §11） |
 | `.github/workflows/main.yml` | GitHub Release 发布后同步到 Gitee Release（含附件） |
 | `docs/` | `LIQUID_GLASS_TECH_DESIGN.md`、`RELEASE_GUIDE.md`、`images/*` |
-| `CHANGELOG.md` / `README.md` | 更新日志 / 项目说明 |
+| `CHANGELOG.md` / `README.md` / `GEOMETRIC_UI_RESEARCH.md` | 更新日志 / 项目说明 / 作业页极简几何故障风调研与规范 |
 | `build.gradle.kts`、`settings.gradle.kts`、`gradle.properties`、`gradle/` | Gradle 构建配置与 wrapper |
 | `local.properties`、`release/`、根目录若干 `.docx/.pdf/.pptx` | 未被 git 跟踪（`git ls-files` 中不存在）；与应用源码无关，**勿改动**；`release/` 内为历史 APK 与旧 `zhixu-update.json` |
 
@@ -122,11 +122,12 @@ MainActivity / ZhixuApplication
 | 门户节次推断 | `data/schedule/PortalTimeConfigMapper.kt` | 由课程时长推断节次表 |
 | 本地持久化 | `data/schedule/ScheduleLocalStore.kt` | `filesDir/schedule_local_store.json`（原子写），含各学校节次表、教学周、颜色等 |
 | 日期化课程展开 | `data/schedule/ScheduleOccurrenceResolver.kt` | 小组件 / 提醒 / 日历导出共用的唯一展开来源（`instanceKey`、`contentHash`） |
-| 科目分类 | `data/schedule/CourseSubjectClassifier.kt` | 远程字段 > 关键字 > 课程号前缀 > 其他；与持久化覆盖合并 |
+| 科目分类 | `data/schedule/CourseSubjectClassifier.kt` | 优先级：手动指定 > 教务原始字段（顶层/嵌套/`extend` JSON/`extraRawJson`/备注结构化提取，保留真实教务科目不压扁） > 标题/课程号/备注自动归类 > 其他；提供来源枚举 `SubjectCategorySource`、语义色、无断词短徽标与周内科目汇总 |
+| 科目筛选与编辑 UI | `feature/schedule/components/ScheduleSubjectFilterBar.kt` | 周视图与传统视图共用顶部「科目筛选条」（周视图高亮目标科目并柔和淡化其余，传统视图实时筛选）；`CourseSubjectEditDialog` 供课程详情页查看来源并修改/自定义/恢复自动科目 |
 | 系统日历导出 | `data/schedule/calendar/SystemCalendarSyncManager.kt` | 幂等导出，仅按记录的 `Events._ID` 删除；Room 表 `calendar_exported_events` |
 | 提醒调度 | `data/schedule/reminder/CourseReminderScheduler.kt` | AlarmManager 事件驱动，14 天窗口、最多 64 个闹钟；每日 00:05 滚动 |
 | 提醒触发 | `data/schedule/reminder/CourseReminderReceiver.kt` | `ACTION_TRIGGER` / `ACTION_DAILY_ROLLOVER`；去重；通知渠道 `zhixu_course_reminder` |
-| 系统事件恢复 | `data/schedule/reminder/ScheduleSystemEventReceiver.kt` | 开机 / 时间 / 时区 / 日期 / 升级后恢复闹钟、恢复 WorkManager 周期任务并刷新小组件 |
+| 系统事件恢复 | `data/schedule/reminder/ScheduleSystemEventReceiver.kt` | 开机 / 时间 / 时区 / 日期 / 升级后恢复课表闹钟、作业/考试截止闹钟、WorkManager 周期任务并刷新小组件 |
 
 ### 4.6 后台定时凭证维护、课程同步与过期/VPN 通知（`data/schedule/maintenance/`）
 
@@ -170,14 +171,16 @@ MainActivity / ZhixuApplication
 
 | 功能 | 文件 | 职责 |
 |---|---|---|
-| 作业 Tab | `feature/homework/HomeworkScreen.kt` | 作业 / 考试切换、按科目分组、深链定位、同步错误横幅、附件对话 |
-| 作业卡片与筛选 | `feature/homework/HomeworkComponents.kt` | `HomeworkTaskCard`、展开详情、`HomeworkFilterHalfSheet`、`attachmentIconFor` |
+| 作业 Tab | `feature/homework/HomeworkScreen.kt` | 作业 / 考试切换、MIUIX 下拉刷新（`PullToRefresh`）、默认/几何双卡片风格非线性切换、按科目分组、深链定位、同步错误横幅、附件对话 |
+| 作业卡片与筛选 | `feature/homework/HomeworkComponents.kt` | `HomeworkTaskCard`（默认风格，已移除正面学习通跳转按钮）、共用 `HomeworkExpandedDetailPanel`（保留详情页学习通跳转）、`HomeworkFilterHalfSheet`、`attachmentIconFor` |
+| **作业极简几何风格与状态动画模块（`feature/homework/geometric/`）** | `HomeworkCardStyle.kt`（风格枚举与 SP `homework_card_style_prefs_v1` 持久化）、`GeometricStatusIcon.kt`（Material Symbols Sharp Apache-2.0 实心矢量路径与圆形已完成图标、40% 透明局部裁切背景与 `✔` 笔画路径）、`HomeworkStatusTransition.kt`（四阶段状态更新动画：左→右反色覆盖[深白/浅黑] → 居中完整大 `✔` 笔画绘制与绘制中 4×35ms 仅对勾闪烁 → 复用 `SharedBlurEffectPool` 原有 20px 高斯模糊渐出，总计 1300ms）、`HomeworkAnimationQueue.kt`（状态变化队列：自上而下 100ms 间隔、筛选锚定与取消）、`GeometricHomeworkCard.kt`（直角矩形 + 固定 15px 左侧黄色边条 + 40% 裁切矢量背景图标 + 展开详情）、`HomeworkRefreshController.kt`（下拉刷新单飞合并、加载态与动画触发） | 依赖 `CourseBackgroundVisualEffects.SharedBlurEffectPool` / `HomeworkExpandedDetailPanel` / `HitokotoTypography` |
 | 主题与格式化 | `feature/homework/HomeworkTheme.kt` | 配色、紧急度、倒计时格式 |
-| **作业 / 文件共用 ViewModel** | `feature/homework/HomeworkViewModel.kt` | 同步、登录登出、详情按需加载、预览图保存、文件与合集增删、演示数据；变更后通知小组件 |
+| **作业 / 文件共用 ViewModel** | `feature/homework/HomeworkViewModel.kt` | 同步、下拉刷新（委托 `HomeworkRefreshController`）、状态变更队列（`HomeworkAnimationQueue`）、登录登出、详情按需加载、预览图保存、文件与合集增删、演示数据；仅数据实际变化时通知小组件 |
 | 图片加载 | `feature/homework/ChaoxingImageLoader.kt` | 带 Cookie 的远程图 / 本地 / SAF 图加载（LRU 48） |
 | 超星登录半屏 | `feature/homework/ChaoxingLoginSheet.kt` | WebView 登录 + 手动 Cookie |
 | 超星 WebView 页 | `feature/homework/ChaoxingWebActivity.kt` | 作业 / 附件在线预览、JS 桥、保存预览图（Manifest 已注册） |
 | 作业桌面组件 | `feature/homework/widget/HomeworkWidgetProvider.kt` | 未完成作业列表；逾期保留窗口 SP `homework_widget_settings_v1`；动作 `…homework_widget.ACTION_REFRESH` |
+| **作业/考试截止提醒配置半屏** | `feature/homework/reminder/DeadlineReminderSheet.kt` | MIUIX 半屏配置：总开关、作业截止与考试结束独立开关及预设/自定义提前时长（5–10080 分钟）、Android 13+ 通知权限引导与 Android 12+ 精确闹钟降级提示 |
 | 文件 Tab | `feature/files/FilesScreen.kt` | 合集 + 独立 / SAF 文件、搜索排序筛选、关联编辑、删除确认 |
 | 合集详情半屏 | `feature/files/HomeworkCollectionDetailSheet.kt` | 附件 / 页缩略、三级删除确认 |
 | 连续阅读器 | `feature/files/DocumentPreviewReaderOverlay.kt` | 全屏纵向阅读、缩放、页码、状态记忆 |
@@ -188,9 +191,9 @@ MainActivity / ZhixuApplication
 |---|---|---|
 | Room 数据库（共用） | `HomeworkDatabase.kt` | `chaoxing_homework.db` **version 12**，16 个实体、3 个 DAO（`HomeworkDao`、`CourseBackgroundDao`、`CourseSubjectDao`），迁移 `MIGRATION_1_2` … `MIGRATION_11_12` |
 | 领域模型 | `HomeworkModels.kt` | `TaskType`/`TaskStatus`/`Subject` 等与数据类 |
-| 同步引擎 | `HomeworkSyncEngine.kt` | 课程 / 作业 / 考试独立管线、状态历史、预算化详情补全；`TaskBuckets` |
+| 同步引擎 | `HomeworkSyncEngine.kt` | `Semaphore` 有界并发按课程拉取作业/考试与预算化详情补全、增量对比写库（无变化跳过写入与 UI 刷新）、精确返回 `HomeworkStatusChange` 状态变更清单与耗时；`TaskBuckets` |
 | 网络源 | `ChaoxingSource.kt` | 课程、`workList`、`examList`、详情、打开链接重新解析 |
-| HTTP 封装 | `ChaoxingHttp.kt` | OkHttp；Cookie 仅发往 `chaoxing.com` |
+| HTTP 封装 | `ChaoxingHttp.kt` | OkHttp（透明 Gzip 压缩、keep-alive 连接池 `ConnectionPool(8, 5m)` 与单主机并发调度器）；Cookie 仅发往 `chaoxing.com` |
 | 列表 / 参数解析 | `ChaoxingParsers.kt` | 端点常量、列表解析、答题 URL 参数 |
 | 详情解析 | `ChaoxingDetailParser.kt` | 题目 / 选项 / 附件抽取、文本清洗 |
 | Cookie 保险库 | `ChaoxingCookieVault.kt` | Keystore 加密（SP `chaoxing_cookie_vault_v1`）、WebView 注入 / 收割 |
@@ -198,6 +201,7 @@ MainActivity / ZhixuApplication
 | 预览图保存 | `ChaoxingPreviewImageSaver.kt` | 多级捕获，保存至 `filesDir/homework_preview_images/`，写合集相关表 |
 | 附件下载 + 打开 | `HomeworkAttachmentDownloader.kt` | `HomeworkAttachmentDownloader`（**当前未被 ViewModel / WebActivity 实例化**，仅测试覆盖）；`LocalFileOpener` 被活动代码使用 |
 | 作业科目分类 | `SubjectClassifier.kt` | 课程名 → 14 类 `Subject` |
+| **作业/考试截止提醒后台调度（`data/homework/reminder/`）** | `DeadlineReminderModels.kt`（配置模型、纯规划器 `DeadlineReminderPolicy`、`taskKey\|dueAt\|leadMinutes` 指纹去重与临近截止边界判定）、`DeadlineReminderStore.kt`（SP `deadline_reminder_prefs_v1` 持久化配置/排程表/原子去重记录）、`DeadlineReminderNotifier.kt`（独立渠道 `zhixu_deadline_reminder`、防覆盖唯一通知 ID、深链直达作业/考试详情）、`DeadlineReminderScheduler.kt`（`Mutex` 互斥、`AlarmManager` 按需精确/非精确降级调度、数据同步/变更/重启自动重排）、`DeadlineReminderReceiver.kt`（`goAsync()` 异步查库复核与去重触发） | 复用 `HomeworkDatabase`（`tasks` 表的 `WORK` 与 `EXAM`）、`MainActivity` 作业深链、`ScheduleSystemEventReceiver`、`ScheduleMaintenanceWorker` |
 
 ---
 
@@ -220,9 +224,9 @@ MainActivity / ZhixuApplication
 
 | 功能 | 文件 | 职责 |
 |---|---|---|
-| 设置页 | `feature/settings/SettingsScreen.kt` | 外观 / 视图 / 彩蛋 / 学校源 / 教学周 / 同步月数 / 提醒 / 日历 / 小组件设置 / 一言 / Dock 光学 / 更新通道与检查 |
-| 更新 ViewModel | `feature/update/UpdateViewModel.kt` | 双渠道仓库、24h 自动检查、下载→校验→安装、回前台恢复 |
-| 更新 UI | `feature/update/UpdateDialog.kt` | 更新半屏与浮动横幅 |
+| 设置页 | `feature/settings/SettingsScreen.kt` | 外观 / 视图 / 作业卡片风格（默认/几何） / 彩蛋 / 学校源 / 教学周 / 同步月数 / 后台同步 / 课前提醒 / 作业与考试截止提醒 / 日历 / 小组件设置 / 一言 / Dock 光学 / 更新通道与检查 |
+| 更新 ViewModel | `feature/update/UpdateViewModel.kt` | 双渠道仓库、24h 自动检查、检测到新版本触发居中强提醒弹窗（单会话按版本去重）、下载→校验→安装、回前台恢复 |
+| 更新 UI | `feature/update/UpdateDialog.kt` | `UpdateStrongPromptDialog`（MIUIX 居中弹窗强提醒，展示版本/大小/更新日志并支持一键立即更新）、`UpdateDialog`（更新详情与下载进度半屏）与浮动横幅 |
 | 渠道与持久化 | `data/update/UpdateChannel.kt` | `GITEE`（默认，`Okia114/ZHIXU`）/ `GITHUB`（`roninVW/ZHIXU`）；SP `zhixu_update_channel_prefs_v1` |
 | 元数据与状态机 | `data/update/UpdateMetadata.kt` | `zhixu-update.json` 严格解析（schema 1）、`UpdateUiState` |
 | 渠道服务 | `data/update/GiteeReleaseService.kt`、`data/update/GitHubReleaseService.kt` | 各自 Release API、ETag、强制 HTTPS |
@@ -261,7 +265,7 @@ MainActivity / ZhixuApplication
 | Application | `.ZhixuApplication` | §2 |
 | Activity | `.MainActivity`（LAUNCHER，`singleTop`）、`.feature.homework.ChaoxingWebActivity` | |
 | Service | `.data.vpn.PortalCaptureVpnService`（前台，`specialUse`）、`.feature.schedule.widget.WidgetRefreshJobService`（JobService） | |
-| Receiver | `ScheduleWidgetProvider`、`HomeworkWidgetProvider`、`CourseReminderReceiver`（不导出）、`ScheduleSystemEventReceiver`（BOOT / TIME_SET / TIMEZONE / DATE / PACKAGE_REPLACED） | |
+| Receiver | `ScheduleWidgetProvider`、`HomeworkWidgetProvider`、`CourseReminderReceiver`（不导出）、`DeadlineReminderReceiver`（不导出）、`ScheduleSystemEventReceiver`（BOOT / TIME_SET / TIMEZONE / DATE / PACKAGE_REPLACED） | |
 | Provider | `androidx.core.content.FileProvider`，路径见 `res/xml/file_paths.xml`（`homework_attachments/`、`apk_updates/`） | |
 | 网络安全 | `res/xml/network_security_config.xml`（允许明文，用于用户配置的校园门户与环回） | |
 | 权限 | INTERNET、ACCESS_NETWORK_STATE、FOREGROUND_SERVICE(+SPECIAL_USE)、POST_NOTIFICATIONS、REQUEST_INSTALL_PACKAGES、RECEIVE_BOOT_COMPLETED、SCHEDULE_EXACT_ALARM、READ/WRITE_CALENDAR | |
@@ -295,7 +299,10 @@ MainActivity / ZhixuApplication
 | `ChaoxingHomeworkUnitTest.kt` | 作业解析 / 同步引擎 / 附件解析下载 / Cookie 保险库 / 预览图保存 / 打开链接 |
 | `ChaoxingScheduleUnitTest.kt` | 超星课表解析、周次计算、整学期同步 |
 | `CourseBackgroundUnitTest.kt` | 背景身份与优先级、颜色与几何、平铺 / 渐进模糊、转场数学、GIF、临时裁剪内存上限、小组件相关、高刷策略、已结束暗化 |
+| `CourseSubjectRedesignUnitTest.kt` | 教务多形态科目字段提取（顶层/嵌套/字符串 `extend`/备注/`extraRawJson`）、保留教务原始科目、手动/教务/自动优先级、无断词短徽标与汇总排序 |
+| `DeadlineReminderUnitTest.kt` | 作业/考试截止提醒总开关与分类开关、已完成/已过期/演示任务过滤、临近截止立即触发与指纹去重、截止延期/提前时长修改重排、触发期二次复核及并发任务独立通知 ID |
 | `DualSchoolTimeConfigUnitTest.kt` | 节次推断、双学校独立配置、时间输入校验 |
+| `GeometricHomeworkUnitTest.kt` | 作业卡片风格、15px 左黄条、40% 透明 Material Symbols Sharp 矢量路径解析、1300ms 四阶段反色覆盖与 4×35ms 绘制中仅对勾闪烁、100ms 自上而下队列与取消、刷新单飞合并、并发同步提速与无变化跳写 |
 | `GitHubUpdateUnitTest.kt` | 更新评估、GitHub / Gitee 渠道、下载与校验 |
 | `HitokotoAndHalfSheetUnitTest.kt` | 一言解析 / 断行 / 动效状态机、半屏阈值 |
 | `ScheduleExtensionsUnitTest.kt` | 展开器、提醒调度、日历导出、小组件边界与刷新、作业小组件、彩蛋 |
@@ -323,6 +330,8 @@ MainActivity / ZhixuApplication
 | 一言设置 / 缓存语句 | SP `hitokoto_settings_v1` |
 | 彩蛋开关 | SP `schedule_easter_egg_prefs_v1` |
 | 课表小组件设置 | SP `schedule_widget_settings_v1` |
+| 作业卡片风格（默认 / 几何） | SP `homework_card_style_prefs_v1` |
+| 作业/考试截止提醒配置与去重记录 | SP `deadline_reminder_prefs_v1`（仅非敏感配置、排程表与已发指纹） |
 | 作业小组件设置 | SP `homework_widget_settings_v1` |
 | 后台定时同步与凭证状态 | SP `schedule_maintenance_prefs_v1`（仅脱敏状态与配置，不含明文凭证） |
 | 更新渠道 / 缓存 | SP `zhixu_update_channel_prefs_v1`、`zhixu_github_update_cache_v1`、`zhixu_gitee_update_cache_v1` |

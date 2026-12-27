@@ -64,6 +64,8 @@ import com.zhixu.app.core.LocalAppState
 import com.zhixu.app.data.homework.AttachmentFileType
 import com.zhixu.app.data.homework.LocalSavedFile
 import com.zhixu.app.data.schedule.CourseSubjectClassifier
+import com.zhixu.app.data.schedule.ResolvedCourseSubject
+import com.zhixu.app.data.schedule.SubjectCategorySource
 import com.zhixu.app.data.schedule.background.CourseBackgroundGifEngine
 import com.zhixu.app.data.schedule.background.CourseBackgroundImageStore
 import com.zhixu.app.data.schedule.background.CourseBackgroundMath
@@ -111,6 +113,10 @@ fun CourseDetailSheet(
     isCustomColor: Boolean = false,
     resolvedBackground: ResolvedCourseBackground? = null,
     resolvedSubjectCategory: String? = null,
+    resolvedSubjectDetail: ResolvedCourseSubject? = null,
+    availableSubjects: List<String> = emptyList(),
+    onUpdateSubjectCategory: ((CourseItem, String) -> Unit)? = null,
+    onResetSubjectCategory: ((CourseItem) -> Unit)? = null,
     linkedFiles: List<LocalSavedFile> = emptyList(),
     imageLoader: ChaoxingImageLoader? = null,
     onOpenLinkedFile: ((LocalSavedFile) -> Unit)? = null,
@@ -174,8 +180,18 @@ fun CourseDetailSheet(
             } else {
                 null
             }
-            val effectiveSubject = resolvedSubjectCategory?.takeIf { it.isNotBlank() }
-                ?: CourseSubjectClassifier.resolveCategory(displayCourse)
+            val effectiveSubjectDetail = resolvedSubjectDetail ?: run {
+                val base = CourseSubjectClassifier.resolveDetailed(displayCourse)
+                val overrideCat = resolvedSubjectCategory?.takeIf { it.isNotBlank() }
+                if (overrideCat != null && overrideCat != base.category) {
+                    base.copy(category = overrideCat)
+                } else {
+                    base
+                }
+            }
+            val effectiveSubject = effectiveSubjectDetail.category
+            val subjectAccent = CourseSubjectClassifier.accentColorFor(effectiveSubject, isDark)
+            var showSubjectEditDialog by remember(displayCourse.id) { mutableStateOf(false) }
 
             Column(
                 modifier = Modifier
@@ -189,7 +205,7 @@ fun CourseDetailSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     MiuixTagBadge(text = displayCourse.displayTypeName, accent = palette.accent)
-                    MiuixTagBadge(text = "科目 · $effectiveSubject", accent = MiuixTheme.colorScheme.primary)
+                    MiuixTagBadge(text = "科目 · $effectiveSubject", accent = subjectAccent)
                     if (displayCourse.isAllDay) {
                         MiuixTagBadge(
                             text = "全天事件",
@@ -236,6 +252,63 @@ fun CourseDetailSheet(
                                 displayCourse.displayTypeName
                             }
                         )
+                        HorizontalDivider()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tag,
+                                contentDescription = null,
+                                tint = subjectAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "所属科目",
+                                    style = MiuixTheme.textStyles.footnote1,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = effectiveSubject,
+                                        style = MiuixTheme.textStyles.body1,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MiuixTheme.colorScheme.onSurface
+                                    )
+                                    MiuixTagBadge(
+                                        text = effectiveSubjectDetail.source.label,
+                                        accent = when (effectiveSubjectDetail.source) {
+                                            SubjectCategorySource.REMOTE_METADATA -> MiuixTheme.colorScheme.primary
+                                            SubjectCategorySource.MANUAL_OVERRIDE -> subjectAccent
+                                            SubjectCategorySource.AUTO_INFERRED -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        }
+                                    )
+                                }
+                                val rawHint = effectiveSubjectDetail.rawRemoteHint
+                                if (!rawHint.isNullOrBlank() && rawHint != effectiveSubject) {
+                                    Text(
+                                        text = "教务原始字段：$rawHint",
+                                        style = MiuixTheme.textStyles.footnote1,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (onUpdateSubjectCategory != null) {
+                                SmallStepPill("修改科目") {
+                                    showSubjectEditDialog = true
+                                }
+                            }
+                        }
                         HorizontalDivider()
                         DetailInfoRow(
                             icon = Icons.Rounded.CalendarMonth,
@@ -766,6 +839,21 @@ fun CourseDetailSheet(
                     )
                 }
             }
+
+            CourseSubjectEditDialog(
+                show = showSubjectEditDialog,
+                courseTitle = displayCourse.title,
+                currentResolved = effectiveSubjectDetail,
+                availableSubjects = availableSubjects,
+                isDark = isDark,
+                onConfirmSubject = { chosen ->
+                    onUpdateSubjectCategory?.invoke(displayCourse, chosen)
+                },
+                onResetToAuto = {
+                    onResetSubjectCategory?.invoke(displayCourse)
+                },
+                onDismiss = { showSubjectEditDialog = false }
+            )
         }
     }
 }
