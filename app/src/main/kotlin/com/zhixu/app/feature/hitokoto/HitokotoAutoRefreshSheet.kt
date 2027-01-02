@@ -31,13 +31,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zhixu.app.data.hitokoto.HitokotoSettings
 import com.zhixu.app.ui.components.MiuixHalfSheet
+import com.zhixu.app.ui.adaptive.Card
+import com.zhixu.app.ui.adaptive.SmallTitle
+import com.zhixu.app.ui.adaptive.TextButton
+import com.zhixu.app.ui.adaptive.TextField
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**

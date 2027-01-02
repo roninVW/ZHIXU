@@ -83,16 +83,15 @@ import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Button
+import com.zhixu.app.ui.adaptive.AdaptivePullToRefresh
+import com.zhixu.app.ui.adaptive.Button
+import com.zhixu.app.ui.adaptive.IconButton
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.TabRowWithContour
+import com.zhixu.app.ui.adaptive.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.PullToRefresh
-import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private val BoardTypeTabs = listOf("作业", "考试")
@@ -341,8 +340,7 @@ fun HomeworkScreen(
                 }
             }
         ) { topBarInset ->
-            val pullToRefreshState = rememberPullToRefreshState()
-            PullToRefresh(
+            AdaptivePullToRefresh(
                 isRefreshing = refreshState.isPullRefreshing,
                 onRefresh = {
                     if (uiState.isLoggedIn) {
@@ -351,7 +349,6 @@ fun HomeworkScreen(
                         viewModel.setShowLoginSheet(true)
                     }
                 },
-                pullToRefreshState = pullToRefreshState,
                 contentPadding = PaddingValues(top = topBarInset),
                 refreshTexts = HomeworkPullRefreshTexts,
                 modifier = Modifier.fillMaxSize()

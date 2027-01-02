@@ -16,8 +16,8 @@ val configuredPortalHost: String = (
         ?: ""
     ).trim()
 
-val appVersionName = "1.6.0"
-val appVersionCode = 13
+val appVersionName = "1.7.0"
+val appVersionCode = 14
 
 android {
     namespace = "com.zhixu.app"
@@ -57,6 +57,12 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        // Trim Glasmio's 71MB full SF Symbols catalog down to the trimmed shard 0.sfc in app/src/main/assets
+        val unusedSfShards = (1..99).joinToString(":") { "!$it.sfc" }
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~:$unusedSfShards"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -83,6 +89,8 @@ dependencies {
     implementation(libs.kyant.shapes)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.preference)
+    implementation(libs.glasmio.scaffold)
+    implementation(libs.glasmio.preference)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)

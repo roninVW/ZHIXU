@@ -43,11 +43,11 @@ import com.zhixu.app.data.update.UpdateChannel
 import com.zhixu.app.data.update.UpdateUiState
 import com.zhixu.app.data.update.VerifiedUpdatePackage
 import com.zhixu.app.ui.components.MiuixHalfSheet
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
 import java.util.Date

@@ -29,12 +29,17 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.kyant.backdrop.Backdrop
+import com.zhixu.app.ui.adaptive.IconButton
+import com.zhixu.app.ui.adaptive.isLiquidGlassTheme
+import com.zhixu.app.ui.adaptive.liquidGlassButtonFeedback
+import io.github.neoruaa.glasmio.core.GlasmioTheme
+import io.github.neoruaa.glasmio.ui.GlasmioListRow
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentColors
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -294,53 +299,105 @@ fun LiquidDropdownPreference(
         anchorContent = null
     )
 
-    BasicComponent(
-        modifier = modifier.liquidSubmenuAnchorRow(anchor),
-        title = title,
-        titleColor = titleColor,
-        summary = summary,
-        summaryColor = summaryColor,
-        startAction = startAction,
-        endActions = {
-            Row(
-                modifier = Modifier.liquidSubmenuAnchorValue(anchor, trackBounds = true),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (showValue && selectedLabel.isNotEmpty()) {
-                    Text(
-                        text = selectedLabel,
-                        modifier = Modifier
-                            .padding(end = 6.dp)
-                            .weight(1f, fill = false),
-                        fontSize = MiuixTheme.textStyles.body2.fontSize,
-                        color = actionColor,
-                        textAlign = TextAlign.End,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+    if (isLiquidGlassTheme) {
+        GlasmioListRow(
+            title = title,
+            modifier = modifier
+                .liquidSubmenuAnchorRow(anchor)
+                .liquidGlassButtonFeedback(
+                    enabled = actualEnabled,
+                    shape = RoundedCornerShape(14.dp),
+                    intensity = 0.42f
+                ),
+            subtitle = summary,
+            leading = startAction,
+            onClick = {
+                if (!actualEnabled) return@GlasmioListRow
+                val next = !expanded
+                if (next) {
+                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                }
+                setExpanded(next)
+            },
+            trailing = {
+                Row(
+                    modifier = Modifier.liquidSubmenuAnchorValue(anchor, trackBounds = true),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (showValue && selectedLabel.isNotEmpty()) {
+                        Text(
+                            text = selectedLabel,
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .weight(1f, fill = false),
+                            fontSize = MiuixTheme.textStyles.body2.fontSize,
+                            color = GlasmioTheme.colors.secondaryContent,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.UnfoldMore,
+                        contentDescription = null,
+                        tint = GlasmioTheme.colors.secondaryContent,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.UnfoldMore,
-                    contentDescription = null,
-                    tint = actionColor,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        },
-        bottomAction = bottomAction,
-        insideMargin = insideMargin,
-        onClick = {
-            if (!actualEnabled) return@BasicComponent
-            val next = !expanded
-            if (next) {
-                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-            }
-            setExpanded(next)
-        },
-        role = Role.DropdownList,
-        holdDownState = expanded,
-        enabled = actualEnabled
-    )
+            },
+            showTopSeparator = false,
+            enabled = actualEnabled,
+            showDisclosure = false
+        )
+    } else {
+        BasicComponent(
+            modifier = modifier.liquidSubmenuAnchorRow(anchor),
+            title = title,
+            titleColor = titleColor,
+            summary = summary,
+            summaryColor = summaryColor,
+            startAction = startAction,
+            endActions = {
+                Row(
+                    modifier = Modifier.liquidSubmenuAnchorValue(anchor, trackBounds = true),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (showValue && selectedLabel.isNotEmpty()) {
+                        Text(
+                            text = selectedLabel,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .weight(1f, fill = false),
+                            fontSize = MiuixTheme.textStyles.body2.fontSize,
+                            color = actionColor,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.UnfoldMore,
+                        contentDescription = null,
+                        tint = actionColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            },
+            bottomAction = bottomAction,
+            insideMargin = insideMargin,
+            onClick = {
+                if (!actualEnabled) return@BasicComponent
+                val next = !expanded
+                if (next) {
+                    haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                }
+                setExpanded(next)
+            },
+            role = Role.DropdownList,
+            holdDownState = expanded,
+            enabled = actualEnabled
+        )
+    }
 }
 
 @Composable

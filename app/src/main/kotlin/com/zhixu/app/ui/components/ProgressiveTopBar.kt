@@ -43,6 +43,8 @@ import com.zhixu.app.feature.hitokoto.DynamicHitokotoOverlay
 import com.zhixu.app.feature.hitokoto.HitokotoMotionMath
 import com.zhixu.app.feature.hitokoto.LocalHitokotoAmbient
 import com.zhixu.app.feature.hitokoto.LocalIsActivePage
+import com.zhixu.app.ui.adaptive.isLiquidGlassTheme
+import io.github.neoruaa.glasmio.core.GlasmioTheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 enum class TopBarBlurStyle {
@@ -237,7 +239,11 @@ fun ProgressivePageScaffold(
 ) {
     val density = LocalDensity.current
     val screenHeightDp = LocalConfiguration.current.screenHeightDp.coerceAtLeast(320)
-    val surfaceColor = MiuixTheme.colorScheme.surface
+    val surfaceColor = if (isLiquidGlassTheme) {
+        GlasmioTheme.colors.groupedBackground
+    } else {
+        MiuixTheme.colorScheme.surface
+    }
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val hitokotoAmbient = LocalHitokotoAmbient.current
     val isActivePage = LocalIsActivePage.current

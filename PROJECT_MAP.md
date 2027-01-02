@@ -22,12 +22,12 @@
 |---|---|
 | 应用 | 知序 ZHIXU（Android，包名 `com.zhixu.app`） |
 | 工程结构 | 单模块：`:app`（`settings.gradle.kts`，`rootProject.name = "LiquidGlassApp"`） |
-| 语言 / UI | Kotlin + Jetpack Compose；MIUIX（`top.yukonga.miuix.kmp`）组件 + Kyant Backdrop 液态玻璃 |
-| 最低 / 目标 SDK | `minSdk = 24` / `targetSdk = 37`（`app/build.gradle.kts`） |
+| 语言 / UI | Kotlin + Jetpack Compose；可切换主题：MIUIX（`top.yukonga.miuix.kmp`）与 Glasmio（`io.github.neoruaa.glasmio` 液态玻璃组件，API 31+）+ Kyant Backdrop 液态玻璃与按钮触控反馈 |
+| 最低 / 目标 SDK | `minSdk = 24` / `targetSdk = 37`（`app/build.gradle.kts`；Glasmio 仅在 API 31+ 启用，`AndroidManifest.xml` 使用 `tools:overrideLibrary` 保留 API 24 兼容） |
 | 版本 | `app/build.gradle.kts` 中 `appVersionName` / `appVersionCode` |
 | 本地存储 | Room（`chaoxing_homework.db`，当前 version 12）、SharedPreferences、`filesDir` JSON/图片文件、Keystore 加密文件 |
 | 网络 | OkHttp（超星 / Hitokoto / 更新）、`HttpURLConnection`（校园门户）、本地 VPN/代理抓包 |
-| 依赖版本表 | `gradle/libs.versions.toml`（Room 2.7.0、OkHttp 4.12.0、Jsoup 1.18.3、miuix 0.9.4、backdrop 2.0.2 等） |
+| 依赖版本表 | `gradle/libs.versions.toml`（Room 2.7.0、OkHttp 4.12.0、Jsoup 1.18.3、miuix 0.9.4、glasmio 0.1.8、backdrop 2.0.2 等） |
 | 源码根 | `app/src/main/kotlin/com/zhixu/app/`（下文简写为 `…/app/`） |
 
 ### 1.1 顶层目录
@@ -279,9 +279,10 @@ MainActivity / ZhixuApplication
 | 页面脚手架（4 个 Tab 共用） | `ui/components/ProgressiveTopBar.kt`（`ProgressivePageScaffold`） | 活动 |
 | 折叠标题 | `ui/components/CollapsingPageTitle.kt` | 活动 |
 | 背景模糊（渐进 / 均匀磨砂） | `ui/components/ProgressiveBackdropBlur.kt` | 活动 |
-| 统一半屏容器（11 处使用） | `ui/components/MiuixHalfSheet.kt`（内置嵌套 `LiquidSubmenuHost` 供半屏内子菜单采样与无裁剪渲染） | 活动 |
-| **独立毛玻璃子菜单模块（`LiquidSubmenu`）** | `ui/submenu/LiquidSubmenu.kt`（公开 API：`LiquidSubmenuHost`、`LiquidIconSubmenu`、`LiquidSubmenu`、`LiquidDropdownPreference`）、`LiquidSubmenuModel.kt`（数据模型与主题色微透明毛玻璃 Token）、`LiquidSubmenuMotion.kt`（双弹簧 Folme 物理、Transform / DropdownArc 轨迹、安全区边缘避让与上下翻转）、`LiquidSubmenuState.kt`（锚点坐标追踪、关闭速度回弹、宿主状态机）、`LiquidSubmenuRenderer.kt`（复用 `kyant0:backdrop` 的主题色微透明磨砂表面与降级方案、前景菜单行） | 活动（全面替代全项目 12 处原 MIUIX 子菜单） |
-| MIUIX 主题桥接 | `ui/miuix/MiuixAppTheme.kt`（`HybridAppTheme`） | 活动 |
+| 统一半屏容器（11 处使用） | `ui/components/MiuixHalfSheet.kt`（内置嵌套 `LiquidSubmenuHost`；液态玻璃主题下自动切换为 `GlasmioSheetSurface` 实时采样玻璃面板） | 活动 |
+| **可切换液态玻璃主题与自适应组件桥接（`ui/adaptive/`）** | `AppUiThemeStyle.kt`（`MIUIX` / `LIQUID_GLASS` 枚举、SP `app_ui_theme_style_prefs_v1` 持久化、`AppUiThemeStore` API 31+ 安全回退与 `LocalUiThemeStyle`）、`LiquidButtonTouchFeedback.kt`（仿 `Kyant0/AndroidLiquidGlass` 的弹簧果冻缩放、橡胶阻力拖拽形变与触摸点径向高光 `AGSL RuntimeShader`，被动指针监听不抢点击与滚动）、`ZhixuAdaptiveComponents.kt`（全项目 MIUIX ↔ Glasmio 0.1.8 无缝映射：`Button`/`TextButton`/`IconButton`/`Card`/`SmallTitle`/`HorizontalDivider`/`InfiniteProgressIndicator`/`Slider`/`TabRowWithContour`/`TextField`/`SwitchPreference`/`ArrowPreference`/`SliderPreference`/`OverlayDialog`/`AdaptiveSearchBar`/`AdaptivePullToRefresh`，所有 Glasmio 按钮均附加液态触控反馈） | 活动（覆盖全应用与 `ChaoxingWebActivity`） |
+| **独立毛玻璃子菜单模块（`LiquidSubmenu`）** | `ui/submenu/LiquidSubmenu.kt`（公开 API：`LiquidSubmenuHost`、`LiquidIconSubmenu`、`LiquidSubmenu`、`LiquidDropdownPreference`；液态玻璃主题下自动使用 `GlasmioListRow` 与 `GlasmioIconButton`）、`LiquidSubmenuModel.kt`（数据模型与主题色微透明毛玻璃 Token）、`LiquidSubmenuMotion.kt`（双弹簧 Folme 物理、Transform / DropdownArc 轨迹、安全区边缘避让与上下翻转）、`LiquidSubmenuState.kt`（锚点坐标追踪、关闭速度回弹、宿主状态机）、`LiquidSubmenuRenderer.kt`（复用 `kyant0:backdrop` 的主题色微透明磨砂表面与降级方案、前景菜单行） | 活动（全面替代全项目 12 处原 MIUIX 子菜单） |
+| 混合主题桥接 | `ui/miuix/MiuixAppTheme.kt`（`HybridAppTheme`：同时桥接 `MiuixTheme`、`GlasmioTheme` 与 `LiquidGlassTheme`；`LiquidGlassScaffold.kt` 在液态玻璃模式下自动挂载 `GlasmioBackdropHost` 与页级 `LocalBlurBackdrop`） | 活动 |
 | 标签 / 统计卡片 | `ui/miuix/MiuixComponents.kt` | `MiuixTagBadge` 活动；`MiuixStatCard` **【未引用】** |
 | 液态玻璃主题 | `ui/theme/Color.kt`、`GlassTokens.kt`、`Theme.kt` | 活动（主要用于 Dock） |
 | Dock 物理 / 手势 | `glass/DampedDragAnimation.kt`、`DragGestureInspector.kt`、`InteractiveHighlight.kt` | 活动（Dock 使用） |
@@ -307,6 +308,7 @@ MainActivity / ZhixuApplication
 | `HitokotoAndHalfSheetUnitTest.kt` | 一言解析 / 断行 / 动效状态机、半屏阈值 |
 | `ScheduleExtensionsUnitTest.kt` | 展开器、提醒调度、日历导出、小组件边界与刷新、作业小组件、彩蛋 |
 | `ScheduleMaintenanceUnitTest.kt` | HTTP 状态分类、5 态凭证健康评估、响应头合法续期合并、课程指纹变化检测、过期通知冷却去重、触发合并、WorkManager 有界重试策略 |
+| `ui/adaptive/AdaptiveLiquidGlassThemeUnitTest.kt` | 界面风格持久化解析、API 31+ 液态玻璃安全回退、Kyant0 风格按压缩放与拖拽橡胶形变物理 |
 | `ui/submenu/LiquidSubmenuUnitTest.kt` | 子菜单 Folme 双弹簧非对称物理、安全区避让与自动翻转、Transform / DropdownArc 几何帧、宿主中途反向与切换状态机 |
 | `UiTransitionUnitTest.kt` | 顶栏模糊分层、页面轨道偏移、折叠标题、周切换对账、VPN 过滤 / 包校验 |
 
@@ -330,6 +332,7 @@ MainActivity / ZhixuApplication
 | 一言设置 / 缓存语句 | SP `hitokoto_settings_v1` |
 | 彩蛋开关 | SP `schedule_easter_egg_prefs_v1` |
 | 课表小组件设置 | SP `schedule_widget_settings_v1` |
+| 界面风格（MIUIX / 液态玻璃） | SP `app_ui_theme_style_prefs_v1`（`ui_theme_style`） |
 | 作业卡片风格（默认 / 几何） | SP `homework_card_style_prefs_v1` |
 | 作业/考试截止提醒配置与去重记录 | SP `deadline_reminder_prefs_v1`（仅非敏感配置、排程表与已发指纹） |
 | 作业小组件设置 | SP `homework_widget_settings_v1` |
@@ -348,6 +351,7 @@ MainActivity / ZhixuApplication
 | 改课程背景数据结构 / 优先级 | `CourseBackgroundModels.kt` → `CourseBackgroundRepository.kt` → `CourseBackgroundSheet.kt` → 两课表视图 → `ScheduleWidgetProvider.kt`（`resolveForWidget`）→ 转场构建函数 |
 | 改小组件展示 / 刷新 | `ScheduleWidgetProvider.kt` / `HomeworkWidgetProvider.kt` 与 `ScheduleWidgetRefreshCoordinator.kt`（两组件共用同一套刷新与闹钟）→ 布局 `res/layout/widget_*.xml` |
 | 改半屏 Sheet 的挂载 / 入口 | `LiquidGlassScaffold.kt`（统一挂载点）+ 对应 Screen |
+| 新增 UI 控件 / 页面 | 交互组件优先从 `com.zhixu.app.ui.adaptive.*` 导入，避免直接引用 `top.yukonga.miuix.kmp.*` 控件导致切换液态玻璃主题时漏切；新增按钮类 Glasmio 组件需挂载 `Modifier.liquidGlassButtonFeedback(...)` |
 | 新增 / 改子菜单入口 | 统一使用 `ui/submenu/`（顶栏/动作菜单用 `LiquidIconSubmenu` / `LiquidSubmenu`，设置行选择器用 `LiquidDropdownPreference`）；根宿主在 `LiquidGlassScaffold.kt`（复用 `rootBackdrop`），半屏宿主在 `MiuixHalfSheet.kt`（按需记录 `sheetBackdrop`）。已替换原 MIUIX 子菜单共 12 处：`ScheduleScreen.kt`(1)、`FilesScreen.kt`(1)、`ScheduleAuthScreen.kt`(1)、`CourseDialogs.kt`(1)、`SettingsScreen.kt`(8) |
 | 改深链 | `MainActivity.kt` 常量 + `CourseReminderReceiver`、两个 Provider、`LiquidGlassScaffold` |
 | 改更新渠道 / 元数据格式 | `UpdateChannel.kt`、`UpdateMetadata.kt`、`UpdateChecker.kt`、`.github/workflows/main.yml`、`docs/RELEASE_GUIDE.md`、`zhixu-update.json` 生成流程 |

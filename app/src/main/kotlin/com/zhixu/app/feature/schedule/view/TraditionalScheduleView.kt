@@ -64,13 +64,13 @@ import com.zhixu.app.feature.schedule.model.ScheduleUiState
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetProvider
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.miuix.MiuixTagBadge
+import com.zhixu.app.ui.adaptive.Card
+import com.zhixu.app.ui.adaptive.SmallTitle
+import com.zhixu.app.ui.adaptive.TabRowWithContour
+import com.zhixu.app.ui.adaptive.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.SmallTitle
-import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 

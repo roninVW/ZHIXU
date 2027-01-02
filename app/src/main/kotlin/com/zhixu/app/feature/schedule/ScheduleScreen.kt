@@ -80,8 +80,8 @@ import com.zhixu.app.ui.components.rememberScrollCollapseProgress
 import com.zhixu.app.ui.submenu.LiquidIconSubmenu
 import com.zhixu.app.ui.submenu.LiquidSubmenuGroup
 import com.zhixu.app.ui.submenu.LiquidSubmenuItem
+import com.zhixu.app.ui.adaptive.IconButton
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 

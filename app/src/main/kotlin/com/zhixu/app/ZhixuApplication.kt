@@ -10,6 +10,7 @@ import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.feature.homework.geometric.HomeworkCardStyleStore
 import com.zhixu.app.feature.schedule.widget.ScheduleWidgetRefreshCoordinator
 import com.zhixu.app.feature.schedule.widget.WidgetRefreshReason
+import com.zhixu.app.ui.adaptive.AppUiThemeStore
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -38,6 +39,7 @@ class ZhixuApplication : Application() {
 
         // Preload bundled Noto Serif SC font off the main thread for instant Hitokoto serif rendering
         HitokotoTypography.preloadAsync(appContext)
+        AppUiThemeStore.ensureInitialized(appContext)
         HomeworkCardStyleStore.ensureInitialized(appContext)
         if (DeadlineReminderStore.ensureLoaded(appContext).enabled) {
             DeadlineReminderScheduler.rescheduleAsync(appContext)

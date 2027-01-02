@@ -27,6 +27,8 @@ import com.kyant.backdrop.drawPlainBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.runtimeShaderEffect
 import com.kyant.backdrop.isRuntimeShaderSupported
+import com.zhixu.app.ui.adaptive.isLiquidGlassTheme
+import io.github.neoruaa.glasmio.core.GlasmioTheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 object TopBlurLayerDefaults {
@@ -128,7 +130,11 @@ fun UnifiedPageScaffold(
     actions: (@Composable RowScope.() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val surfaceColor = MiuixTheme.colorScheme.surface
+    val surfaceColor = if (isLiquidGlassTheme) {
+        GlasmioTheme.colors.groupedBackground
+    } else {
+        MiuixTheme.colorScheme.surface
+    }
     val pageContentBackdrop = rememberLayerBackdrop(onDraw = {
         drawRect(surfaceColor)
         drawContent()

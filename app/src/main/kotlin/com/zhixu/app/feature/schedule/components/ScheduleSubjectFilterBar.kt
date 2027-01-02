@@ -37,11 +37,11 @@ import androidx.compose.ui.unit.sp
 import com.zhixu.app.data.schedule.CourseSubjectClassifier
 import com.zhixu.app.data.schedule.ResolvedCourseSubject
 import com.zhixu.app.data.schedule.SubjectCategorySource
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.TextButton
+import com.zhixu.app.ui.adaptive.TextField
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**

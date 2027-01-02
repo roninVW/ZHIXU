@@ -58,11 +58,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.zhixu.app.ui.adaptive.IconButton
+import com.zhixu.app.ui.adaptive.isLiquidGlassTheme
 import com.zhixu.app.ui.submenu.LiquidSubmenuHost
 import com.zhixu.app.ui.submenu.rememberLiquidSubmenuHostController
+import io.github.neoruaa.glasmio.core.GlasmioTheme
+import io.github.neoruaa.glasmio.glass.LocalBlurBackdrop
+import io.github.neoruaa.glasmio.ui.GlasmioSheetSurface
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -177,8 +181,13 @@ fun MiuixHalfSheet(
 
     if (!shouldRender) return
 
+    val useGlasmio = isLiquidGlassTheme
     val submenuController = rememberLiquidSubmenuHostController()
-    val sheetBackdropFill = MiuixTheme.colorScheme.surface
+    val sheetBackdropFill = if (useGlasmio) {
+        GlasmioTheme.colors.groupedBackground
+    } else {
+        MiuixTheme.colorScheme.surface
+    }
     val sheetBackdrop = rememberLayerBackdrop(onDraw = {
         drawRect(sheetBackdropFill)
         drawContent()
@@ -311,141 +320,160 @@ fun MiuixHalfSheet(
         val contentRelayOffsetPx = with(density) { ((1f - progress.value.coerceIn(0f, 1f)) * 14f).dp.toPx() }
 
         // Entire Half-Sheet Container slides & scales as one cohesive continuous trajectory
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .heightIn(max = panelMaxHeight)
-                .nestedScroll(sheetNestedScroll)
-                .onSizeChanged { size ->
-                    if (size.height > 0) {
-                        measuredSheetHeightPx = size.height
-                    }
+        val sheetPanelModifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .heightIn(max = panelMaxHeight)
+            .nestedScroll(sheetNestedScroll)
+            .onSizeChanged { size ->
+                if (size.height > 0) {
+                    measuredSheetHeightPx = size.height
                 }
-                .graphicsLayer {
-                    transformOrigin = TransformOrigin(0.5f, 1f)
-                    val s = lerp(0.965f, 1f, effectiveProgress)
-                    scaleX = s
-                    scaleY = s
-                    translationY = translationYPx
-                }
-                .clip(sheetShape)
-                .background(MiuixTheme.colorScheme.surface)
-                // Consume background taps inside sheet so touches don't leak through to scrim
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {}
-                )
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-        ) {
-            // Draggable Header Zone (top handle pill + title row) — works even for WebViews & non-scrolling bodies
+            }
+            .graphicsLayer {
+                transformOrigin = TransformOrigin(0.5f, 1f)
+                val s = lerp(0.965f, 1f, effectiveProgress)
+                scaleX = s
+                scaleY = s
+                translationY = translationYPx
+            }
+
+        @Composable
+        fun HalfSheetInnerColumn(innerModifier: Modifier) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .pointerInput(show, fullTravelPx) {
-                        if (!show) return@pointerInput
-                        val velocityTracker = VelocityTracker()
-                        detectVerticalDragGestures(
-                            onDragStart = { velocityTracker.resetTracking() },
-                            onVerticalDrag = { change, dragAmount ->
-                                change.consume()
-                                velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                val next = (dragOffsetPx.value + dragAmount).coerceIn(0f, fullTravelPx)
-                                scope.launch { dragOffsetPx.snapTo(next) }
-                            },
-                            onDragEnd = {
-                                val velY = velocityTracker.calculateVelocity().y
-                                settleDragRelease(velY)
-                            },
-                            onDragCancel = {
-                                settleDragRelease(0f)
-                            }
-                        )
-                    }
+                modifier = innerModifier
+                    // Consume background taps inside sheet so touches don't leak through to scrim
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
             ) {
-                // Subtle MIUIX top drag pill indicator
-                Box(
+                // Draggable Header Zone (top handle pill + title row) — works even for WebViews & non-scrolling bodies
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 6.dp),
-                    contentAlignment = Alignment.Center
+                        .pointerInput(show, fullTravelPx) {
+                            if (!show) return@pointerInput
+                            val velocityTracker = VelocityTracker()
+                            detectVerticalDragGestures(
+                                onDragStart = { velocityTracker.resetTracking() },
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    val next = (dragOffsetPx.value + dragAmount).coerceIn(0f, fullTravelPx)
+                                    scope.launch { dragOffsetPx.snapTo(next) }
+                                },
+                                onDragEnd = {
+                                    val velY = velocityTracker.calculateVelocity().y
+                                    settleDragRelease(velY)
+                                },
+                                onDragCancel = {
+                                    settleDragRelease(0f)
+                                }
+                            )
+                        }
                 ) {
+                    // Subtle top drag pill indicator
                     Box(
                         modifier = Modifier
-                            .width(36.dp)
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.28f))
-                    )
-                }
-
-                // Clean MIUIX Half-Sheet Header Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                        .graphicsLayer {
-                            translationY = contentRelayOffsetPx * 0.45f
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                            .fillMaxWidth()
+                            .padding(top = 10.dp, bottom = 6.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = retainedTitle,
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MiuixTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        Box(
+                            modifier = Modifier
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.28f))
                         )
-                        if (!retainedSubtitle.isNullOrBlank()) {
+                    }
+
+                    // Clean Half-Sheet Header Row
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .graphicsLayer {
+                                translationY = contentRelayOffsetPx * 0.45f
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
                             Text(
-                                text = retainedSubtitle.orEmpty(),
-                                fontSize = 11.5.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                text = retainedTitle,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MiuixTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (!retainedSubtitle.isNullOrBlank()) {
+                                Text(
+                                    text = retainedSubtitle.orEmpty(),
+                                    fontSize = 11.5.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        if (headerActions != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                content = headerActions
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onDismissRequest,
+                            minWidth = 34.dp,
+                            minHeight = 34.dp
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭",
+                                tint = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
                         }
                     }
+                }
 
-                    if (headerActions != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            content = headerActions
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onDismissRequest,
-                        minWidth = 34.dp,
-                        minHeight = 34.dp
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭",
-                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary
-                        )
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer {
+                            translationY = contentRelayOffsetPx
+                        }
+                ) {
+                    content(show && progress.value > 0.85f)
                 }
             }
+        }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .graphicsLayer {
-                        translationY = contentRelayOffsetPx
-                    }
+        if (useGlasmio) {
+            GlasmioSheetSurface(
+                modifier = sheetPanelModifier,
+                backdrop = LocalBlurBackdrop.current,
+                shape = sheetShape
             ) {
-                content(show && progress.value > 0.85f)
+                HalfSheetInnerColumn(innerModifier = Modifier.fillMaxWidth())
             }
+        } else {
+            HalfSheetInnerColumn(
+                innerModifier = sheetPanelModifier
+                    .clip(sheetShape)
+                    .background(MiuixTheme.colorScheme.surface)
+            )
         }
     }
     }

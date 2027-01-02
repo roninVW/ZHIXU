@@ -97,23 +97,25 @@ import com.zhixu.app.feature.update.UpdateScreenState
 import com.zhixu.app.feature.update.formatUpdateCheckTime
 import com.zhixu.app.feature.update.openUrlInBrowser
 import com.zhixu.app.feature.update.summarizeUpdateStatus
+import com.zhixu.app.ui.adaptive.AppUiThemeStore
+import com.zhixu.app.ui.adaptive.AppUiThemeStyle
+import com.zhixu.app.ui.adaptive.ArrowPreference
+import com.zhixu.app.ui.adaptive.Card
+import com.zhixu.app.ui.adaptive.HorizontalDivider
+import com.zhixu.app.ui.adaptive.InfiniteProgressIndicator
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.SliderPreference
+import com.zhixu.app.ui.adaptive.SmallTitle
+import com.zhixu.app.ui.adaptive.SwitchPreference
+import com.zhixu.app.ui.adaptive.TextButton
 import com.zhixu.app.ui.components.CollapsingTitleDefaults
 import com.zhixu.app.ui.components.ProgressivePageScaffold
 import com.zhixu.app.ui.components.rememberLazyListCollapseProgress
 import com.zhixu.app.ui.miuix.MiuixTagBadge
 import com.zhixu.app.ui.submenu.LiquidDropdownPreference
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.SliderPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -193,6 +195,10 @@ fun SettingsScreen(
     val hideEmptyWeekendInWidget by ScheduleWidgetSettings.hideEmptyWeekendState.collectAsState()
     remember(context) { ScheduleEasterEggSettings.ensureInitialized(context) }
     val easterEggPrefs by ScheduleEasterEggSettings.state.collectAsState()
+    remember(context) { AppUiThemeStore.ensureInitialized(context) }
+    val uiThemeStyle by AppUiThemeStore.styleState.collectAsState()
+    val liquidGlassSupported = remember { AppUiThemeStore.isLiquidGlassSupported() }
+    val uiThemeStyleEntries = AppUiThemeStyle.entries
     remember(context) { HomeworkCardStyleStore.ensureInitialized(context) }
     val homeworkCardStyle by HomeworkCardStyleStore.styleState.collectAsState()
     remember(context) { DeadlineReminderStore.ensureLoaded(context) }
@@ -251,6 +257,26 @@ fun SettingsScreen(
 
             item(key = "theme_card") {
                 Card(modifier = Modifier.fillMaxWidth()) {
+                    LiquidDropdownPreference(
+                        title = "界面风格",
+                        summary = if (liquidGlassSupported) uiThemeStyle.description else "液态玻璃需 Android 12 及以上",
+                        items = uiThemeStyleEntries.map { it.label },
+                        selectedIndex = uiThemeStyleEntries.indexOf(uiThemeStyle).coerceAtLeast(0),
+                        enabled = liquidGlassSupported,
+                        onSelectedIndexChange = { idx ->
+                            val chosen = uiThemeStyleEntries[idx]
+                            AppUiThemeStore.setStyle(context, chosen)
+                        },
+                        startAction = {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 14.dp)
+                            )
+                        }
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
                     LiquidDropdownPreference(
                         title = "深浅色模式",
                         items = themeModeEntries.map { it.label },

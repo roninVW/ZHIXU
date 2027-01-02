@@ -113,12 +113,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import com.zhixu.app.ui.adaptive.AppUiThemeStore
+import com.zhixu.app.ui.adaptive.AppUiThemeStyle
+import com.zhixu.app.ui.adaptive.HorizontalDivider
+import com.zhixu.app.ui.adaptive.IconButton
+import com.zhixu.app.ui.adaptive.LocalUiThemeStyle
+import com.zhixu.app.ui.adaptive.TextButton
+import io.github.neoruaa.glasmio.core.GlassAppearance
+import io.github.neoruaa.glasmio.core.GlasmioTheme
+import io.github.neoruaa.glasmio.glass.GlasmioBackdropHost
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
@@ -206,7 +214,12 @@ class ChaoxingWebActivity : ComponentActivity() {
 
         setContent {
             val isDark = isSystemInDarkTheme()
-            MiuixTheme(colors = if (isDark) darkColorScheme() else lightColorScheme()) {
+            val savedUiStyle = remember { AppUiThemeStore.ensureInitialized(this) }
+            val currentUiStyle by AppUiThemeStore.styleState.collectAsState(initial = savedUiStyle)
+            val effectiveUiStyle = AppUiThemeStore.resolveEffectiveStyle(currentUiStyle)
+
+            @Composable
+            fun WebContent() {
                 ChaoxingWebScreen(
                     initialUrl = targetUrl,
                     initialTitle = initialTitle,
@@ -255,6 +268,29 @@ class ChaoxingWebActivity : ComponentActivity() {
                         }
                     }
                 )
+            }
+
+            CompositionLocalProvider(LocalUiThemeStyle provides effectiveUiStyle) {
+                MiuixTheme(colors = if (isDark) darkColorScheme() else lightColorScheme()) {
+                    if (effectiveUiStyle == AppUiThemeStyle.LIQUID_GLASS) {
+                        GlasmioTheme(
+                            isDark = isDark,
+                            appearance = GlassAppearance(
+                                liquidGlassEnabled = true,
+                                reduceTransparency = false
+                            )
+                        ) {
+                            GlasmioBackdropHost(
+                                sampledColor = GlasmioTheme.colors.groupedBackground,
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                WebContent()
+                            }
+                        }
+                    } else {
+                        WebContent()
+                    }
+                }
             }
         }
     }

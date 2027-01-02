@@ -97,16 +97,23 @@ import com.zhixu.app.feature.update.SubtleUpdateAvailableBanner
 import com.zhixu.app.feature.update.UpdateDialog
 import com.zhixu.app.feature.update.UpdateStrongPromptDialog
 import com.zhixu.app.feature.update.UpdateViewModel
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.TextButton
+import com.zhixu.app.ui.adaptive.isLiquidGlassTheme
 import com.zhixu.app.ui.miuix.HybridAppTheme
 import com.zhixu.app.ui.submenu.LiquidSubmenuHost
 import com.zhixu.app.ui.theme.LiquidGlassTheme
+import io.github.neoruaa.glasmio.core.GlasmioTheme
+import io.github.neoruaa.glasmio.glass.GlasmioBackdropHost
+import io.github.neoruaa.glasmio.glass.LocalBlurBackdrop
+import io.github.neoruaa.glasmio.glass.glassBackdropSource
+import io.github.neoruaa.glasmio.glass.trackBackdropPosition
+import io.github.neoruaa.glasmio.glass.render.backdrops.rememberLayerBackdrop as rememberGlasmioLayerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -414,7 +421,12 @@ fun LiquidGlassScaffold(
     )
 
     HybridAppTheme(appState = appState) {
-        val miuixSurface = MiuixTheme.colorScheme.surface
+        val useGlasmio = isLiquidGlassTheme
+        val miuixSurface = if (useGlasmio) {
+            GlasmioTheme.colors.groupedBackground
+        } else {
+            MiuixTheme.colorScheme.surface
+        }
         val glassTokens = LiquidGlassTheme.tokens
         val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val dockBottomPadding = navBarBottom + glassTokens.dockHeight + glassTokens.dockBottomMargin + 16.dp
@@ -424,41 +436,63 @@ fun LiquidGlassScaffold(
             drawContent()
         })
 
-        CompositionLocalProvider(
-            LocalAppState provides appState,
-            LocalHitokotoAmbient provides hitokotoAmbient
-        ) {
-            Scaffold(
-                containerColor = miuixSurface,
-                contentWindowInsets = WindowInsets(0, 0, 0, 0)
-            ) {
-                LiquidSubmenuHost(
-                    backdrop = rootBackdrop,
-                    modifier = Modifier.fillMaxSize()
+        @Composable
+        fun ScaffoldBody() {
+            val glasmioBlurBackdrop = if (useGlasmio) rememberGlasmioLayerBackdrop() else null
+            val modalProviders = if (glasmioBlurBackdrop != null) {
+                arrayOf(
+                    LocalAppState provides appState,
+                    LocalHitokotoAmbient provides hitokotoAmbient,
+                    LocalBlurBackdrop provides glasmioBlurBackdrop
+                )
+            } else {
+                arrayOf(
+                    LocalAppState provides appState,
+                    LocalHitokotoAmbient provides hitokotoAmbient
+                )
+            }
+
+            CompositionLocalProvider(*modalProviders) {
+                Scaffold(
+                    containerColor = miuixSurface,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            // Passive touch observer resets 10s idle timer & exits idle takeover on any new user interaction
-                            .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        val anyDown = event.changes.any { it.pressed && !it.previousPressed }
-                                        if (anyDown) {
-                                            interactionToken++
+                    LiquidSubmenuHost(
+                        backdrop = rootBackdrop,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                // Passive touch observer resets 10s idle timer & exits idle takeover on any new user interaction
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            val anyDown = event.changes.any { it.pressed && !it.previousPressed }
+                                            if (anyDown) {
+                                                interactionToken++
+                                            }
                                         }
                                     }
                                 }
-                            }
-                    ) {
-                    // TIER 1: Unified 4-page Continuous Horizontal Motion Track
-                    MainPageTrack(
-                        controller = motionController,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .layerBackdrop(rootBackdrop)
-                    ) { destination, _ ->
+                        ) {
+                        // TIER 1: Unified 4-page Continuous Horizontal Motion Track
+                        val pageBackdropModifier = if (glasmioBlurBackdrop != null) {
+                            Modifier
+                                .fillMaxSize()
+                                .glassBackdropSource(glasmioBlurBackdrop)
+                                .trackBackdropPosition(glasmioBlurBackdrop)
+                                .layerBackdrop(rootBackdrop)
+                        } else {
+                            Modifier
+                                .fillMaxSize()
+                                .layerBackdrop(rootBackdrop)
+                        }
+                        MainPageTrack(
+                            controller = motionController,
+                            modifier = pageBackdropModifier
+                        ) { destination, _ ->
                         when (destination) {
                             AppDestination.Schedule -> ScheduleScreen(
                                 scheduleState = syncViewModel.scheduleState,
@@ -988,6 +1022,18 @@ fun LiquidGlassScaffold(
                 }
                 }
             }
+            }
+        }
+
+        if (useGlasmio) {
+            GlasmioBackdropHost(
+                sampledColor = miuixSurface,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                ScaffoldBody()
+            }
+        } else {
+            ScaffoldBody()
         }
     }
 }

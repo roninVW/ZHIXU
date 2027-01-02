@@ -54,15 +54,15 @@ import com.zhixu.app.data.homework.reminder.DeadlineReminderPolicy
 import com.zhixu.app.data.homework.reminder.DeadlineReminderScheduler
 import com.zhixu.app.data.homework.reminder.DeadlineReminderSummary
 import com.zhixu.app.ui.components.MiuixHalfSheet
+import com.zhixu.app.ui.adaptive.Card
+import com.zhixu.app.ui.adaptive.HorizontalDivider
+import com.zhixu.app.ui.adaptive.SmallTitle
+import com.zhixu.app.ui.adaptive.SwitchPreference
+import com.zhixu.app.ui.adaptive.TextButton
+import com.zhixu.app.ui.adaptive.TextField
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**

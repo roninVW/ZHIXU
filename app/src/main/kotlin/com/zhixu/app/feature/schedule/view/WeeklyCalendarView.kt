@@ -105,7 +105,7 @@ import com.zhixu.app.ui.components.ContinuousRelayText
 import com.zhixu.app.ui.components.ProgressiveTopBarDefaults
 import com.zhixu.app.ui.components.uniformFrostedGlassBackdrop
 import kotlinx.coroutines.delay
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
+import com.zhixu.app.ui.adaptive.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 

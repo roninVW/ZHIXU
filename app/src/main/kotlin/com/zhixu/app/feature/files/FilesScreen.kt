@@ -83,19 +83,18 @@ import com.zhixu.app.ui.miuix.MiuixTagBadge
 import com.zhixu.app.ui.submenu.LiquidIconSubmenu
 import com.zhixu.app.ui.submenu.LiquidSubmenuItem
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Button
+import com.zhixu.app.ui.adaptive.AdaptiveSearchBar
+import com.zhixu.app.ui.adaptive.ArrowPreference
+import com.zhixu.app.ui.adaptive.Button
+import com.zhixu.app.ui.adaptive.Card
+import com.zhixu.app.ui.adaptive.HorizontalDivider
+import com.zhixu.app.ui.adaptive.IconButton
+import com.zhixu.app.ui.adaptive.OverlayDialog
+import com.zhixu.app.ui.adaptive.SmallTitle
+import com.zhixu.app.ui.adaptive.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.InputField
-import top.yukonga.miuix.kmp.basic.SearchBar
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.overlay.OverlayDialog
-import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -464,28 +463,13 @@ fun FilesScreen(
             }
 
             item(key = "files_search") {
-                SearchBar(
-                    inputField = {
-                        InputField(
-                            query = searchQuery,
-                            onQueryChange = { searchQuery = it },
-                            onSearch = { searchExpanded = false },
-                            expanded = searchExpanded,
-                            onExpandedChange = { searchExpanded = it },
-                            label = "搜索作业合集、文件名、科目或课程",
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "搜索",
-                                    tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                    modifier = Modifier.padding(start = 14.dp, end = 8.dp)
-                                )
-                            }
-                        )
-                    },
-                    expanded = false,
-                    onExpandedChange = { searchExpanded = it }
-                ) {}
+                AdaptiveSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    expanded = searchExpanded,
+                    onExpandedChange = { searchExpanded = it },
+                    placeholder = "搜索作业合集、文件名、科目或课程"
+                )
             }
 
             // Storage summary & quick add local file

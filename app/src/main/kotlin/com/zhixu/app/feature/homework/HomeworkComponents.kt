@@ -94,11 +94,11 @@ import com.zhixu.app.data.homework.TaskStatus
 import com.zhixu.app.data.homework.TaskType
 import com.zhixu.app.feature.hitokoto.HitokotoTypography
 import com.zhixu.app.ui.components.MiuixHalfSheet
+import com.zhixu.app.ui.adaptive.HorizontalDivider
+import com.zhixu.app.ui.adaptive.TextButton
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
